@@ -23,9 +23,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         gcc \
-        gcc-multilib \
         libc6-dev \
-        libc6-dev-i386 \
         make \
         xz-utils \
     && rm -rf /var/lib/apt/lists/*
@@ -36,7 +34,7 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-in
         --default-toolchain "${RUST_VERSION}" --component rustfmt --component clippy \
     && rm -f /tmp/rustup-init.sh \
     && rustup target add --toolchain "${RUST_VERSION}" \
-        x86_64-unknown-linux-gnu i686-unknown-linux-gnu
+        x86_64-unknown-linux-gnu
 
 # NASM is built from the pinned upstream source release; Debian 12 ships an
 # older package than the project toolchain baseline.
