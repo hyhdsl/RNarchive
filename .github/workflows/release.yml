@@ -1,0 +1,155 @@
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without a leading v (for example 0.1.0)"
+        required: true
+        default: "0.1.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+
+jobs:
+  linux-release:
+    name: linux release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install pinned Rust toolchain and targets
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustup target add --toolchain 1.100.1 x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
+
+      - name: Build and package Linux archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#v}"
+          mkdir -p dist
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            cargo build --release --locked -p rnarchive-cli --target "$target"
+            archive="rnarchive-${version}-${target}.tar.gz"
+            stage="dist/stage-${target}/rnarchive-${version}-${target}"
+            mkdir -p "$stage"
+            install -m 0755 "target/${target}/release/rnarchive" "$stage/rnarchive"
+            cp README.md LICENSE NOTICE "$stage/"
+            tar -czf "dist/${archive}" -C "$(dirname "$stage")" "$(basename "$stage")"
+          done
+          sha256sum dist/rnarchive-*.tar.gz
+
+      - name: Upload Linux archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-archives
+          path: dist/rnarchive-*.tar.gz
+          if-no-files-found: error
+
+  windows-release:
+    name: windows release
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustup target add --toolchain 1.100.1 x86_64-pc-windows-msvc
+
+      - name: Install pinned WiX Toolset v3.14.1
+        shell: pwsh
+        run: |
+          $wixZip = Join-Path $env:RUNNER_TEMP "wix314-binaries.zip"
+          $wixDir = Join-Path $env:RUNNER_TEMP "wix314-binaries"
+          Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $wixZip
+          $expected = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $wixZip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "WiX archive SHA-256 mismatch: $actual" }
+          Expand-Archive -LiteralPath $wixZip -DestinationPath $wixDir -Force
+          $env:WIX_BIN = $wixDir
+          "WIX_BIN=$wixDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Windows binaries and MSIs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:RELEASE_VERSION.TrimStart("v")
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $env:RUSTFLAGS = ""
+          cargo build --release --locked -p rnarchive-cli --target x86_64-pc-windows-msvc --target-dir target\release-dynamic
+          Copy-Item "target\release-dynamic\x86_64-pc-windows-msvc\release\rnarchive.exe" "dist\rnarchive-dynamic.exe" -Force
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --locked -p rnarchive-cli --target x86_64-pc-windows-msvc --target-dir target\release-static
+          $env:RUSTFLAGS = ""
+          Copy-Item "target\release-static\x86_64-pc-windows-msvc\release\rnarchive.exe" "dist\rnarchive-static.exe" -Force
+          .\packaging\windows\build-msi.ps1 -WixBin $env:WIX_BIN -Variant dynamic -Version $version -BinaryPath "dist\rnarchive-dynamic.exe" -OutputPath "dist\rnarchive-$version-x86_64-pc-windows-msvc-dynamic-crt.msi"
+          .\packaging\windows\build-msi.ps1 -WixBin $env:WIX_BIN -Variant static -Version $version -BinaryPath "dist\rnarchive-static.exe" -OutputPath "dist\rnarchive-$version-x86_64-pc-windows-msvc-static-crt.msi"
+
+      - name: Upload Windows MSIs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-msis
+          path: dist/rnarchive-*.msi
+          if-no-files-found: error
+
+  release-artifacts:
+    name: release artifacts and attestation
+    needs:
+      - linux-release
+      - windows-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Linux archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-archives
+          path: dist
+
+      - name: Download Windows MSIs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-msis
+          path: dist
+
+      - name: Generate SHA-256 inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum rnarchive-*.msi rnarchive-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Upload release artifacts and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: dist/
+          if-no-files-found: error

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="@PRODUCT_NAME@"
+    Language="1033"
+    Codepage="1252"
+    Version="@VERSION@"
+    Manufacturer="RNarchive contributors"
+    UpgradeCode="@UPGRADE_CODE@">
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perMachine"
+      Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of RNarchive is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPCOMMENTS" Value="RNarchive command-line archive tool" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="@INSTALL_DIR_NAME@" />
+      </Directory>
+    </Directory>
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File
+          Id="RnarchiveExe"
+          Name="rnarchive.exe"
+          Source="@BINARY_PATH@"
+          KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeComponent" Guid="*">
+        <File Id="ReadmeFile" Name="README.md" Source="@README_PATH@" />
+      </Component>
+      <Component Id="LicenseComponent" Guid="*">
+        <File Id="LicenseFile" Name="LICENSE" Source="@LICENSE_PATH@" />
+      </Component>
+      <Component Id="NoticeComponent" Guid="*">
+        <File Id="NoticeFile" Name="NOTICE" Source="@NOTICE_PATH@" />
+      </Component>
+    </DirectoryRef>
+    <Feature Id="ProductFeature" Title="RNarchive" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="ReadmeComponent" />
+      <ComponentRef Id="LicenseComponent" />
+      <ComponentRef Id="NoticeComponent" />
+    </Feature>
+  </Product>
+</Wix>
