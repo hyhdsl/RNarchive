@@ -152,10 +152,9 @@ pub struct ReadArgs {
 /// Archive format names accepted by `create --format`.
 ///
 /// The full v0.1.0 vocabulary is accepted by the parser so usage errors and
-/// `unsupported-feature` stay distinguishable; ZIP, tar, tar.gz, tar.bz2 and
-/// tar.xz are wired to creators so far (7z is still unsupported). Read
-/// commands do not use this enum: they detect format from content instead of
-/// trusting an extension.
+/// `unsupported-feature` stay distinguishable; ZIP, 7z, tar, tar.gz, tar.bz2 and
+/// tar.xz are wired to creators. Read commands do not use this enum: they
+/// detect format from content instead of trusting an extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
     /// ZIP container.

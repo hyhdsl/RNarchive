@@ -1,0 +1,992 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! 7z archive adapter for the v0.1.0 M6 profile.
+//!
+//! The adapter delegates 7z container/codec mechanics to the pure-Rust
+//! `sevenz-rust2` crate, while enforcing RNarchive's profile before metadata is
+//! exposed or any payload is decoded. Supported read codecs are COPY, LZMA,
+//! LZMA2, Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V and BCJ2;
+//! creation uses only COPY or non-solid LZMA2. Encryption, header encryption,
+//! unsupported codecs/filters, links/special entries and unsafe names are
+//! rejected before extraction.
+//!
+//! Like ZIP, 7z is seek-based: the full header is parsed and validated once,
+//! then entries are decoded on demand. The adapter still uses the shared
+//! `rnarchive-io` `TargetDir`/`PendingFile` layer and the same limits/commit
+//! semantics as the other formats. 7z entry names are Unicode strings from the
+//! container (not host bytes); they are still validated with `SafePath`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use lzma_rust2::LzmaOptions;
+use rnarchive_io::{PendingFile, SafePath, TargetDir};
+use sevenz_rust2::encoder_options::Lzma2Options;
+use sevenz_rust2::{
+    Archive, ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
+    Error as SevenZError, NtTime, Password,
+};
+
+use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
+use crate::archive::tar::TarTime;
+use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
+
+/// Fixed dictionary size for 7z LZMA2 creation (profile default).
+const SEVENZ_DICTIONARY_BYTES: u32 = 16 * 1024 * 1024;
+/// Conservative wrapper/buffer allowance added to encoder memory estimates.
+const SEVENZ_WRAPPER_OVERHEAD_BYTES: u64 = 1 << 20;
+/// `--reproducible` timestamp: 1980-01-01T00:00:00Z in Unix seconds.
+const REPRODUCIBLE_UNIX_SECONDS: u64 = 315_532_800;
+/// Windows reparse-point attribute; such entries can alias another path.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// Method IDs accepted by the M6 7z read profile.
+const ALLOWED_CODER_IDS: &[&[u8]] = &[
+    EncoderMethod::ID_COPY,
+    EncoderMethod::ID_LZMA,
+    EncoderMethod::ID_LZMA2,
+    EncoderMethod::ID_DELTA,
+    EncoderMethod::ID_BCJ_X86,
+    EncoderMethod::ID_BCJ_PPC,
+    EncoderMethod::ID_BCJ_IA64,
+    EncoderMethod::ID_BCJ_ARM,
+    EncoderMethod::ID_BCJ_ARM_THUMB,
+    EncoderMethod::ID_BCJ_SPARC,
+    EncoderMethod::ID_BCJ_ARM64,
+    EncoderMethod::ID_BCJ_RISCV,
+    EncoderMethod::ID_BCJ2,
+];
+
+/// Options controlling 7z creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SevenZCreateOptions {
+    /// Compression level: 0 is COPY; 1..=9 select tested LZMA2 quality presets
+    /// with the profile's fixed 16 MiB dictionary.
+    pub level: u8,
+    /// Fixes timestamps to 1980-01-01T00:00:00Z for reproducible output.
+    pub reproducible: bool,
+}
+
+impl Default for SevenZCreateOptions {
+    /// Profile defaults: non-solid LZMA2 level 6 and source timestamps kept.
+    fn default() -> Self {
+        Self {
+            level: 6,
+            reproducible: false,
+        }
+    }
+}
+
+/// Summary of completed 7z creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SevenZCreateSummary {
+    /// Number of files and directories written.
+    pub entries: u64,
+    /// Total regular-file bytes written.
+    pub file_bytes: u64,
+}
+
+/// Summary of completed 7z extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SevenZExtractSummary {
+    /// Number of regular files committed.
+    pub files: u64,
+    /// Total uncompressed bytes committed.
+    pub bytes: u64,
+}
+
+/// Summary of completed 7z integrity testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SevenZTestSummary {
+    /// Number of regular files verified.
+    pub files: u64,
+    /// Total uncompressed bytes verified.
+    pub bytes: u64,
+}
+
+/// Archive-level statistics derived from validated 7z metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SevenZInfo {
+    /// Number of entries (files and directories).
+    pub entries: u64,
+    /// Number of regular files.
+    pub files: u64,
+    /// Number of directories.
+    pub directories: u64,
+    /// Sum of declared regular-file sizes.
+    pub file_bytes: u64,
+}
+
+/// A validated 7z entry.
+///
+/// Instances are produced only after the archive header has passed the method,
+/// name, attribute, duplicate and limit checks. The path is already normalized
+/// through `SafePath`; the display name is escaped separately for output.
+#[derive(Debug, Clone)]
+pub struct SevenZEntry {
+    /// Decoded Unicode name as stored by the 7z container.
+    name: String,
+    /// Normalized destination path validated for the current host.
+    path: SafePath,
+    /// Regular file or directory; links and special entries never reach here.
+    kind: EntryKind,
+    /// Declared uncompressed payload size (zero for directories).
+    size: u64,
+    /// Last modification time when present and representable.
+    modified: Option<TarTime>,
+    /// Unix permission bits from the high 16 attribute bits, when present.
+    unix_mode: Option<u32>,
+}
+
+impl SevenZEntry {
+    /// Returns the raw decoded archive name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns a terminal-safe display form (control characters escaped).
+    pub fn display_name(&self) -> String {
+        escape_display(&self.name)
+    }
+
+    /// Returns the validated destination path.
+    pub fn safe_path(&self) -> &SafePath {
+        &self.path
+    }
+
+    /// Returns whether this is a regular file or directory.
+    pub const fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
+    /// Returns the declared uncompressed size.
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Returns the decoded modification time, when present and representable.
+    pub const fn modified(&self) -> Option<TarTime> {
+        self.modified
+    }
+
+    /// Returns Unix permission/type bits when stored by a Unix producer.
+    pub const fn unix_mode(&self) -> Option<u32> {
+        self.unix_mode
+    }
+}
+
+/// An opened 7z archive with validated, pre-indexed entries.
+///
+/// Header parsing validates methods, attributes, names and limits before the
+/// reader is constructed. `test` decodes every entry and checks declared CRCs;
+/// `extract` streams entries through the shared temporary-file/commit layer.
+pub struct SevenZArchive<R: Read + Seek> {
+    /// Decoder owning the source and the validated `Archive`.
+    reader: ArchiveReader<R>,
+    /// Validated entries in the archive's file order.
+    entries: Vec<SevenZEntry>,
+    /// Lookup by decoded name for callbacks that receive `ArchiveEntry` by value.
+    by_name: HashMap<String, usize>,
+}
+
+impl<R: Read + Seek> SevenZArchive<R> {
+    /// Opens and validates a 7z archive without writing any output.
+    ///
+    /// The header is parsed with the shared memory budget (`Limits::max_memory_bytes`)
+    /// before entries are decoded. The coder whitelist, encryption rules, link
+    /// and name rules, entry/size/path limits and duplicate checks are applied
+    /// before returning. Decoding is configured single-threaded.
+    pub fn open(mut reader: R, limits: &Limits) -> Result<Self, RnError> {
+        let memory_limit_kb = usize::try_from(limits.max_memory_bytes / 1024).unwrap_or(usize::MAX);
+        let password = Password::empty();
+        let archive = Archive::read_with_memory_limit(&mut reader, &password, memory_limit_kb)
+            .map_err(map_sevenz_error)?;
+        let entries = validate_archive(&archive, limits)?;
+        let mut by_name = HashMap::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            if by_name.insert(entry.name.clone(), index).is_some() {
+                return Err(policy_error("duplicate 7z entry name"));
+            }
+        }
+        let mut archive_reader = ArchiveReader::from_archive(archive, reader, password);
+        archive_reader.set_thread_count(1);
+        Ok(Self {
+            reader: archive_reader,
+            entries,
+            by_name,
+        })
+    }
+
+    /// Returns the validated entries in archive order.
+    pub fn entries(&self) -> &[SevenZEntry] {
+        &self.entries
+    }
+
+    /// Returns archive-level statistics from validated entries.
+    pub fn info(&self) -> SevenZInfo {
+        let files = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .count() as u64;
+        let file_bytes = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .fold(0_u64, |total, entry| total.saturating_add(entry.size));
+        SevenZInfo {
+            entries: self.entries.len() as u64,
+            files,
+            directories: self.entries.len() as u64 - files,
+            file_bytes,
+        }
+    }
+
+    /// Decodes every entry without writing files, checking CRCs and limits.
+    pub fn test(&mut self, cancel: &CancelToken) -> Result<SevenZTestSummary, RnError> {
+        let Self {
+            reader,
+            entries,
+            by_name,
+        } = self;
+        let mut files = 0_u64;
+        let mut bytes = 0_u64;
+        let mut failure: Option<RnError> = None;
+        let result = reader.for_each_entries(|archive_entry, entry_reader| {
+            let Some(&index) = by_name.get(&archive_entry.name) else {
+                failure = Some(internal_error("7z entry is missing from validated index"));
+                return Err(callback_abort());
+            };
+            let entry = &entries[index];
+            if entry.kind == EntryKind::Directory {
+                return Ok(true);
+            }
+            let mut sink = io::sink();
+            match drain_entry(entry_reader, entry.size, &mut sink, cancel) {
+                Ok(written) => {
+                    files = files.saturating_add(1);
+                    bytes = bytes.saturating_add(written);
+                    Ok(true)
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    Err(callback_abort())
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        result.map_err(map_sevenz_error)?;
+        Ok(SevenZTestSummary { files, bytes })
+    }
+
+    /// Extracts entries into an existing confined directory.
+    ///
+    /// Files use `PendingFile` and are committed only after full size/CRC
+    /// validation. A failure after a file committed returns the original code
+    /// with an explicit incomplete-extraction message; directories are created
+    /// with the shared no-follow confinement.
+    pub fn extract(
+        &mut self,
+        target: &TargetDir,
+        overwrite: bool,
+        cancel: &CancelToken,
+    ) -> Result<SevenZExtractSummary, RnError> {
+        let Self {
+            reader,
+            entries,
+            by_name,
+        } = self;
+        let mut files = 0_u64;
+        let mut bytes = 0_u64;
+        let mut failure: Option<RnError> = None;
+        let result = reader.for_each_entries(|archive_entry, entry_reader| {
+            let Some(&index) = by_name.get(&archive_entry.name) else {
+                failure = Some(internal_error("7z entry is missing from validated index"));
+                return Err(callback_abort());
+            };
+            let entry = &entries[index];
+            let result = (|| -> Result<(), RnError> {
+                cancel.check()?;
+                match entry.kind {
+                    EntryKind::Directory => {
+                        target.create_dir_all(&entry.path)?;
+                    }
+                    EntryKind::File => {
+                        let mut pending = target.create_file(&entry.path, overwrite)?;
+                        let written = drain_entry(entry_reader, entry.size, &mut pending, cancel)?;
+                        apply_metadata(&pending, entry)?;
+                        pending.commit()?;
+                        files = files.saturating_add(1);
+                        bytes = bytes.saturating_add(written);
+                    }
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => Ok(true),
+                Err(error) => {
+                    failure = Some(incomplete_extraction(error, files));
+                    Err(callback_abort())
+                }
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        match result {
+            Ok(()) => Ok(SevenZExtractSummary { files, bytes }),
+            Err(error) => Err(incomplete_extraction(map_sevenz_error(error), files)),
+        }
+    }
+}
+
+/// Validates all header metadata and converts entries into safe paths.
+fn validate_archive(archive: &Archive, limits: &Limits) -> Result<Vec<SevenZEntry>, RnError> {
+    let entries_count =
+        u64::try_from(archive.files.len()).map_err(|_| limit_error("7z entry count overflows"))?;
+    if entries_count > limits.max_entries {
+        return Err(limit_error("7z entry count exceeds limit"));
+    }
+    for block in &archive.blocks {
+        for coder in &block.coders {
+            let id = coder.encoder_method_id();
+            if id == EncoderMethod::ID_AES256_SHA256 {
+                return Err(unsupported_feature(
+                    "encrypted 7z archives are not supported",
+                ));
+            }
+            if !ALLOWED_CODER_IDS.contains(&id) {
+                return Err(unsupported_method(format!(
+                    "7z coder is not supported: {}",
+                    method_id_hex(id)
+                )));
+            }
+        }
+    }
+    let mut entries = Vec::with_capacity(archive.files.len());
+    let mut seen_paths = HashSet::new();
+    let mut total_size = 0_u64;
+    for archive_entry in &archive.files {
+        if archive_entry.is_anti_item {
+            return Err(unsupported_feature("7z anti-items are not supported"));
+        }
+        let (path, kind, unix_mode) = validate_entry(archive_entry, limits)?;
+        let size = archive_entry.size;
+        limits.check_entry_size(size)?;
+        if kind == EntryKind::File {
+            total_size = total_size
+                .checked_add(size)
+                .ok_or_else(|| limit_error("total 7z uncompressed size overflows"))?;
+            limits.check_total_size(total_size)?;
+        }
+        if !seen_paths.insert(path.as_path().to_path_buf()) {
+            return Err(policy_error("duplicate 7z entry path"));
+        }
+        let modified = if archive_entry.has_last_modified_date {
+            nt_time_to_tar_time(archive_entry.last_modified_date)
+        } else {
+            None
+        };
+        entries.push(SevenZEntry {
+            name: archive_entry.name.clone(),
+            path,
+            kind,
+            size,
+            modified,
+            unix_mode,
+        });
+    }
+    Ok(entries)
+}
+
+/// Validates one 7z entry name, file type and Unix/Windows attributes.
+fn validate_entry(
+    entry: &ArchiveEntry,
+    limits: &Limits,
+) -> Result<(SafePath, EntryKind, Option<u32>), RnError> {
+    let name = entry.name.as_str();
+    if name.is_empty()
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(char::is_control)
+    {
+        return Err(policy_error(
+            "7z entry name contains a forbidden separator, control character or NUL",
+        ));
+    }
+    let trimmed = if let Some(without_slash) = name.strip_suffix('/') {
+        if !entry.is_directory {
+            return Err(policy_error("7z file entry name ends with a slash"));
+        }
+        without_slash
+    } else {
+        name
+    };
+    if trimmed.is_empty() {
+        return Err(policy_error("7z entry name must not be empty"));
+    }
+
+    let mut unix_mode = None;
+    if entry.has_windows_attributes {
+        let attributes = entry.windows_attributes;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(policy_error("7z reparse-point entries are not supported"));
+        }
+        if attributes & 0x8000 != 0 {
+            let mode = (attributes >> 16) & 0xFFFF;
+            if mode != 0 {
+                let file_type = mode & 0o170000;
+                if file_type == 0o120000 {
+                    return Err(policy_error("symbolic-link 7z entries are not supported"));
+                }
+                if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
+                    return Err(policy_error("special-file 7z entries are not supported"));
+                }
+                let unix_directory = file_type == 0o040000;
+                if (file_type == 0o100000 && entry.is_directory)
+                    || (unix_directory && !entry.is_directory)
+                {
+                    return Err(policy_error("7z entry kind conflicts with its Unix mode"));
+                }
+                unix_mode = Some(mode);
+            }
+        }
+        if attributes & 0x10 != 0 && !entry.is_directory {
+            return Err(policy_error(
+                "7z entry kind conflicts with its directory attribute",
+            ));
+        }
+    }
+
+    let path = SafePath::parse(Path::new(trimmed))?;
+    limits.check_name_bytes(name.len() as u64)?;
+    limits.check_path(
+        path.as_path().to_string_lossy().len() as u64,
+        path.component_count(),
+    )?;
+    Ok((
+        path,
+        if entry.is_directory {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+        unix_mode,
+    ))
+}
+
+/// Creates a non-solid 7z archive at `output_path` through the shared output
+/// layer.
+///
+/// Level 0 uses COPY; levels 1..=9 use LZMA2 with the profile's fixed 16 MiB
+/// dictionary and non-solid per-file blocks. Header encryption is disabled.
+/// Each source file is reopened and checked against its collection snapshot
+/// before and after the payload is consumed. Encoder memory is estimated before
+/// opening the output; over-budget levels fail with `limit-exceeded`.
+pub fn create_sevenz_file(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &SevenZCreateOptions,
+    limits: &Limits,
+) -> Result<SevenZCreateSummary, RnError> {
+    if options.level > 9 {
+        return Err(RnError::usage(
+            "7z compression level must be between 0 and 9",
+        ));
+    }
+    validate_output_path(output_path, inputs)?;
+    let sources = collect_sources(inputs, limits)?;
+    let content_method = sevenz_content_method(options.level, limits)?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let safe_name = SafePath::parse(Path::new(file_name))?;
+    let target = TargetDir::open(parent)?;
+    let mut pending = target.create_file(&safe_name, overwrite)?;
+    let cancel = CancelToken::new();
+    pending.truncate(0)?;
+    pending.seek(SeekFrom::Start(0))?;
+    let mut entries = 0_u64;
+    let mut file_bytes = 0_u64;
+    {
+        let mut writer = ArchiveWriter::new(&mut pending)
+            .map_err(|error| sevenz_write_error("failed to create 7z archive", error))?;
+        writer.set_encrypt_header(false);
+        writer.set_content_methods(vec![content_method]);
+        for source in &sources {
+            cancel.check()?;
+            let archive_entry = source_to_archive_entry(source, options.reproducible);
+            match source.kind {
+                EntryKind::Directory => {
+                    writer
+                        .push_archive_entry(archive_entry, None::<io::Empty>)
+                        .map_err(|error| sevenz_write_error("failed to add 7z directory", error))?;
+                }
+                EntryKind::File => {
+                    let reader = VerifiedSourceReader::new(source)?;
+                    writer
+                        .push_archive_entry(archive_entry, Some(reader))
+                        .map_err(|error| sevenz_write_error("failed to add 7z file", error))?;
+                    file_bytes = file_bytes
+                        .checked_add(source.size)
+                        .ok_or_else(|| limit_error("7z total file size overflows"))?;
+                }
+            }
+            entries = entries
+                .checked_add(1)
+                .ok_or_else(|| limit_error("7z entry count overflows"))?;
+        }
+        writer
+            .finish()
+            .map_err(|error| io_failure("failed to finish 7z archive", error))?;
+    }
+    pending.commit()?;
+    Ok(SevenZCreateSummary {
+        entries,
+        file_bytes,
+    })
+}
+
+/// Builds the per-file encoder configuration and checks its memory estimate.
+fn sevenz_content_method(level: u8, limits: &Limits) -> Result<EncoderConfiguration, RnError> {
+    if level == 0 {
+        return Ok(EncoderConfiguration::new(EncoderMethod::COPY));
+    }
+    let mut estimate = LzmaOptions::with_preset(u32::from(level));
+    estimate.dict_size = SEVENZ_DICTIONARY_BYTES;
+    let memory_bytes = u64::from(estimate.get_memory_usage())
+        .checked_mul(1024)
+        .and_then(|bytes| bytes.checked_add(SEVENZ_WRAPPER_OVERHEAD_BYTES))
+        .ok_or_else(|| limit_error("7z encoder memory estimate overflows"))?;
+    limits.check_memory(memory_bytes)?;
+    let mut options = Lzma2Options::from_level(u32::from(level));
+    options.set_dictionary_size(SEVENZ_DICTIONARY_BYTES);
+    Ok(options.into())
+}
+
+/// Converts one collected source into 7z metadata and a safe platform mode.
+fn source_to_archive_entry(source: &SourceEntry, reproducible: bool) -> ArchiveEntry {
+    let directory = source.kind == EntryKind::Directory;
+    let mut entry = if directory {
+        ArchiveEntry::new_directory(&source.stored_path)
+    } else {
+        ArchiveEntry::new_file(&source.stored_path)
+    };
+    let modified = if reproducible {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(REPRODUCIBLE_UNIX_SECONDS))
+    } else {
+        source.modified
+    };
+    if let Some(time) = modified.and_then(|time| NtTime::try_from(time).ok()) {
+        entry.last_modified_date = time;
+        entry.has_last_modified_date = true;
+    }
+    #[cfg(unix)]
+    {
+        let mut mode = if directory {
+            0o040000 | 0o755
+        } else {
+            0o100000 | if source.executable { 0o755 } else { 0o644 }
+        };
+        mode &= 0xFFFF;
+        entry.has_windows_attributes = true;
+        entry.windows_attributes = (if directory { 0x10 } else { 0x20 }) | 0x8000 | (mode << 16);
+    }
+    #[cfg(not(unix))]
+    {
+        entry.has_windows_attributes = true;
+        entry.windows_attributes = if directory { 0x10 } else { 0x20 };
+    }
+    entry
+}
+
+/// Reopens a collected source and verifies its snapshot before 7z encoding.
+///
+/// The reader rechecks size/mtime after it reaches EOF so replacement or
+/// truncation between collection and writing is reported instead of silently
+/// producing a partial archive.
+struct VerifiedSourceReader {
+    source: SourceEntry,
+    file: File,
+    read: u64,
+}
+
+impl VerifiedSourceReader {
+    /// Opens the source and verifies that it still matches the snapshot.
+    fn new(source: &SourceEntry) -> Result<Self, RnError> {
+        let file = File::open(&source.fs_path).map_err(read_failure)?;
+        let metadata = file.metadata().map_err(read_failure)?;
+        verify_source_snapshot(source, &metadata)?;
+        Ok(Self {
+            source: source.clone(),
+            file,
+            read: 0,
+        })
+    }
+}
+
+impl Read for VerifiedSourceReader {
+    /// Streams source bytes and verifies the snapshot again at EOF.
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        if count != 0 {
+            self.read = self
+                .read
+                .checked_add(count as u64)
+                .ok_or_else(|| io::Error::other("source size counter overflows"))?;
+            if self.read > self.source.size {
+                return Err(io::Error::other("source file grew while archiving"));
+            }
+            return Ok(count);
+        }
+        let metadata = self.file.metadata()?;
+        verify_source_after_read(&self.source, &metadata, self.read)
+            .map_err(|error| io::Error::other(error.message().to_owned()))?;
+        Ok(0)
+    }
+}
+
+/// Checks that a reopened source still matches the collection snapshot.
+fn verify_source_snapshot(
+    source: &SourceEntry,
+    metadata: &std::fs::Metadata,
+) -> Result<(), RnError> {
+    if !metadata.is_file()
+        || metadata.len() != source.size
+        || metadata.modified().ok() != source.modified
+    {
+        return Err(source_changed(
+            "source file changed before it could be archived",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks source invariants after the complete payload has been consumed.
+fn verify_source_after_read(
+    source: &SourceEntry,
+    metadata: &std::fs::Metadata,
+    written: u64,
+) -> Result<(), RnError> {
+    if written != source.size
+        || !metadata.is_file()
+        || metadata.len() != source.size
+        || metadata.modified().ok() != source.modified
+    {
+        return Err(source_changed("source file changed while archiving"));
+    }
+    Ok(())
+}
+
+/// Lists all entries of a 7z file after validating its header.
+pub fn list_sevenz_file(path: &Path, limits: &Limits) -> Result<Vec<SevenZEntry>, RnError> {
+    let archive = SevenZArchive::open(open_archive_file(path)?, limits)?;
+    Ok(archive.entries().to_vec())
+}
+
+/// Tests a 7z file by decoding every entry and checking declared CRCs.
+pub fn test_sevenz_file(path: &Path, limits: &Limits) -> Result<SevenZTestSummary, RnError> {
+    let mut archive = SevenZArchive::open(open_archive_file(path)?, limits)?;
+    archive.test(&CancelToken::new())
+}
+
+/// Extracts a 7z file into an existing confined directory.
+pub fn extract_sevenz_file(
+    archive_path: &Path,
+    destination: &Path,
+    overwrite: bool,
+    limits: &Limits,
+) -> Result<SevenZExtractSummary, RnError> {
+    let mut archive = SevenZArchive::open(open_archive_file(archive_path)?, limits)?;
+    let target = TargetDir::open(destination)?;
+    archive.extract(&target, overwrite, &CancelToken::new())
+}
+
+/// Opens an archive file with an `io-error` context on failure.
+fn open_archive_file(path: &Path) -> Result<File, RnError> {
+    File::open(path).map_err(|error| {
+        io_failure(
+            &format!("failed to open archive '{}'", path.display()),
+            error,
+        )
+    })
+}
+
+/// Drains one entry reader into `sink`, enforcing exact declared size and
+/// cooperative cancellation.
+fn drain_entry(
+    reader: &mut dyn Read,
+    expected: u64,
+    sink: &mut dyn Write,
+    cancel: &CancelToken,
+) -> Result<u64, RnError> {
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut written = 0_u64;
+    loop {
+        cancel.check()?;
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| map_sevenz_io_error(error, "failed to read 7z entry"))?;
+        if count == 0 {
+            break;
+        }
+        written = written
+            .checked_add(count as u64)
+            .ok_or_else(|| limit_error("7z extracted byte count overflows"))?;
+        if written > expected {
+            return Err(corrupt("7z entry exceeded its declared size"));
+        }
+        sink.write_all(&buffer[..count])
+            .map_err(|error| io_failure("failed to write extracted 7z entry", error))?;
+    }
+    if written != expected {
+        return Err(corrupt("7z entry is shorter than its declared size"));
+    }
+    Ok(written)
+}
+
+/// Applies safe permissions and mtime to a pending extracted file.
+fn apply_metadata(pending: &PendingFile, entry: &SevenZEntry) -> Result<(), RnError> {
+    #[cfg(unix)]
+    if let Some(mode) = entry.unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let safe_mode = 0o600 | (mode & 0o111);
+        pending.set_permissions(std::fs::Permissions::from_mode(safe_mode))?;
+    }
+    if let Some(modified) = entry.modified.and_then(TarTime::to_system_time) {
+        pending.set_modified_time(modified)?;
+    }
+    Ok(())
+}
+
+/// Wraps a later extraction failure with an incomplete-extraction message.
+fn incomplete_extraction(error: RnError, committed_files: u64) -> RnError {
+    if committed_files == 0 {
+        error
+    } else {
+        RnError::new(
+            error.code(),
+            format!(
+                "extraction incomplete after {committed_files} committed files: {}",
+                error.message()
+            ),
+        )
+    }
+}
+
+/// Returns a callback-abort error carrying no user-facing detail; the real
+/// error is recorded before returning it.
+fn callback_abort() -> SevenZError {
+    SevenZError::Other("RNarchive callback requested abort".into())
+}
+
+/// Maps a 7z library error to the stable public error code.
+fn map_sevenz_error(error: SevenZError) -> RnError {
+    match error {
+        SevenZError::BadSignature(_) => invalid_format("7z signature is invalid"),
+        SevenZError::UnsupportedVersion { .. } => {
+            unsupported_feature("unsupported 7z archive version")
+        }
+        SevenZError::ChecksumVerificationFailed => corrupt("7z checksum verification failed"),
+        SevenZError::NextHeaderCrcMismatch => corrupt("7z header checksum mismatch"),
+        SevenZError::Io(error, _) => map_sevenz_io_error(error, "failed to read 7z archive"),
+        SevenZError::FileOpen(error, _) => io_failure("failed to open 7z archive", error),
+        SevenZError::FileNotFound => corrupt("7z archive entry is missing"),
+        SevenZError::Other(message) => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("password") || lower.contains("encrypted") || lower.contains("aes") {
+                unsupported_feature("encrypted 7z archives are not supported")
+            } else if lower.contains("unsupported") || lower.contains("alternative method") {
+                unsupported_feature(format!("7z feature is not supported: {message}"))
+            } else {
+                corrupt(format!("7z structure is invalid: {message}"))
+            }
+        }
+        SevenZError::BadTerminatedStreamsInfo(_)
+        | SevenZError::BadTerminatedUnpackInfo
+        | SevenZError::BadTerminatedPackInfo(_)
+        | SevenZError::BadTerminatedSubStreamsInfo
+        | SevenZError::BadTerminatedHeader(_) => corrupt("7z header is truncated or malformed"),
+        SevenZError::ExternalUnsupported => {
+            unsupported_feature("external 7z header streams are not supported")
+        }
+        SevenZError::UnsupportedCompressionMethod(method) => {
+            if method.to_ascii_lowercase().contains("aes") {
+                unsupported_feature("encrypted 7z archives are not supported")
+            } else {
+                unsupported_method(format!("7z compression method is not supported: {method}"))
+            }
+        }
+        SevenZError::MaxMemLimited { .. } => limit_error("7z memory limit exceeded"),
+        SevenZError::PasswordRequired | SevenZError::MaybeBadPassword(_) => {
+            unsupported_feature("encrypted 7z archives are not supported")
+        }
+        SevenZError::Unsupported(message) => {
+            unsupported_feature(format!("7z feature is not supported: {message}"))
+        }
+        SevenZError::EntryLimitExceeded { .. } => limit_error("7z entry limit exceeded"),
+        SevenZError::TotalSizeLimitExceeded { .. } => limit_error("7z total size limit exceeded"),
+    }
+}
+
+/// Maps a lower-level 7z I/O error, preserving wrapped 7z error kinds.
+fn map_sevenz_io_error(error: io::Error, context: &str) -> RnError {
+    if let Some(inner) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<SevenZError>())
+    {
+        match inner {
+            SevenZError::ChecksumVerificationFailed => {
+                return corrupt("7z checksum verification failed");
+            }
+            SevenZError::MaxMemLimited { .. } => {
+                return limit_error("7z memory limit exceeded");
+            }
+            SevenZError::Unsupported(message) => {
+                return unsupported_feature(format!("7z feature is not supported: {message}"));
+            }
+            SevenZError::UnsupportedCompressionMethod(method) => {
+                if method.to_ascii_lowercase().contains("aes") {
+                    return unsupported_feature("encrypted 7z archives are not supported");
+                }
+                return unsupported_method(format!(
+                    "7z compression method is not supported: {method}"
+                ));
+            }
+            SevenZError::PasswordRequired | SevenZError::MaybeBadPassword(_) => {
+                return unsupported_feature("encrypted 7z archives are not supported");
+            }
+            _ => {}
+        }
+    }
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::UnexpectedEof => {
+            corrupt(format!("7z stream is invalid: {error}"))
+        }
+        _ => io_failure(context, error),
+    }
+}
+
+/// Maps a 7z writer error to `io-error` with context.
+fn sevenz_write_error(context: &str, error: SevenZError) -> RnError {
+    match error {
+        SevenZError::Io(error, _) => io_failure(context, error),
+        other => io_failure(context, io::Error::other(other)),
+    }
+}
+
+/// Formats a method ID as lowercase hex for diagnostics.
+fn method_id_hex(id: &[u8]) -> String {
+    let mut text = String::with_capacity(id.len() * 2);
+    for byte in id {
+        use std::fmt::Write as _;
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Converts a 7z FILETIME to the adapter's normalized Unix time.
+fn nt_time_to_tar_time(time: NtTime) -> Option<TarTime> {
+    let raw = u64::from(time);
+    const FILE_TIMES_PER_SECOND: u64 = 10_000_000;
+    const WINDOWS_TO_UNIX_SECONDS: i64 = 11_644_473_600;
+    let seconds = i64::try_from(raw / FILE_TIMES_PER_SECOND).ok()?;
+    let seconds = seconds.checked_sub(WINDOWS_TO_UNIX_SECONDS)?;
+    let nanos = u32::try_from((raw % FILE_TIMES_PER_SECOND) * 100).ok()?;
+    TarTime::new(seconds, nanos)
+}
+
+/// Escapes Unicode control characters in a display name.
+fn escape_display(name: &str) -> String {
+    let mut result = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_control() {
+            use std::fmt::Write as _;
+            let _ = write!(result, "\\u{{{:04X}}}", character as u32);
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+/// Constructs an `invalid-format` error.
+fn invalid_format(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::InvalidFormat, message)
+}
+
+/// Constructs a `corrupt-data` error.
+fn corrupt(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::CorruptData, message)
+}
+
+/// Constructs an `unsupported-feature` error.
+fn unsupported_feature(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::UnsupportedFeature, message)
+}
+
+/// Constructs an `unsupported-method` error.
+fn unsupported_method(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::UnsupportedMethod, message)
+}
+
+/// Constructs a `policy-denied` error.
+fn policy_error(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::PolicyDenied, message)
+}
+
+/// Constructs a `limit-exceeded` error.
+fn limit_error(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::LimitExceeded, message)
+}
+
+/// Constructs an environmental source-change error.
+fn source_changed(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::IoError, message)
+}
+
+/// Constructs an `io-error` with context.
+fn io_failure(context: &str, error: io::Error) -> RnError {
+    RnError::new(ErrorCode::IoError, format!("{context}: {error}"))
+}
+
+/// Maps a source read failure with context.
+fn read_failure(error: io::Error) -> RnError {
+    io_failure("failed to read 7z input", error)
+}
+
+/// Constructs an internal error for an unreachable validated-index mismatch.
+fn internal_error(message: &str) -> RnError {
+    RnError::new(ErrorCode::InternalError, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    /// Level 0 maps to COPY; every quality level maps to LZMA2 with the fixed
+    /// profile dictionary and stays within the default memory budget.
+    fn creation_levels_map_to_copy_or_fixed_dictionary_lzma2() {
+        let limits = Limits::default();
+        let copy = sevenz_content_method(0, &limits).expect("COPY configuration");
+        assert_eq!(copy.method, EncoderMethod::COPY);
+        assert!(copy.options.is_none());
+        for level in 1..=9 {
+            let configuration = sevenz_content_method(level, &limits).expect("LZMA2 configuration");
+            assert_eq!(configuration.method, EncoderMethod::LZMA2);
+            let options = configuration.options.as_ref().expect("LZMA2 options");
+            assert_eq!(options.get_lzma_dict_size(), SEVENZ_DICTIONARY_BYTES);
+        }
+    }
+}

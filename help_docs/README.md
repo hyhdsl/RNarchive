@@ -8,6 +8,7 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 - [tar and gzip usage and limits](tar-gzip.md) — raw tar and tar.gz support, PAX/ustar/GNU name rules, and gzip stream behavior.
 - [tar.bz2 usage and limits](tar-bz2.md) — bzip2 levels, concatenated streams, CRCs and tar.bz2 creation/reading rules.
 - [tar.xz usage and limits](tar-xz.md) — XZ LZMA2 presets, check types, filters, memory limits and tar.xz creation/reading rules.
+- [7z usage and limits](sevenz.md) — whitelist codecs/filters, COPY/LZMA2 creation, solid reading, limits and security rules.
 - [Contributing](../CONTRIBUTING.md) — development workflow, DCO, and contribution requirements.
 - [Security policy](../SECURITY.md) — private vulnerability reporting and supported versions.
 - [License](../LICENSE) — GNU General Public License, version 3 or later.

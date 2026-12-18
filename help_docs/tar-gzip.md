@@ -13,7 +13,7 @@ rnarchive info <archive>
 rnarchive test <archive>
 ```
 
-Formats are detected from content, not from the filename. A gzip magic starts the tar.gz reader; `BZh` starts the tar.bz2 reader; XZ magic starts the tar.xz reader; ZIP signatures select ZIP; other inputs are tried as tar. Creation uses `--format`, or infers `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, or `.txz` (7z is still recognized as planned but unsupported). Explicit `-t` is authoritative.
+Formats are detected from content, not from the filename. A gzip magic starts the tar.gz reader; `BZh` starts the tar.bz2 reader; XZ magic starts the tar.xz reader; ZIP signatures select ZIP; 7z magic selects the 7z reader; other inputs are tried as tar. Creation uses `--format`, or infers `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, or `.txz` (7z is also supported; see [7z usage](sevenz.md)). Explicit `-t` is authoritative.
 
 Input paths must be relative to the current directory and must not contain `..`. The output parent directory must exist, and the output archive must not be inside an input directory or overwrite an input file. The destination directory for extraction must already exist.
 
@@ -46,7 +46,7 @@ Input paths must be relative to the current directory and must not contain `..`.
 
 ## Not yet supported
 
-- 7z, encryption/signatures, multi-volume archives, hard/special entries, sparse tar, xattrs/ACLs, and archive modification.
+- encryption/signatures, multi-volume archives, hard/special entries, sparse tar, xattrs/ACLs, and archive modification.
 - Directory modification times, group/world permission bits, and whole-archive rollback are not restored or promised.
 - tar `test` cannot detect arbitrary content corruption; compressed tar wrappers
   check whole-stream CRCs only. Use ZIP when per-entry CRC validation is needed.

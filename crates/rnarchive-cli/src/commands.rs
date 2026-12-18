@@ -15,6 +15,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use rnarchive::archive::sevenz::{
+    SevenZArchive, SevenZCreateOptions, SevenZEntry, create_sevenz_file, extract_sevenz_file,
+};
 use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarEntry, TarStreamFormat, create_tar_file, extract_tar_file,
     list_tar_file, test_tar_file,
@@ -30,8 +33,8 @@ use crate::cli::{Command, CreateArgs, ExtractArgs, Format, ReadArgs};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Archive families the content-based read dispatcher can currently handle.
 ///
-/// ZIP and tar use different container parsers; tar.gz, tar.bz2 and tar.xz are
-/// tar behind their respective stream wrappers. The enum carries only the
+/// ZIP, 7z and tar use different container parsers; tar.gz, tar.bz2 and tar.xz
+/// are tar behind their respective stream wrappers. The enum carries only the
 /// family, never a trusted filename extension.
 enum ReadFormat {
     /// ZIP container (local/EOCD/ZIP64 structures).
@@ -44,13 +47,15 @@ enum ReadFormat {
     TarBz2,
     /// tar stream wrapped in one or more XZ streams.
     TarXz,
+    /// 7z whitelist container.
+    SevenZ,
 }
 
 impl ReadFormat {
-    /// Returns the tar-family stream format, or `None` for ZIP.
+    /// Returns the tar-family stream format, or `None` for non-tar formats.
     fn tar_stream_format(self) -> Option<TarStreamFormat> {
         match self {
-            Self::Zip => None,
+            Self::Zip | Self::SevenZ => None,
             Self::Tar => Some(TarStreamFormat::Tar),
             Self::TarGz => Some(TarStreamFormat::Gzip),
             Self::TarBz2 => Some(TarStreamFormat::Bzip2),
@@ -66,6 +71,7 @@ impl ReadFormat {
             Self::TarGz => "tar.gz",
             Self::TarBz2 => "tar.bz2",
             Self::TarXz => "tar.xz",
+            Self::SevenZ => "7z",
         }
     }
 }
@@ -92,9 +98,11 @@ pub fn execute(command: Command) -> Result<(), RnError> {
 /// - ZIP and tar.gz default to Deflate level 6 and accept `0..=9`;
 /// - tar.bz2 defaults to block level 9 and accepts `0..=9` (0 maps to 1);
 /// - tar.xz defaults to LZMA2 preset 6 with CRC64 and accepts preset `0..=9`;
+/// - 7z defaults to non-solid LZMA2 level 6 with a 16 MiB dictionary; level 0
+///   uses COPY and levels 1..=9 select LZMA2 quality presets;
 /// - raw tar has no compressor, so any explicit `--level` is a usage error
 ///   rather than a silently ignored option;
-/// - known-but-unimplemented formats return `unsupported-feature`.
+/// - all creation format names in the v0.1.0 vocabulary are implemented.
 ///
 /// Library creators collect/validate inputs and open the output through the
 /// confined temporary-file layer, so this function never independently creates
@@ -188,7 +196,19 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
                 &limits,
             )?;
         }
-        Format::SevenZ => return Err(unsupported_format()),
+        Format::SevenZ => {
+            let options = SevenZCreateOptions {
+                level: args.level.unwrap_or(6),
+                reproducible: args.reproducible,
+            };
+            create_sevenz_file(
+                &args.output,
+                &args.inputs,
+                args.overwrite,
+                &options,
+                &limits,
+            )?;
+        }
     }
     Ok(())
 }
@@ -217,6 +237,9 @@ fn extract(args: ExtractArgs) -> Result<(), RnError> {
                 &limits,
             )?;
         }
+        ReadFormat::SevenZ => {
+            extract_sevenz_file(&args.archive, &args.directory, args.overwrite, &limits)?;
+        }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             extract_tar_file(
                 &args.archive,
@@ -232,12 +255,13 @@ fn extract(args: ExtractArgs) -> Result<(), RnError> {
     Ok(())
 }
 
-/// Lists entries using a common human-readable table for ZIP and tar families.
+/// Lists entries using a common human-readable table for ZIP, 7z and tar families.
 ///
-/// ZIP entries come from validated central/local headers. Tar entries require
-/// draining the stream (and its wrapper), so this command may do full
-/// decompression even though it writes no files. Control/non-UTF-8 name bytes
-/// are escaped by the adapters' `display_name` before printing.
+/// ZIP entries come from validated central/local headers; 7z entries come from
+/// the validated 7z header; tar entries require draining the stream (and its
+/// wrapper), so this command may do full decompression even though it writes no
+/// files. Control/non-UTF-8 name bytes are escaped by the adapters'
+/// `display_name` before printing.
 fn list(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
@@ -259,6 +283,13 @@ fn list(args: ReadArgs) -> Result<(), RnError> {
                 );
             }
         }
+        ReadFormat::SevenZ => {
+            let archive = open_sevenz(&args.archive)?;
+            print_list_header();
+            for entry in archive.entries() {
+                print_sevenz_list_row(entry);
+            }
+        }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             let stream_format = format
                 .tar_stream_format()
@@ -275,11 +306,11 @@ fn list(args: ReadArgs) -> Result<(), RnError> {
 
 /// Prints archive-level information for humans.
 ///
-/// ZIP reports declared compression totals, ZIP64/comment metadata. Tar reports
-/// counts and total file bytes rather than a compressed size because its
-/// compressed size is not a sum of per-entry containers (and raw tar is not
-/// compressed at all). Output layout is stable enough for tests but is not a
-/// JSON/machine-readable API.
+/// ZIP reports declared compression totals, ZIP64/comment metadata. 7z reports
+/// entry counts and total file bytes. Tar reports counts and total file bytes
+/// rather than a compressed size because its compressed size is not a sum of
+/// per-entry containers (and raw tar is not compressed at all). Output layout is
+/// stable enough for tests but is not a JSON/machine-readable API.
 fn info(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
@@ -294,6 +325,15 @@ fn info(args: ReadArgs) -> Result<(), RnError> {
             println!("Compressed size: {}", info.compressed_size);
             println!("ZIP64: {}", if info.zip64 { "yes" } else { "no" });
             println!("Comment length: {}", info.comment_length);
+        }
+        ReadFormat::SevenZ => {
+            let archive = open_sevenz(&args.archive)?;
+            let info = archive.info();
+            println!("Format: 7z");
+            println!("Entries: {}", info.entries);
+            println!("Regular files: {}", info.files);
+            println!("Directories: {}", info.directories);
+            println!("File bytes: {}", info.file_bytes);
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             let stream_format = format
@@ -326,12 +366,13 @@ fn info(args: ReadArgs) -> Result<(), RnError> {
 
 /// Verifies an archive without writing extracted files.
 ///
-/// ZIP recomputes each entry's CRC-32 and size. Raw tar checks header/path/data
-/// structure and stream length only (tar has no per-entry checksum). tar.gz and
-/// tar.bz2 validate their wrapper CRCs; tar.xz validates the stream/check
-/// selected by the XZ header. The printed message deliberately names the
-/// wrapper guarantee so tar's lack of a per-entry checksum is not hidden behind
-/// ZIP's "verified" wording.
+/// ZIP recomputes each entry's CRC-32 and size. 7z decodes each entry and
+/// validates its declared CRC/size. Raw tar checks header/path/data structure
+/// and stream length only (tar has no per-entry checksum). tar.gz and tar.bz2
+/// validate their wrapper CRCs; tar.xz validates the stream/check selected by
+/// the XZ header. The printed message deliberately names the wrapper guarantee
+/// so tar's lack of a per-entry checksum is not hidden behind ZIP's "verified"
+/// wording.
 fn test(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
@@ -339,6 +380,15 @@ fn test(args: ReadArgs) -> Result<(), RnError> {
     match format {
         ReadFormat::Zip => {
             let mut archive = open_zip(&args.archive, args.zip_name_encoding)?;
+            let cancel = CancelToken::new();
+            let summary = archive.test(&cancel)?;
+            println!(
+                "OK: {} files, {} bytes verified",
+                summary.files, summary.bytes
+            );
+        }
+        ReadFormat::SevenZ => {
+            let mut archive = open_sevenz(&args.archive)?;
             let cancel = CancelToken::new();
             let summary = archive.test(&cancel)?;
             println!(
@@ -356,7 +406,7 @@ fn test(args: ReadArgs) -> Result<(), RnError> {
                 ReadFormat::TarGz => "gzip CRC verified; tar has no per-file checksum",
                 ReadFormat::TarBz2 => "bzip2 CRC verified; tar has no per-file checksum",
                 ReadFormat::TarXz => "xz stream validated; tar has no per-file checksum",
-                ReadFormat::Zip => unreachable!("ZIP handled above"),
+                ReadFormat::Zip | ReadFormat::SevenZ => unreachable!("non-tar handled above"),
             };
             println!(
                 "OK: {} files, {} bytes checked ({wrapper_note})",
@@ -389,6 +439,15 @@ fn print_list_row(size: u64, modified: &str, kind: EntryKind, name: &str) {
 
 /// Formats one tar entry as a table row (including nanosecond mtime when set).
 fn print_tar_list_row(entry: &TarEntry) {
+    let modified = entry
+        .modified()
+        .map(|time| time.to_string())
+        .unwrap_or_else(|| "-------------------".to_owned());
+    print_list_row(entry.size(), &modified, entry.kind(), &entry.display_name());
+}
+
+/// Formats one 7z entry as a table row.
+fn print_sevenz_list_row(entry: &SevenZEntry) {
     let modified = entry
         .modified()
         .map(|time| time.to_string())
@@ -431,6 +490,21 @@ fn open_zip(
     ZipArchive::open_with_options(file, &ZipReadOptions { name_encoding }, &Limits::default())
 }
 
+/// Opens a file as a 7z archive with the default v0.1.0 limits.
+///
+/// Called only after [`detect_read_format`] has selected 7z. File-open failures
+/// are reported as `io-error` with the path; malformed/unsupported structures
+/// are classified by `SevenZArchive::open` itself.
+fn open_sevenz(path: &Path) -> Result<SevenZArchive<File>, RnError> {
+    let file = File::open(path).map_err(|error| {
+        RnError::new(
+            ErrorCode::IoError,
+            format!("failed to open archive '{}': {error}", path.display()),
+        )
+    })?;
+    SevenZArchive::open(file, &Limits::default())
+}
+
 /// Classifies an archive by its first eight bytes.
 ///
 /// Content, not extension, decides the adapter:
@@ -439,9 +513,9 @@ fn open_zip(
 ///   the tar parser will reject a wrapped payload that is not a supported tar);
 /// - ZIP local-header/EOCD signatures, or an `MZ` prefix that the ZIP reader
 ///   will classify as a rejected SFX archive, select ZIP;
-/// - recognized 7z and RAR magics return `unsupported-feature` so those files
-///   are not misreported as generic corrupt input (RAR is deferred out of
-///   v0.1.0 and has no backend);
+/// - 7z magic selects the 7z whitelist adapter;
+/// - RAR magic returns `unsupported-feature` (RAR is deferred out of v0.1.0 and
+///   has no backend);
 /// - every other file is routed to the tar parser, whose first-block checks
 ///   return `invalid-format` for non-tar text and `corrupt-data` for a damaged
 ///   tar stream.
@@ -473,6 +547,9 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     if magic.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
         return Ok(ReadFormat::TarXz);
     }
+    if magic.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Ok(ReadFormat::SevenZ);
+    }
     /// ZIP local-file-header signature `PK\x03\x04`.
     const ZIP_LOCAL: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
     /// ZIP end-of-central-directory signature `PK\x05\x06`.
@@ -483,7 +560,7 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     if recognized_unsupported_format(magic) {
         return Err(RnError::new(
             ErrorCode::UnsupportedFeature,
-            "only ZIP, tar, tar.gz, tar.bz2 and tar.xz archives are supported in this milestone",
+            "only ZIP, 7z, tar, tar.gz, tar.bz2 and tar.xz archives are supported in this milestone",
         ));
     }
     Ok(ReadFormat::Tar)
@@ -491,11 +568,10 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
 
 /// Returns whether `magic` identifies a known archive family not yet wired.
 ///
-/// The signatures are the on-disk magics for 7z and RAR. gzip, bzip2 and XZ
-/// are intentionally absent because they are handled as tar wrappers before
-/// this check; RAR has no backend (ADR-0004) and 7z is not implemented yet.
+/// The only recognized unsupported magic is RAR. gzip, bzip2, XZ and 7z are
+/// handled by their adapters before this check; RAR has no backend (ADR-0004).
 fn recognized_unsupported_format(magic: &[u8]) -> bool {
-    magic.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) || magic.starts_with(b"Rar!")
+    magic.starts_with(b"Rar!")
 }
 
 /// Infers a creation format only from an unambiguous output extension.
@@ -504,8 +580,7 @@ fn recognized_unsupported_format(magic: &[u8]) -> bool {
 /// the final extension (and checking the full lowercase name for compound
 /// `.tar.gz`/`.tar.bz2`/`.tar.xz` forms). Short aliases `.tgz`, `.tbz2`, `.txz`
 /// are accepted. Unknown or missing extensions return a usage error: the CLI
-/// never guesses a format from a bare filename. `7z` is recognized but its
-/// writer is not implemented yet, so `create` maps it to `unsupported-feature`.
+/// never guesses a format from a bare filename.
 fn infer_format(output: &Path) -> Result<Format, RnError> {
     let extension = output
         .extension()
@@ -546,13 +621,4 @@ fn infer_format(output: &Path) -> Result<Format, RnError> {
             "cannot infer archive format from output path; use --format <format>",
         )),
     }
-}
-
-/// Creates the stable unsupported-feature error for known creation formats
-/// whose writers are not implemented yet (currently 7z).
-fn unsupported_format() -> RnError {
-    RnError::new(
-        ErrorCode::UnsupportedFeature,
-        "only ZIP, tar, tar.gz, tar.bz2 and tar.xz creation are available in this milestone",
-    )
 }

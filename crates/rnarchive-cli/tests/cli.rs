@@ -175,17 +175,16 @@ fn malformed_create_arguments_are_usage_errors() {
 }
 
 #[test]
-/// Known unimplemented creation formats are unsupported-feature, while a plain
-/// non-archive read fails as invalid-format without creating files.
+/// A deferred RAR archive is unsupported-feature, while a plain non-archive
+/// read fails as invalid-format without creating files.
 fn unsupported_formats_and_non_zip_files_fail_cleanly() {
     let temp = TempDir::new();
-    let output = run_in(
-        temp.path(),
-        &["create", "-t", "7z", "-o", "out.7z", "input.txt"],
-    );
+    let rar = temp.path().join("archive.rar");
+    fs::write(&rar, b"Rar!\x1a\x07\x00").expect("write RAR magic");
+    let rar_text = rar.to_string_lossy().into_owned();
+    let output = run(&["list", &rar_text]);
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("[unsupported-feature]"));
-    assert!(!temp.path().join("out.7z").exists());
 
     let plain = temp.path().join("plain.txt");
     fs::write(&plain, b"this is not an archive").expect("write plain file");
@@ -904,6 +903,129 @@ fn tar_bz2_and_tar_xz_commands_round_trip() {
         "{}",
         text(&tested_padded.stderr)
     );
+}
+
+#[test]
+/// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
+/// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
+/// empty files/directories.
+fn sevenz_commands_round_trip_and_levels() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(input.join("nested")).expect("create nested input");
+    fs::create_dir_all(input.join("empty-dir")).expect("create empty input dir");
+    let payload = b"7z payload ".repeat(300);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("nested").join("empty.txt"), b"").expect("write empty source");
+    fs::write(input.join("nested").join("note.txt"), b"nested note").expect("write nested");
+
+    let created = run_in(&work, &["create", "-o", "../sample.7z", "data"]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let copy_created = run_in(
+        &work,
+        &["create", "-t", "7z", "-l", "0", "-o", "../copy.7z", "data"],
+    );
+    assert!(
+        copy_created.status.success(),
+        "{}",
+        text(&copy_created.stderr)
+    );
+    let high_created = run_in(&work, &["create", "-l", "9", "-o", "../high.7z", "data"]);
+    assert!(
+        high_created.status.success(),
+        "{}",
+        text(&high_created.stderr)
+    );
+
+    let sample = temp.path().join("sample.7z");
+    let copy = temp.path().join("copy.7z");
+    let high = temp.path().join("high.7z");
+    let sample_text = sample.to_string_lossy().into_owned();
+    let copy_text = copy.to_string_lossy().into_owned();
+    let high_text = high.to_string_lossy().into_owned();
+    assert_eq!(
+        &fs::read(&sample).unwrap()[0..6],
+        &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+    );
+
+    let listed = run(&["list", &sample_text]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    let list_text = text(&listed.stdout);
+    for expected in ["data/hello.txt", "data/nested/empty.txt", "data/empty-dir"] {
+        assert!(list_text.contains(expected), "missing 7z entry {expected}");
+    }
+    let listed_copy = run(&["list", &copy_text]);
+    let listed_high = run(&["list", &high_text]);
+    assert!(listed_copy.status.success() && listed_high.status.success());
+    assert_eq!(text(&listed_copy.stdout), list_text);
+    assert_eq!(text(&listed_high.stdout), list_text);
+
+    let info = run(&["info", &sample_text]);
+    assert!(info.status.success());
+    let info_text = text(&info.stdout);
+    assert!(info_text.contains("Format: 7z\n"));
+    assert!(info_text.contains("Regular files: 3"));
+    let tested = run(&["test", &sample_text]);
+    assert!(tested.status.success());
+    assert!(text(&tested.stdout).contains("verified"));
+
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create output dir");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run(&["extract", "-C", &out_text, &sample_text]);
+    assert!(
+        extracted.status.success(),
+        "7z extract failed: {}",
+        text(&extracted.stderr)
+    );
+    assert_eq!(
+        fs::read(out.join("data").join("hello.txt")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        fs::read(out.join("data").join("nested").join("note.txt")).unwrap(),
+        b"nested note"
+    );
+    assert_eq!(
+        fs::read(out.join("data").join("nested").join("empty.txt")).unwrap(),
+        b""
+    );
+    assert!(out.join("data").join("empty-dir").is_dir());
+
+    let conflict = run(&["extract", "-C", &out_text, &sample_text]);
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(text(&conflict.stderr).contains("[already-exists]"));
+    let overwrite = run(&["extract", "--overwrite", "-C", &out_text, &sample_text]);
+    assert!(overwrite.status.success(), "{}", text(&overwrite.stderr));
+
+    for (prefix, suffix) in [("repro-one", "7z"), ("repro-two", "7z")] {
+        let output = run_in(
+            &work,
+            &[
+                "create",
+                "--reproducible",
+                "-o",
+                &format!("../{prefix}.{suffix}"),
+                "data",
+            ],
+        );
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+    assert_eq!(
+        fs::read(temp.path().join("repro-one.7z")).unwrap(),
+        fs::read(temp.path().join("repro-two.7z")).unwrap()
+    );
+    let repro_one = temp.path().join("repro-one.7z");
+    let repro_one_text = repro_one.to_string_lossy().into_owned();
+    let repro_list = run(&["list", &repro_one_text]);
+    assert!(repro_list.status.success());
+    assert!(text(&repro_list.stdout).contains("1980-01-01 00:00:00"));
+
+    let bad_level = run_in(&work, &["create", "-l", "10", "-o", "../bad.7z", "data"]);
+    assert_eq!(bad_level.status.code(), Some(2));
+    assert!(text(&bad_level.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad.7z").exists());
 }
 
 #[cfg(unix)]
