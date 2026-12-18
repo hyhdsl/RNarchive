@@ -37,6 +37,25 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+  policy:
+    name: policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install pinned cargo-deny
+        run: |
+          archive="cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o "/tmp/${archive}" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/${archive}"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp
+          install "/tmp/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
+
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo-deny check
+
   windows:
     name: windows (${{ matrix.target }})
     runs-on: windows-latest

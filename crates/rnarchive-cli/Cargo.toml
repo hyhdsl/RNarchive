@@ -16,4 +16,4 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-rnarchive = { path = "../rnarchive" }
+rnarchive = { path = "../rnarchive", version = "0.1.0" }
