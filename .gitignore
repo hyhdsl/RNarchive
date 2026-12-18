@@ -1,0 +1,6 @@
+/target/
+**/*.profraw
+**/*.profdata
+*.pdb
+.DS_Store
+Thumbs.db

@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1
+
+      - name: Check formatting and lint rules
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  windows:
+    name: windows (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-pc-windows-msvc
+          - i686-pc-windows-msvc
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install pinned Rust toolchain and target
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1
+          rustup target add --toolchain 1.100.1 ${{ matrix.target }}
+
+      - name: Run tests for target
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build target binary
+        run: cargo build --workspace --locked --target ${{ matrix.target }}
+
+      - name: Smoke-test version binary
+        shell: pwsh
+        run: |
+          $exe = Join-Path "target" "${{ matrix.target }}/debug/rnarchive.exe"
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Missing binary: $exe"
+          }
+          $output = & $exe
+          if ($LASTEXITCODE -ne 0) {
+            throw "rnarchive exited with $LASTEXITCODE"
+          }
+          Write-Host $output
+          if ($output -ne "rnarchive 0.1.0") {
+            throw "Unexpected version output: $output"
+          }
+
+  linux:
+    name: linux (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - i686-unknown-linux-gnu
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install 32-bit build dependencies
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib libc6-dev-i386
+
+      - name: Install pinned Rust toolchain and target
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1
+          rustup target add --toolchain 1.100.1 ${{ matrix.target }}
+
+      - name: Run tests for target
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build target binary
+        run: cargo build --workspace --locked --target ${{ matrix.target }}
+
+      - name: Smoke-test version binary
+        run: |
+          binary="target/${{ matrix.target }}/debug/rnarchive"
+          test -x "$binary"
+          test "$("$binary")" = "rnarchive 0.1.0"

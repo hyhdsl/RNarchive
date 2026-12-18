@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rnarchive",
+    "crates/rnarchive-io",
+    "crates/rnarchive-kernels",
+    "crates/rnarchive-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+authors = ["RNarchive contributors"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hyhdsl/RNarchive"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
