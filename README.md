@@ -86,6 +86,7 @@ rnarchive extract -C ../extracted-7z ../bundle.7z
 
 - [Documentation index](help_docs/README.md)
 - [Format and metadata compatibility](help_docs/compatibility.md)
+- [Installing RNarchive](help_docs/installation.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [License](LICENSE)

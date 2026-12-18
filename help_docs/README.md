@@ -10,6 +10,7 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 - [tar.xz usage and limits](tar-xz.md) — XZ LZMA2 presets, check types, filters, memory limits and tar.xz creation/reading rules.
 - [7z usage and limits](sevenz.md) — whitelist codecs/filters, COPY/LZMA2 creation, solid reading, limits and security rules.
 - [Format and metadata compatibility matrix](compatibility.md) — command matrix, read methods, rejected features and metadata restoration.
+- [Installing RNarchive](installation.md) — Windows MSI variants, Linux glibc/musl archives, checksum and build provenance guidance.
 - [Contributing](../CONTRIBUTING.md) — development workflow, DCO, and contribution requirements.
 - [Security policy](../SECURITY.md) — private vulnerability reporting and supported versions.
 - [License](../LICENSE) — GNU General Public License, version 3 or later.
