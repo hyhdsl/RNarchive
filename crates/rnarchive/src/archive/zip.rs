@@ -3,7 +3,8 @@
 //! ZIP container reader and writer for the v0.1.0 profile.
 //!
 //! Supported: Store, raw Deflate, ZIP64, UTF-8 names, CP437 name fallback,
-//! regular files, directories, and per-entry CRC-32 verification.
+//! explicit legacy-name encodings on read (ADR-0005), regular files,
+//! directories, and per-entry CRC-32 verification.
 //! Unsupported: encryption, multi-disk archives, prefixed/SFX archives,
 //! Deflate64 and other methods, links and special entries.
 //!
@@ -39,11 +40,14 @@
 //! removes. Names are UTF-8 only in this profile.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use encoding_rs::{BIG5, EUC_KR, Encoding, GB18030, GBK, SHIFT_JIS, UTF_8, WINDOWS_1252};
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -286,6 +290,122 @@ impl Default for ZipCreateOptions {
     }
 }
 
+/// Explicit interpretation of ZIP entry names that lack the UTF-8 flag.
+///
+/// This is a read-only option (ADR-0005): names with general-purpose flag bit
+/// 11 set are always strict UTF-8 and are not affected by this choice. For
+/// unmarked names the default remains the fixed CP437 table; selecting another
+/// encoding is an explicit opt-in for legacy archives. File content bytes are
+/// never transcoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZipNameEncoding {
+    /// The default legacy fallback: IBM code page 437.
+    Cp437,
+    /// Strict UTF-8 for archives whose producer omitted the UTF-8 flag.
+    Utf8,
+    /// GB18030 (a superset of GBK/GB2312).
+    Gb18030,
+    /// WHATWG GBK/GB2312-compatible decoding.
+    Gbk,
+    /// Traditional Chinese Big5.
+    Big5,
+    /// Japanese Shift_JIS.
+    ShiftJis,
+    /// Korean EUC-KR.
+    EucKr,
+    /// Windows-1252 (Western European legacy encoding).
+    Windows1252,
+}
+
+impl ZipNameEncoding {
+    /// Returns the canonical lower-case name accepted by CLI/profile.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cp437 => "cp437",
+            Self::Utf8 => "utf-8",
+            Self::Gb18030 => "gb18030",
+            Self::Gbk => "gbk",
+            Self::Big5 => "big5",
+            Self::ShiftJis => "shift_jis",
+            Self::EucKr => "euc-kr",
+            Self::Windows1252 => "windows-1252",
+        }
+    }
+
+    /// Returns the encoding_rs decoder for this choice, or `None` for CP437
+    /// (which uses the project's fixed table instead of WHATWG decoding).
+    fn encoding_rs(self) -> Option<&'static Encoding> {
+        match self {
+            Self::Cp437 => None,
+            Self::Utf8 => Some(UTF_8),
+            Self::Gb18030 => Some(GB18030),
+            Self::Gbk => Some(GBK),
+            Self::Big5 => Some(BIG5),
+            Self::ShiftJis => Some(SHIFT_JIS),
+            Self::EucKr => Some(EUC_KR),
+            Self::Windows1252 => Some(WINDOWS_1252),
+        }
+    }
+}
+
+impl fmt::Display for ZipNameEncoding {
+    /// Displays the canonical lower-case encoding name.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ZipNameEncoding {
+    type Err = String;
+
+    /// Parses a canonical name or a WHATWG label alias for one of the
+    /// whitelisted encodings. Unknown labels and non-whitelisted encodings are
+    /// usage errors, not silent fallbacks.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let label = value.trim();
+        if label.eq_ignore_ascii_case("cp437")
+            || label.eq_ignore_ascii_case("cp-437")
+            || label.eq_ignore_ascii_case("ibm437")
+        {
+            return Ok(Self::Cp437);
+        }
+        let encoding = Encoding::for_label_no_replacement(label.as_bytes()).ok_or_else(|| {
+            format!(
+                "unsupported ZIP name encoding '{value}'; expected one of: cp437, utf-8, \
+                 gb18030, gbk, big5, shift_jis, euc-kr, windows-1252"
+            )
+        })?;
+        if std::ptr::eq(encoding, UTF_8) {
+            Ok(Self::Utf8)
+        } else if std::ptr::eq(encoding, GB18030) {
+            Ok(Self::Gb18030)
+        } else if std::ptr::eq(encoding, GBK) {
+            Ok(Self::Gbk)
+        } else if std::ptr::eq(encoding, BIG5) {
+            Ok(Self::Big5)
+        } else if std::ptr::eq(encoding, SHIFT_JIS) {
+            Ok(Self::ShiftJis)
+        } else if std::ptr::eq(encoding, EUC_KR) {
+            Ok(Self::EucKr)
+        } else if std::ptr::eq(encoding, WINDOWS_1252) {
+            Ok(Self::Windows1252)
+        } else {
+            Err(format!(
+                "unsupported ZIP name encoding '{value}'; expected one of: cp437, utf-8, \
+                 gb18030, gbk, big5, shift_jis, euc-kr, windows-1252"
+            ))
+        }
+    }
+}
+
+/// Options controlling ZIP read/list/info/test/extract behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ZipReadOptions {
+    /// Explicit encoding for names without the UTF-8 flag; `None` keeps the
+    /// profile default CP437. UTF-8-flagged names always stay UTF-8.
+    pub name_encoding: Option<ZipNameEncoding>,
+}
+
 /// Summary of a completed ZIP creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreateSummary {
@@ -332,10 +452,12 @@ pub struct ZipInfo {
 
 /// A parsed ZIP entry with validated local header information.
 ///
-/// Instances are produced only by [`ZipArchive::open`] after both the central
-/// directory and the corresponding local header have passed validation. The
-/// raw name bytes are retained for local-header comparison; `name` is the
-/// decoded UTF-8/CP437 display name; `path` is the host-validated destination.
+/// Instances are produced only by [`ZipArchive::open`] or
+/// [`ZipArchive::open_with_options`] after both the central directory and the
+/// corresponding local header have passed validation. The raw name bytes are
+/// retained for local-header comparison; `name` is the decoded display name
+/// (UTF-8, CP437, or the explicitly selected legacy encoding); `path` is the
+/// host-validated destination.
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
     /// Decoded archive name exactly as stored (including a directory's trailing `/`).
@@ -467,7 +589,22 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// `list`/`info` can use the returned index without touching payload data;
     /// `test`/`extract` later stream and checksum each payload through the same
     /// reader. The function itself never writes filesystem output.
-    pub fn open(mut reader: R, limits: &Limits) -> Result<Self, RnError> {
+    pub fn open(reader: R, limits: &Limits) -> Result<Self, RnError> {
+        Self::open_with_options(reader, &ZipReadOptions::default(), limits)
+    }
+
+    /// Opens and validates a ZIP archive with explicit read options.
+    ///
+    /// [`ZipReadOptions::name_encoding`] affects only names without the UTF-8
+    /// flag; flagged names are always strict UTF-8. A selected legacy encoding
+    /// is decoded strictly (malformed bytes are `corrupt-data`), and decoded
+    /// names still pass `SafePath`, duplicate detection and all limits.
+    /// `options` defaults to CP437 fallback when `name_encoding` is `None`.
+    pub fn open_with_options(
+        mut reader: R,
+        options: &ZipReadOptions,
+        limits: &Limits,
+    ) -> Result<Self, RnError> {
         let archive_len = reader
             .seek(SeekFrom::End(0))
             .map_err(|error| io_failure("failed to determine archive length", error))?;
@@ -684,7 +821,7 @@ impl<R: Read + Seek> ZipArchive<R> {
             // A name with explicit UTF-8 bit must be valid UTF-8; otherwise the
             // deterministic CP437 fallback is used. Backslash is rejected for
             // cross-platform path consistency (ZIP names use `/`).
-            let name = decode_name(&name_bytes, flags & FLAG_UTF8 != 0)?;
+            let name = decode_name(&name_bytes, flags & FLAG_UTF8 != 0, options.name_encoding)?;
             validate_entry_name(&name)?;
 
             // ZIP64 fields are present only for the specific central fields
@@ -1233,11 +1370,35 @@ pub fn create_zip_file(
 /// A library-side convenience wrapper using fresh default limits and a private
 /// cancellation token. The destination directory must already exist; the
 /// archive is fully validated before `TargetDir` is opened for writes so a
-/// malformed archive cannot even cause destination probing.
+/// malformed archive cannot even cause destination probing. This wrapper uses
+/// default [`ZipReadOptions`] (CP437 fallback for unmarked names).
 pub fn extract_zip_file(
     archive_path: &Path,
     destination: &Path,
     overwrite: bool,
+    limits: &Limits,
+) -> Result<ExtractSummary, RnError> {
+    extract_zip_file_with_options(
+        archive_path,
+        destination,
+        overwrite,
+        &ZipReadOptions::default(),
+        limits,
+    )
+}
+
+/// Opens a ZIP archive with explicit read options and extracts it into an
+/// existing confined directory.
+///
+/// [`ZipReadOptions::name_encoding`] is applied when the archive is opened and
+/// therefore controls decoded names/paths for this extraction. The destination
+/// directory must already exist; the archive is fully validated before
+/// `TargetDir` is opened for writes.
+pub fn extract_zip_file_with_options(
+    archive_path: &Path,
+    destination: &Path,
+    overwrite: bool,
+    options: &ZipReadOptions,
     limits: &Limits,
 ) -> Result<ExtractSummary, RnError> {
     let file = File::open(archive_path).map_err(|error| {
@@ -1246,7 +1407,7 @@ pub fn extract_zip_file(
             error,
         )
     })?;
-    let mut archive = ZipArchive::open(file, limits)?;
+    let mut archive = ZipArchive::open_with_options(file, options, limits)?;
     let target = TargetDir::open(destination)?;
     let cancel = CancelToken::new();
     archive.extract(&target, overwrite, &cancel)
@@ -1603,19 +1764,50 @@ fn write_central_record(output: &mut PendingFile, record: &CentralRecord) -> Res
     Ok(())
 }
 
-/// Decodes a ZIP entry name according to the explicit UTF-8 flag.
+/// Decodes a ZIP entry name according to the explicit UTF-8 flag and optional
+/// legacy-name encoding.
 ///
-/// With bit 11 set, invalid UTF-8 is corrupt data (not a lossy replacement);
-/// without it the deterministic CP437 table is used. The resulting string is
-/// still checked by [`validate_entry_name`] and `SafePath` before use.
-fn decode_name(bytes: &[u8], utf8: bool) -> Result<String, RnError> {
+/// With bit 11 set, invalid UTF-8 is corrupt data (not a lossy replacement)
+/// and the legacy option is ignored. Without it, `legacy` selects a strict
+/// decoder from the profile whitelist; `None` keeps the deterministic CP437
+/// table. Invalid bytes under the selected legacy encoding are `corrupt-data`.
+/// The resulting string is still checked by [`validate_entry_name`] and
+/// `SafePath` before use.
+fn decode_name(
+    bytes: &[u8],
+    utf8: bool,
+    legacy: Option<ZipNameEncoding>,
+) -> Result<String, RnError> {
     if utf8 {
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| corrupt("ZIP entry name is not valid UTF-8"))
+    } else if let Some(encoding) = legacy {
+        decode_legacy_name(bytes, encoding)
     } else {
         Ok(cp437::decode(bytes))
     }
+}
+
+/// Decodes an unmarked ZIP name with the selected legacy encoding.
+///
+/// CP437 uses the project's fixed table. All other choices use encoding_rs's
+/// strict decoder: no BOM stripping and no replacement characters; malformed
+/// byte sequences fail as `corrupt-data`. The caller still validates the
+/// decoded string against host path rules and duplicate detection.
+fn decode_legacy_name(bytes: &[u8], encoding: ZipNameEncoding) -> Result<String, RnError> {
+    let Some(decoder) = encoding.encoding_rs() else {
+        return Ok(cp437::decode(bytes));
+    };
+    decoder
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .map(|text| text.into_owned())
+        .ok_or_else(|| {
+            RnError::new(
+                ErrorCode::CorruptData,
+                format!("ZIP entry name is not valid {} bytes", encoding.as_str()),
+            )
+        })
 }
 
 /// Rejects names that cannot be unambiguous ZIP paths in this profile.

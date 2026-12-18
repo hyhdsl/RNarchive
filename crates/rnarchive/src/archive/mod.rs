@@ -34,5 +34,6 @@ pub use tar::{
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipEntry, ZipInfo,
-    ZipTime, create_zip, create_zip_file, extract_zip_file,
+    ZipNameEncoding, ZipReadOptions, ZipTime, create_zip, create_zip_file, extract_zip_file,
+    extract_zip_file_with_options,
 };
