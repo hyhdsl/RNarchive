@@ -4,6 +4,7 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 
 ## Current documents
 
+- [ZIP usage and limits](zip.md) — the first working archive format slice.
 - [Contributing](../CONTRIBUTING.md) — development workflow, DCO, and contribution requirements.
 - [Security policy](../SECURITY.md) — private vulnerability reporting and supported versions.
 - [License](../LICENSE) — GNU General Public License, version 3 or later.
@@ -12,7 +13,7 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 
 As functionality lands, this directory will contain:
 
-- command-line and format reference;
+- command-line and format reference for additional archive formats;
 - installation and build instructions for supported targets;
 - the compatibility profile and known limitations;
 - architecture and extension guidance for compression algorithms;

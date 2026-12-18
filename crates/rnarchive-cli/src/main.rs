@@ -9,14 +9,15 @@
 //! their format milestones are implemented.
 
 mod cli;
+mod commands;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::Parser;
-use rnarchive::{ErrorCode, RnError};
+use rnarchive::RnError;
 
-use crate::cli::{Cli, Command};
+use crate::cli::Cli;
 
 fn main() -> ExitCode {
     ExitCode::from(run(std::env::args_os()))
@@ -24,7 +25,7 @@ fn main() -> ExitCode {
 
 fn run(arguments: impl IntoIterator<Item = OsString>) -> u8 {
     match Cli::try_parse_from(arguments) {
-        Ok(parsed) => match execute(parsed) {
+        Ok(parsed) => match commands::execute(parsed.command) {
             Ok(()) => 0,
             Err(error) => {
                 emit_error(&error);
@@ -41,19 +42,6 @@ fn run(arguments: impl IntoIterator<Item = OsString>) -> u8 {
             print!("{error}");
             0
         }
-    }
-}
-
-fn execute(cli: Cli) -> Result<(), RnError> {
-    match cli.command {
-        Command::Create(_)
-        | Command::Extract(_)
-        | Command::List(_)
-        | Command::Info(_)
-        | Command::Test(_) => Err(RnError::new(
-            ErrorCode::UnsupportedFeature,
-            "archive operations are not available in this foundation build",
-        )),
     }
 }
 
@@ -90,11 +78,15 @@ mod tests {
     }
 
     #[test]
-    fn parsed_operations_are_explicitly_unavailable() {
+    fn unsupported_formats_are_reported() {
         let args = [
             OsString::from("rnarchive"),
-            OsString::from("list"),
-            OsString::from("archive.zip"),
+            OsString::from("create"),
+            OsString::from("-t"),
+            OsString::from("7z"),
+            OsString::from("-o"),
+            OsString::from("out.7z"),
+            OsString::from("input.txt"),
         ];
         assert_eq!(run(args), 1);
     }

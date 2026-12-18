@@ -9,6 +9,7 @@
 //! and limit models. Archive format adapters will build on these types in later
 //! milestones.
 
+pub mod archive;
 pub mod cancel;
 pub mod capability;
 pub mod entry;

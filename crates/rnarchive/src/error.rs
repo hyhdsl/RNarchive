@@ -135,6 +135,17 @@ impl From<std::io::Error> for RnError {
     }
 }
 
+impl From<rnarchive_io::IoError> for RnError {
+    fn from(error: rnarchive_io::IoError) -> Self {
+        let code = match error.kind() {
+            rnarchive_io::IoErrorKind::Io => ErrorCode::IoError,
+            rnarchive_io::IoErrorKind::AlreadyExists => ErrorCode::AlreadyExists,
+            rnarchive_io::IoErrorKind::PolicyDenied => ErrorCode::PolicyDenied,
+        };
+        Self::new(code, error.message().to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ErrorCode, RnError};
