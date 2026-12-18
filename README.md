@@ -6,18 +6,19 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 32-bit and 64-bit x86 systems on Windows and Linux, uses NASM for selected x86 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early preview.** ZIP (Store/Deflate) and tar/tar.gz support are now available through the CLI on Windows and Linux x86. Other planned formats (7z, tar.bz2, tar.xz) still return `unsupported-feature`. RAR is deferred out of the v0.1.0 scope to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
+> **Status: early preview.** ZIP (Store/Deflate) and tar/tar.gz/tar.bz2/tar.xz support are now available through the CLI on Windows and Linux x86. 7z is still planned but returns `unsupported-feature`. RAR is deferred out of the v0.1.0 scope to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
 
 ## Current and planned v0.1.0 scope
 
-**Available now (early ZIP and tar/tar.gz slices):**
+**Available now (early ZIP and tar-family slices):**
 
 - create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names, CRC-32 verification, and safe file commits. See [ZIP usage](help_docs/zip.md) for the exact limits.
 - create, extract, list, inspect, and test raw tar and tar.gz archives using ustar, a bounded PAX subset, and GNU long names; gzip defaults to level 6 with fixed headers. See [tar and gzip usage](help_docs/tar-gzip.md) for the exact limits.
+- create, extract, list, inspect, and test tar.bz2 and tar.xz archives. bzip2 defaults to block level 9 and supports concatenated streams; XZ defaults to LZMA2 preset 6 with CRC64. See [tar.bz2 usage](help_docs/tar-bz2.md) and [tar.xz usage](help_docs/tar-xz.md) for levels, checks, filters and memory limits.
 
 **Planned, not yet implemented:**
 
-- 7z, tar.bz2, and tar.xz support within a documented compatibility profile;
+- 7z support within a documented compatibility profile;
 - a reusable synchronous core library with a thin CLI, and a clear extension path for additional compression algorithms.
 
 Encryption, split/multi-volume archives, in-place archive modification, and RAR creation are outside the v0.1.0 scope.
@@ -26,7 +27,7 @@ RAR is deferred out of the v0.1.0 scope and listed only as a future candidate. N
 
 ## Repository layout
 
-- `crates/rnarchive` — reusable core library with ZIP format handling and archive orchestration;
+- `crates/rnarchive` — reusable core library with ZIP and tar-family handling and archive orchestration;
 - `crates/rnarchive-io` — confined platform boundary for path validation and safe destination writes;
 - `crates/rnarchive-kernels` — Rust reference kernels and future x86 NASM backends;
 - `crates/rnarchive-cli` — thin CLI producing the `rnarchive` binary;
@@ -66,6 +67,9 @@ rnarchive extract -C ../extracted-tar ../bundle.tar.gz
 
 The version command prints `rnarchive 0.1.0`. The dependency policy is in `deny.toml`. A Debian 12.10 development image is defined in `docker/debian-12.10.Dockerfile`.
 
+The same commands work with `../bundle.tar.bz2` and `../bundle.tar.xz`; see the
+format guides for their level and stream rules.
+
 ## Documentation
 
 - [Documentation index](help_docs/README.md)
@@ -84,7 +88,7 @@ RNarchive is built with and learns from the following open-source projects. They
 
 - [Rust](https://www.rust-lang.org/) — implementation language and toolchain;
 - [NASM](https://www.nasm.us/) — x86/x86-64 assembler for planned optimized kernels;
-- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), and `clap`; future codec candidates are recorded in the project design notes;
+- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), `bzip2` (with `libbz2-rs-sys`), `lzma-rust2` (with `sha2`), and `clap`; future codec candidates are recorded in the project design notes;
 - the developers of the ZIP, 7z, tar, gzip, bzip2, xz, and RAR ecosystems whose formats and reference tools make interoperability testing possible.
 
 RAR support is deferred out of v0.1.0. If RAR is reconsidered in a future version, any official UnRAR would remain a separate program installed and licensed independently; it is not part of this repository or its releases.

@@ -105,7 +105,8 @@ pub struct ExtractArgs {
     /// Path to the external official UnRAR executable for RAR archives.
     ///
     /// The option is part of the accepted grammar now; the RAR backend is not
-    /// implemented yet, so it currently has no effect for ZIP/tar/tar.gz.
+    /// implemented in v0.1.0 (RAR is deferred), so it currently has no effect
+    /// for any supported format.
     #[arg(long, value_name = "PATH")]
     pub unrar: Option<PathBuf>,
     /// Archive to extract.
@@ -116,14 +117,14 @@ pub struct ExtractArgs {
 /// Arguments accepted by read-only archive operations (`list`, `info`, `test`).
 ///
 /// These commands never write extracted files. They still parse and validate
-/// the whole stream (and, for tar.gz, all gzip members) so structural errors
-/// and trailing garbage are reported.
+/// the whole stream (and, for compressed tar wrappers, all members/streams) so
+/// structural errors and trailing garbage are reported.
 #[derive(Debug, Args)]
 pub struct ReadArgs {
     /// Path to the external official UnRAR executable for RAR archives.
     ///
-    /// Reserved for the future RAR read-only backend; currently ignored by the
-    /// implemented formats.
+    /// Reserved for the future RAR read-only candidate; currently ignored by
+    /// the implemented formats.
     #[arg(long, value_name = "PATH")]
     pub unrar: Option<PathBuf>,
     /// Archive to inspect.
@@ -134,9 +135,10 @@ pub struct ReadArgs {
 /// Archive format names accepted by `create --format`.
 ///
 /// The full v0.1.0 vocabulary is accepted by the parser so usage errors and
-/// `unsupported-feature` stay distinguishable; only ZIP, tar and tar.gz are
-/// wired to creators so far. Read commands do not use this enum: they detect
-/// format from content instead of trusting an extension.
+/// `unsupported-feature` stay distinguishable; ZIP, tar, tar.gz, tar.bz2 and
+/// tar.xz are wired to creators so far (7z is still unsupported). Read
+/// commands do not use this enum: they detect format from content instead of
+/// trusting an extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
     /// ZIP container.

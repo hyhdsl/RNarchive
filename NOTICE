@@ -8,14 +8,15 @@ Third-party Rust dependencies
 =============================
 
 The project uses open-source Rust crates recorded in Cargo.toml and Cargo.lock,
-including cap-std, cap-fs-ext, flate2, zlib-rs, clap, and their transitive
-dependencies. Each crate remains under its own copyright and license; see the
-crate metadata and license files distributed with those packages.
+including cap-std, cap-fs-ext, flate2, zlib-rs, bzip2, libbz2-rs-sys,
+lzma-rust2, sha2, clap, and their transitive dependencies. Each crate remains
+under its own copyright and license; see the crate metadata and license files
+distributed with those packages.
 
-Direct dependencies currently use permissive licenses compatible with
-GPL-3.0-or-later, including MIT, Apache-2.0, Zlib, Unicode-3.0, and
-Apache-2.0 WITH LLVM-exception. The cargo-deny allowlist in deny.toml records
-the reviewed license identifiers.
+Direct and transitive dependencies currently use licenses compatible with
+GPL-3.0-or-later, including MIT, Apache-2.0, Zlib, bzip2-1.0.6, Unicode-3.0,
+and Apache-2.0 WITH LLVM-exception. The cargo-deny allowlist in deny.toml
+records the reviewed license identifiers.
 
 The project repository does not vendor third-party source code. Binary release
 packaging must include all notices and license texts required by the included

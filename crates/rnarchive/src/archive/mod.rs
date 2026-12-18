@@ -8,7 +8,7 @@
 //! - [`source`] converts relative user inputs into validated entries and
 //!   enforces the output-location rules used by every creator;
 //! - [`zip`] implements the ZIP reader/writer profile;
-//! - [`tar`] implements raw tar and the gzip-wrapped `tar.gz` profile.
+//! - [`tar`] implements raw tar and the gzip/bzip2/XZ-wrapped tar profiles.
 //!
 //! Format adapters must not bypass `rnarchive-io` for destination writes, and
 //! must not trust sizes, names or checksums before validating them. New formats
@@ -19,7 +19,7 @@
 mod cp437;
 /// Input collection and output-path containment checks shared by creators.
 pub mod source;
-/// Raw tar and gzip-wrapped tar support.
+/// Raw tar and gzip/bzip2/XZ-wrapped tar support.
 pub mod tar;
 /// ZIP container, Store/Deflate support and ZIP64 handling.
 pub mod zip;
@@ -28,8 +28,9 @@ pub use source::{
     SourceEntry, TarSourceEntry, collect_sources, collect_tar_sources, validate_output_path,
 };
 pub use tar::{
-    TarCreateOptions, TarCreateSummary, TarEntry, TarExtractSummary, TarTestSummary, TarTime,
-    create_tar_file, extract_tar_file, list_tar_file, test_tar_file,
+    TarCompression, TarCreateOptions, TarCreateSummary, TarEntry, TarExtractSummary,
+    TarStreamFormat, TarTestSummary, TarTime, create_tar_file, extract_tar_file, list_tar_file,
+    test_tar_file,
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipEntry, ZipInfo,
