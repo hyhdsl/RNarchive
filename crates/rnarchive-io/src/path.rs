@@ -102,8 +102,7 @@ impl SafePath {
     /// Returns the number of normal components in the normalized path.
     ///
     /// This is used by the archive adapters against
-    /// `Limits::max_path_components`; it is a `u64` to match the limit model
-    /// even on 32-bit targets.
+    /// `Limits::max_path_components`; it is a `u64` to match the limit model.
     pub fn component_count(&self) -> u64 {
         self.components.len() as u64
     }
