@@ -85,6 +85,7 @@ rnarchive extract -C ../extracted-7z ../bundle.7z
 ## Documentation
 
 - [Documentation index](help_docs/README.md)
+- [Format and metadata compatibility](help_docs/compatibility.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [License](LICENSE)
@@ -100,7 +101,7 @@ RNarchive is built with and learns from the following open-source projects. They
 
 - [Rust](https://www.rust-lang.org/) — implementation language and toolchain;
 - [NASM](https://www.nasm.us/) — x86/x86-64 assembler for planned optimized kernels;
-- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), `bzip2` (with `libbz2-rs-sys`), `lzma-rust2` (with `sha2`), `encoding_rs`, `sevenz-rust2` (with `crc32fast`), and `clap`; future codec candidates are recorded in the project design notes;
+- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), `bzip2` (with `libbz2-rs-sys`), `lzma-rust2` (with `sha2`), `encoding_rs`, `sevenz-rust2` (with `crc32fast`), `ctrlc` (CLI signal handling), `winx` (Windows file metadata), and `clap`; future codec candidates are recorded in the project design notes;
 - the developers of the ZIP, 7z, tar, gzip, bzip2, xz, and RAR ecosystems whose formats and reference tools make interoperability testing possible.
 
 RAR support is deferred out of v0.1.0. If RAR is reconsidered in a future version, any official UnRAR would remain a separate program installed and licensed independently; it is not part of this repository or its releases.

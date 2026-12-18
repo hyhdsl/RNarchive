@@ -20,6 +20,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use crate::IoError;
 use crate::IoErrorKind;
@@ -27,7 +28,9 @@ use crate::io_error;
 use crate::path::SafePath;
 use crate::pending::PendingFile;
 use crate::policy_error;
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
+use cap_fs_ext::{
+    DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt, SystemTimeSpec,
+};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 
@@ -87,6 +90,33 @@ impl TargetDir {
             current = open_or_create_child_dir(&current, component)?;
         }
         Ok(())
+    }
+
+    /// Sets the modification time of an existing destination directory.
+    ///
+    /// Every component is opened without following symbolic links/reparse
+    /// points, then the final directory handle (not an ambient path) receives
+    /// the timestamp. This is intended for deferred directory metadata after
+    /// all child entries have been committed. Missing directories, links and
+    /// non-directory conflicts fail; this method never creates a directory.
+    pub fn set_dir_modified_time(
+        &self,
+        path: &SafePath,
+        modified: SystemTime,
+    ) -> Result<(), IoError> {
+        let mut current = self
+            .root
+            .try_clone()
+            .map_err(|error| io_error("failed to clone destination root handle", error))?;
+        for component in path.components() {
+            current = open_existing_child_dir(&current, component)?;
+        }
+        current
+            .set_mtime(
+                Path::new("."),
+                SystemTimeSpec::Absolute(cap_std::time::SystemTime::from_std(modified)),
+            )
+            .map_err(|error| io_error("failed to set destination directory time", error))
     }
 
     /// Starts an exclusive temporary file for a regular-file destination.
@@ -213,6 +243,20 @@ fn open_or_create_child_dir(parent: &Dir, name: &OsStr) -> Result<Dir, IoError> 
         }
     }
 
+    open_dir_no_follow(parent, name)
+        .map_err(|error| io_error("failed to open destination directory", error))
+}
+
+/// Opens an existing child directory without following links.
+///
+/// Unlike [`open_or_create_child_dir`], a missing component is an error. The
+/// metadata check rejects links, files and other non-directories before the
+/// no-follow open, matching the destination policy for metadata operations.
+fn open_existing_child_dir(parent: &Dir, name: &OsStr) -> Result<Dir, IoError> {
+    let metadata = parent
+        .symlink_metadata(name)
+        .map_err(|error| io_error("failed to inspect destination directory", error))?;
+    check_existing_dir(&metadata)?;
     open_dir_no_follow(parent, name)
         .map_err(|error| io_error("failed to open destination directory", error))
 }

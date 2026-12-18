@@ -20,9 +20,9 @@
 //!   caller order.
 //! - Entries are collected with `symlink_metadata`; a symbolic link at any
 //!   visited path is rejected rather than followed. Special files are rejected.
-//!   Unix regular files with more than one hard link are rejected; Windows
-//!   hard-link detection is not yet available through a stable standard API
-//!   and such files are treated as ordinary regular files.
+//!   Regular files with more than one hard link are rejected on both Unix
+//!   (`nlink`) and Windows (`GetFileInformationByHandle` through the `winx`
+//!   compatibility dependency).
 //! - Collection is a snapshot, not a lock: another process can still replace a
 //!   source file after it is inspected. The format writers reopen the source,
 //!   compare size/mtime before and after reading, and fail if the file changed.
@@ -587,7 +587,7 @@ fn collect_path(
             "only regular files and directories are accepted as archive inputs",
         ));
     }
-    if has_multiple_links(&metadata) {
+    if has_multiple_links(fs_path, &metadata)? {
         return Err(RnError::new(
             ErrorCode::PolicyDenied,
             "hard-linked files are not accepted as archive inputs",
@@ -694,22 +694,50 @@ fn is_executable(_metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-/// Rejects Unix regular files with more than one hard link.
+/// Rejects regular files with more than one hard link on Unix.
 ///
 /// A hard link is indistinguishable from a regular file by content, but the
 /// profile chooses not to archive multiply linked inputs without an explicit
 /// option; this avoids surprising link-count semantics and matches the
 /// documented policy. Directories are never hard-link candidates here.
-fn has_multiple_links(metadata: &std::fs::Metadata) -> bool {
+fn has_multiple_links(_fs_path: &Path, metadata: &std::fs::Metadata) -> Result<bool, RnError> {
     use std::os::unix::fs::MetadataExt;
-    metadata.nlink() > 1
+    Ok(metadata.nlink() > 1)
 }
 
-#[cfg(not(unix))]
-/// Non-Unix targets do not currently expose a portable link count here; files
-/// are treated as ordinary regular files.
-fn has_multiple_links(_metadata: &std::fs::Metadata) -> bool {
-    false
+#[cfg(windows)]
+/// Rejects Windows regular files with more than one hard link.
+///
+/// Stable `std::os::windows::fs::MetadataExt::number_of_links` is not available
+/// on the project toolchain, so this reopens the already-inspected regular file
+/// and queries its handle information through the safe `winx` wrapper. The
+/// source-snapshot check remains the final guard against replacement races.
+fn has_multiple_links(fs_path: &Path, _metadata: &std::fs::Metadata) -> Result<bool, RnError> {
+    let file = fs::File::open(fs_path).map_err(|error| {
+        RnError::new(
+            ErrorCode::IoError,
+            format!(
+                "failed to inspect input links '{}': {error}",
+                fs_path.display()
+            ),
+        )
+    })?;
+    let information = winx::winapi_util::file::information(file).map_err(|error| {
+        RnError::new(
+            ErrorCode::IoError,
+            format!(
+                "failed to inspect input links '{}': {error}",
+                fs_path.display()
+            ),
+        )
+    })?;
+    Ok(information.number_of_links() > 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+/// Other targets use ordinary regular-file handling.
+fn has_multiple_links(_fs_path: &Path, _metadata: &std::fs::Metadata) -> Result<bool, RnError> {
+    Ok(false)
 }
 
 #[cfg(windows)]

@@ -61,8 +61,8 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   check, not an authenticity mechanism.
 - Extraction restores safe file permissions (owner read/write plus stored
   executable bits on Unix) and modification times where representable.
-  Directory modification times and group/world permission bits are not restored
-  yet.
+  Directory modification times are restored after all entries; directory
+  group/world permission bits are not restored yet.
 
 ## Not supported
 

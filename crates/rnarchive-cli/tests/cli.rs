@@ -1028,6 +1028,47 @@ fn sevenz_commands_round_trip_and_levels() {
     assert!(!temp.path().join("bad.7z").exists());
 }
 
+#[test]
+/// Hard-linked source files are rejected on every host before output creation.
+fn hard_linked_inputs_are_rejected() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    fs::create_dir_all(&work).expect("create work directory");
+    fs::write(work.join("a.txt"), b"hard-link payload").expect("write source");
+    fs::hard_link(work.join("a.txt"), work.join("b.txt")).expect("create hard link");
+
+    let output = run_in(
+        &work,
+        &["create", "-t", "7z", "-o", "../hard.7z", "a.txt", "b.txt"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("[policy-denied]"));
+    assert!(!temp.path().join("hard.7z").exists());
+}
+
+#[test]
+/// An executable/self-extracting prefix is rejected before ZIP or 7z parsing.
+fn self_extracting_prefix_is_rejected() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    fs::create_dir_all(&work).expect("create work directory");
+    fs::write(work.join("input.txt"), b"sfx payload").expect("write source");
+    let created = run_in(&work, &["create", "-o", "../plain.7z", "input.txt"]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+
+    let mut sfx = b"MZ".to_vec();
+    sfx.extend_from_slice(&fs::read(temp.path().join("plain.7z")).unwrap());
+    let sfx_path = temp.path().join("fake-sfx.exe");
+    fs::write(&sfx_path, sfx).expect("write prefixed archive");
+    let sfx_text = sfx_path.to_string_lossy().into_owned();
+    let listed = run(&["list", &sfx_text]);
+    assert_eq!(listed.status.code(), Some(1));
+    assert!(text(&listed.stderr).contains("[unsupported-feature]"));
+    let extracted = run(&["extract", "-C", &temp.path().to_string_lossy(), &sfx_text]);
+    assert_eq!(extracted.status.code(), Some(1));
+    assert!(text(&extracted.stderr).contains("[unsupported-feature]"));
+}
+
 #[cfg(unix)]
 #[test]
 /// On Unix a non-UTF-8 source filename survives tar create/test/extract.

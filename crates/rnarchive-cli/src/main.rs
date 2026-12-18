@@ -18,14 +18,19 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::Parser;
-use rnarchive::RnError;
+use rnarchive::{CancelToken, RnError};
 
 use crate::cli::Cli;
 
 /// Process entry point: forwards the real argument iterator and maps the
 /// numeric status into `std::process::ExitCode`.
 fn main() -> ExitCode {
-    ExitCode::from(run(std::env::args_os()))
+    let cancel = CancelToken::new();
+    let handler_cancel = cancel.clone();
+    if let Err(error) = ctrlc::set_handler(move || handler_cancel.cancel()) {
+        eprintln!("rnarchive: warning: failed to install Ctrl+C handler: {error}");
+    }
+    ExitCode::from(run_with_cancel(std::env::args_os(), &cancel))
 }
 
 /// Runs one parsed command and returns the process status without exiting.
@@ -37,9 +42,20 @@ fn main() -> ExitCode {
 /// the same `rnarchive: [usage-error] ...` envelope and exit code 2 as for
 /// library-detected usage errors. Runtime errors are printed once to stderr and
 /// return their stable exit code.
+/// Test-only argv runner with a fresh cancellation token.
+#[cfg(test)]
 fn run(arguments: impl IntoIterator<Item = OsString>) -> u8 {
+    run_with_cancel(arguments, &CancelToken::new())
+}
+
+/// Runs one parsed command with the supplied cancellation token.
+///
+/// `main` passes a token wired to the process signal handler. Unit tests use
+/// the test-only argv runner with a fresh token so they do not install a
+/// process-global handler.
+fn run_with_cancel(arguments: impl IntoIterator<Item = OsString>, cancel: &CancelToken) -> u8 {
     match Cli::try_parse_from(arguments) {
-        Ok(parsed) => match commands::execute(parsed.command) {
+        Ok(parsed) => match commands::execute(parsed.command, cancel) {
             Ok(()) => 0,
             Err(error) => {
                 emit_error(&error);
@@ -103,8 +119,8 @@ mod tests {
     }
 
     #[test]
-    /// A known-but-unimplemented creation format exits 1 (runtime unsupported).
-    fn unsupported_formats_are_reported() {
+    /// A missing source path is a runtime failure, not a usage-parser error.
+    fn missing_input_is_a_runtime_error() {
         let args = [
             OsString::from("rnarchive"),
             OsString::from("create"),

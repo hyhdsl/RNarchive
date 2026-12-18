@@ -82,13 +82,13 @@ impl ReadFormat {
 /// `Extract`, `List`, `Info` and `Test` call [`detect_read_format`] first. The
 /// function returns `Ok(())` for successful no-output and printed-output
 /// commands alike; process exit mapping is handled by `main.rs`.
-pub fn execute(command: Command) -> Result<(), RnError> {
+pub fn execute(command: Command, cancel: &CancelToken) -> Result<(), RnError> {
     match command {
-        Command::Create(args) => create(args),
-        Command::Extract(args) => extract(args),
-        Command::List(args) => list(args),
-        Command::Info(args) => info(args),
-        Command::Test(args) => test(args),
+        Command::Create(args) => create(args, cancel),
+        Command::Extract(args) => extract(args, cancel),
+        Command::List(args) => list(args, cancel),
+        Command::Info(args) => info(args, cancel),
+        Command::Test(args) => test(args, cancel),
     }
 }
 
@@ -107,7 +107,7 @@ pub fn execute(command: Command) -> Result<(), RnError> {
 /// Library creators collect/validate inputs and open the output through the
 /// confined temporary-file layer, so this function never independently creates
 /// an output file.
-fn create(args: CreateArgs) -> Result<(), RnError> {
+fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let format = match args.format {
         Some(format) => format,
         None => infer_format(&args.output)?,
@@ -124,6 +124,7 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
                 &args.inputs,
                 args.overwrite,
                 &options,
+                cancel,
                 &limits,
             )?;
         }
@@ -144,6 +145,7 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
                 &args.inputs,
                 args.overwrite,
                 &options,
+                cancel,
                 &limits,
             )?;
         }
@@ -160,6 +162,7 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
                 &args.inputs,
                 args.overwrite,
                 &options,
+                cancel,
                 &limits,
             )?;
         }
@@ -176,6 +179,7 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
                 &args.inputs,
                 args.overwrite,
                 &options,
+                cancel,
                 &limits,
             )?;
         }
@@ -193,6 +197,7 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
                 &args.inputs,
                 args.overwrite,
                 &options,
+                cancel,
                 &limits,
             )?;
         }
@@ -206,6 +211,7 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
                 &args.inputs,
                 args.overwrite,
                 &options,
+                cancel,
                 &limits,
             )?;
         }
@@ -221,7 +227,7 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
 /// unused because RAR is deferred out of v0.1.0 and has no backend.
 /// `--zip-name-encoding` is passed to the ZIP reader and rejected for
 /// non-ZIP inputs.
-fn extract(args: ExtractArgs) -> Result<(), RnError> {
+fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
@@ -234,11 +240,18 @@ fn extract(args: ExtractArgs) -> Result<(), RnError> {
                 &ZipReadOptions {
                     name_encoding: args.zip_name_encoding,
                 },
+                cancel,
                 &limits,
             )?;
         }
         ReadFormat::SevenZ => {
-            extract_sevenz_file(&args.archive, &args.directory, args.overwrite, &limits)?;
+            extract_sevenz_file(
+                &args.archive,
+                &args.directory,
+                args.overwrite,
+                cancel,
+                &limits,
+            )?;
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             extract_tar_file(
@@ -248,6 +261,7 @@ fn extract(args: ExtractArgs) -> Result<(), RnError> {
                     RnError::new(ErrorCode::InternalError, "tar format is missing")
                 })?,
                 args.overwrite,
+                cancel,
                 &limits,
             )?;
         }
@@ -262,7 +276,7 @@ fn extract(args: ExtractArgs) -> Result<(), RnError> {
 /// wrapper), so this command may do full decompression even though it writes no
 /// files. Control/non-UTF-8 name bytes are escaped by the adapters'
 /// `display_name` before printing.
-fn list(args: ReadArgs) -> Result<(), RnError> {
+fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
@@ -294,7 +308,7 @@ fn list(args: ReadArgs) -> Result<(), RnError> {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
-            let entries = list_tar_file(&args.archive, stream_format, &limits)?;
+            let entries = list_tar_file(&args.archive, stream_format, cancel, &limits)?;
             print_list_header();
             for entry in entries {
                 print_tar_list_row(&entry);
@@ -311,7 +325,7 @@ fn list(args: ReadArgs) -> Result<(), RnError> {
 /// rather than a compressed size because its compressed size is not a sum of
 /// per-entry containers (and raw tar is not compressed at all). Output layout is
 /// stable enough for tests but is not a JSON/machine-readable API.
-fn info(args: ReadArgs) -> Result<(), RnError> {
+fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
@@ -339,7 +353,7 @@ fn info(args: ReadArgs) -> Result<(), RnError> {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
-            let entries = list_tar_file(&args.archive, stream_format, &limits)?;
+            let entries = list_tar_file(&args.archive, stream_format, cancel, &limits)?;
             // Count directories as "everything else": the adapters only expose
             // File and Directory kinds.
             let files = entries
@@ -373,15 +387,14 @@ fn info(args: ReadArgs) -> Result<(), RnError> {
 /// the XZ header. The printed message deliberately names the wrapper guarantee
 /// so tar's lack of a per-entry checksum is not hidden behind ZIP's "verified"
 /// wording.
-fn test(args: ReadArgs) -> Result<(), RnError> {
+fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     match format {
         ReadFormat::Zip => {
             let mut archive = open_zip(&args.archive, args.zip_name_encoding)?;
-            let cancel = CancelToken::new();
-            let summary = archive.test(&cancel)?;
+            let summary = archive.test(cancel)?;
             println!(
                 "OK: {} files, {} bytes verified",
                 summary.files, summary.bytes
@@ -389,8 +402,7 @@ fn test(args: ReadArgs) -> Result<(), RnError> {
         }
         ReadFormat::SevenZ => {
             let mut archive = open_sevenz(&args.archive)?;
-            let cancel = CancelToken::new();
-            let summary = archive.test(&cancel)?;
+            let summary = archive.test(cancel)?;
             println!(
                 "OK: {} files, {} bytes verified",
                 summary.files, summary.bytes
@@ -400,7 +412,7 @@ fn test(args: ReadArgs) -> Result<(), RnError> {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
-            let summary = test_tar_file(&args.archive, stream_format, &limits)?;
+            let summary = test_tar_file(&args.archive, stream_format, cancel, &limits)?;
             let wrapper_note = match format {
                 ReadFormat::Tar => "tar has no per-file checksum",
                 ReadFormat::TarGz => "gzip CRC verified; tar has no per-file checksum",
@@ -511,8 +523,9 @@ fn open_sevenz(path: &Path) -> Result<SevenZArchive<File>, RnError> {
 /// - `1f 8b` selects tar.gz, `BZh` selects tar.bz2 and `fd 37 7a 58 5a 00`
 ///   selects tar.xz (compressed streams are only supported as tar wrappers;
 ///   the tar parser will reject a wrapped payload that is not a supported tar);
-/// - ZIP local-header/EOCD signatures, or an `MZ` prefix that the ZIP reader
-///   will classify as a rejected SFX archive, select ZIP;
+/// - an `MZ` prefix is rejected as a self-extracting/executable input before
+///   ZIP or 7z parsing (SFX is outside the supported profile);
+/// - ZIP local-header/EOCD signatures select ZIP;
 /// - 7z magic selects the 7z whitelist adapter;
 /// - RAR magic returns `unsupported-feature` (RAR is deferred out of v0.1.0 and
 ///   has no backend);
@@ -550,11 +563,17 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     if magic.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
         return Ok(ReadFormat::SevenZ);
     }
+    if magic.starts_with(b"MZ") {
+        return Err(RnError::new(
+            ErrorCode::UnsupportedFeature,
+            "self-extracting and executable inputs are not supported",
+        ));
+    }
     /// ZIP local-file-header signature `PK\x03\x04`.
     const ZIP_LOCAL: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
     /// ZIP end-of-central-directory signature `PK\x05\x06`.
     const ZIP_EOCD: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
-    if magic.starts_with(&ZIP_LOCAL) || magic.starts_with(&ZIP_EOCD) || magic.starts_with(b"MZ") {
+    if magic.starts_with(&ZIP_LOCAL) || magic.starts_with(&ZIP_EOCD) {
         return Ok(ReadFormat::Zip);
     }
     if recognized_unsupported_format(magic) {
