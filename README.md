@@ -4,7 +4,7 @@
 
 📦 **A small, security-minded archive tool core with a command-line interface.**
 
-RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 32-bit and 64-bit x86 systems on Windows and Linux, uses NASM for selected x86 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
+RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 64-bit x86 systems on Windows and Linux, uses NASM for selected x86-64 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
 > **Status: early preview.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are now available through the CLI on Windows and Linux x86. RAR is deferred out of the v0.1.0 scope to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
 

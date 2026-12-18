@@ -1,6 +1,7 @@
 # Format and Metadata Compatibility Matrix
 
-RNarchive v0.1.0 is an early preview for the four x86 targets. The followings
+RNarchive v0.1.0 is an early preview for two x86_64 targets (Windows and Linux).
+The followings
 tables summarize the implemented CLI surface; format-specific details remain in
 the linked guides.
 

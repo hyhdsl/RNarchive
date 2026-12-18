@@ -64,7 +64,6 @@ jobs:
       matrix:
         target:
           - x86_64-pc-windows-msvc
-          - i686-pc-windows-msvc
     steps:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -106,16 +105,9 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-linux-gnu
-          - i686-unknown-linux-gnu
     steps:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Install 32-bit build dependencies
-        if: matrix.target == 'i686-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-multilib libc6-dev-i386
 
       - name: Install pinned Rust toolchain and target
         run: |
