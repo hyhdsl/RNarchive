@@ -10,3 +10,8 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+rnarchive = { path = "../rnarchive", version = "0.1.0" }

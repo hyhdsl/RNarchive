@@ -6,7 +6,7 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 32-bit and 64-bit x86 systems on Windows and Linux, uses NASM for selected x86 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early bootstrap.** There is no usable archive functionality yet. The binary only prints its version, and the crates are a build and CI skeleton. Do not use this repository to process important archives.
+> **Status: early foundation.** There is no usable archive functionality yet. The binary currently provides only the CLI grammar (`--help`, `--version`, and argument validation); archive subcommands return an `unsupported-feature` error. Do not use this repository to process important archives.
 
 ## Planned v0.1.0 scope
 
@@ -34,10 +34,10 @@ Prerequisites: Rust 1.100.1 (installed with rustup and pinned by `rust-toolchain
 
 ```sh
 cargo test --workspace --locked
-cargo run -p rnarchive-cli --locked
+cargo run -p rnarchive-cli --locked -- --version
 ```
 
-The last command currently prints `rnarchive 0.1.0` only. A Debian 12.10 development image is defined in `docker/debian-12.10.Dockerfile`.
+The version command currently prints `rnarchive 0.1.0`. The dependency policy is in `deny.toml`. A Debian 12.10 development image is defined in `docker/debian-12.10.Dockerfile`.
 
 ## Documentation
 
