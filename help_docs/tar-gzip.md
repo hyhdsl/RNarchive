@@ -46,6 +46,8 @@ Input paths must be relative to the current directory and must not contain `..`.
 
 ## Not yet supported
 
-- tar.bz2, tar.xz, 7z, RAR, encryption/signatures, multi-volume archives, hard/special entries, sparse tar, xattrs/ACLs, and archive modification.
+- tar.bz2, tar.xz, 7z, encryption/signatures, multi-volume archives, hard/special entries, sparse tar, xattrs/ACLs, and archive modification.
 - Directory modification times, group/world permission bits, and whole-archive rollback are not restored or promised.
 - tar `test` cannot detect arbitrary content corruption; use tar.gz or ZIP when per-entry CRC validation is needed.
+
+RAR support is deferred out of the v0.1.0 scope and is only a future candidate; RAR input currently returns `unsupported-feature`.

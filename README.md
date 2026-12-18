@@ -6,7 +6,7 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 32-bit and 64-bit x86 systems on Windows and Linux, uses NASM for selected x86 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early preview.** ZIP (Store/Deflate) and tar/tar.gz support are now available through the CLI on Windows and Linux x86. Other planned formats (7z, tar.bz2, tar.xz, RAR) still return `unsupported-feature`. This is pre-release software; do not rely on it as a backup tool yet.
+> **Status: early preview.** ZIP (Store/Deflate) and tar/tar.gz support are now available through the CLI on Windows and Linux x86. Other planned formats (7z, tar.bz2, tar.xz) still return `unsupported-feature`. RAR is deferred out of the v0.1.0 scope to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
 
 ## Current and planned v0.1.0 scope
 
@@ -18,10 +18,11 @@ RNarchive is an in-progress Rust project for creating, extracting, and inspectin
 **Planned, not yet implemented:**
 
 - 7z, tar.bz2, and tar.xz support within a documented compatibility profile;
-- read and extract RAR4/RAR5 single-volume, unencrypted archives through a separately installed official UnRAR process (never bundled or linked);
 - a reusable synchronous core library with a thin CLI, and a clear extension path for additional compression algorithms.
 
 Encryption, split/multi-volume archives, in-place archive modification, and RAR creation are outside the v0.1.0 scope.
+
+RAR is deferred out of the v0.1.0 scope and listed only as a future candidate. No RAR backend is included; RAR input currently returns `unsupported-feature` and does not enter the v0.1.0 release gate.
 
 ## Repository layout
 
@@ -86,7 +87,7 @@ RNarchive is built with and learns from the following open-source projects. They
 - current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), and `clap`; future codec candidates are recorded in the project design notes;
 - the developers of the ZIP, 7z, tar, gzip, bzip2, xz, and RAR ecosystems whose formats and reference tools make interoperability testing possible.
 
-Official UnRAR, when chosen by a user, is a separate program installed and licensed independently. It is not part of this repository or its releases.
+RAR support is deferred out of v0.1.0. If RAR is reconsidered in a future version, any official UnRAR would remain a separate program installed and licensed independently; it is not part of this repository or its releases.
 
 ## License
 
