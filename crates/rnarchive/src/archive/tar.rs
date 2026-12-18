@@ -7,6 +7,42 @@
 //! falls back to ustar whenever every field fits. Links, special entries,
 //! GNU sparse entries, unknown metadata, non-zero trailing data and truncated
 //! streams are rejected.
+//!
+//! # Architecture
+//!
+//! Raw tar is a sequence of 512-byte blocks: a header, a size-padded payload,
+//! optional metadata headers (`x`, `g`, GNU `L`) that apply to the next real
+//! entry, and two zero blocks as the end marker. `TarReader` is a streaming
+//! state machine over a `ByteSource`; it never seeks and never buffers a
+//! whole entry. `GzipSource` is the same byte-source abstraction over gzip
+//! members, so the tar parser and extraction logic are identical for `tar`
+//! and `tar.gz`. Keeping errors typed at the byte-source boundary lets gzip
+//! corruption map to `corrupt-data` while raw filesystem failures remain
+//! `io-error`.
+//!
+//! # Trust model
+//!
+//! Every header field, PAX record and name is untrusted. Ownership is erased:
+//! uid/gid are ignored on read and written as zero; only file/directory type,
+//! size, executable bits and mtime survive. Links/sparse/special typeflags and
+//! unknown PAX keywords are rejected before data is exposed. Entry names are
+//! normalized through `SafePath` before use. The declared size is checked
+//! against limits at header time and enforced again against actual bytes while
+//! streaming; payload end/padding and the two-zero-block trailer are checked
+//! exactly. Zero padding after the trailer is permitted up to a fixed cap;
+//! non-zero trailing data is rejected. tar has no per-entry checksum, so
+//! `test` checks structure/stream integrity only (tar.gz additionally gets
+//! gzip CRC32/ISIZE validation from the stream wrapper).
+//!
+//! # Writer model
+//!
+//! `write_tar_stream` writes ustar headers for all fields that fit. It adds a
+//! PAX `x` record only for a path that cannot be split into ustar name/prefix,
+//! a size beyond octal ustar range, or a negative/out-of-range/sub-second
+//! mtime. It never writes GNU long-name records, links or sparse entries.
+//! Every entry is padded to 512 bytes and the archive ends with two zero
+//! blocks. `tar.gz` wraps the same stream in a fixed-header gzip encoder;
+//! output is always an uncommitted `PendingFile` owned by the caller.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -21,28 +57,59 @@ use rnarchive_io::{PendingFile, SafePath, TargetDir};
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
+/// Tar records and payload padding are defined in 512-byte blocks.
 const BLOCK_SIZE: usize = 512;
+/// Streaming copy/decode buffer size.
 const COPY_BUFFER_SIZE: usize = 64 * 1024;
+/// Largest value representable in an 11-octal-digit ustar numeric field
+/// (8 GiB - 1); larger sizes need a PAX `size` record and a zero header field.
 const USTAR_OCTAL_MAX: u64 = 0o77777777777;
+/// Bound for one PAX/GNU metadata payload; protects memory against forged
+/// extension headers and is also checked against `Limits::max_memory_bytes`.
 const MAX_META_BYTES: u64 = 1 << 20;
+/// Bound on zero blocks after the two-block end marker. POSIX allows padding
+/// to a record size (commonly 10 KiB); this generous cap prevents a gzip bomb
+/// from streaming unlimited zeros while accepting normal producer padding.
 const MAX_TRAILING_PADDING_BYTES: u64 = 64 * 1024 * 1024;
+/// POSIX ustar magic (six bytes) followed by version `00`.
 const TAR_MAGIC: &[u8] = b"ustar\0";
+/// POSIX ustar version bytes.
 const TAR_VERSION: &[u8] = b"00";
+/// GNU tar header magic: `ustar  \0` (eight bytes, space-padded before NUL).
 const GNU_MAGIC: &[u8] = b"ustar  \0";
+/// Typeflag: regular file (`0`/NUL; NUL is handled as the same case below).
 const TYPE_REGULAR: u8 = b'0';
+/// Typeflag `7`: contiguous file, treated as a regular file.
 const TYPE_CONTIGUOUS: u8 = b'7';
+/// Typeflag: directory.
 const TYPE_DIRECTORY: u8 = b'5';
+/// Typeflag: per-file PAX extended header (`x`), applying to the next entry.
 const TYPE_PAX_EXTENDED: u8 = b'x';
+/// Typeflag: global PAX header (`g`), limited to ignored comment/charset keys.
 const TYPE_PAX_GLOBAL: u8 = b'g';
+/// GNU typeflag `L`: long name payload applying to the next entry.
 const TYPE_GNU_LONGNAME: u8 = b'L';
+/// GNU typeflag `K`: long link name; rejected because links are unsupported.
 const TYPE_GNU_LONGLINK: u8 = b'K';
+/// GNU typeflag `S`: old GNU sparse format; rejected explicitly.
 const TYPE_GNU_SPARSE: u8 = b'S';
+/// Maximum bytes retained in an escaped listing name before truncation; avoids
+/// unbounded display allocations on crafted long names.
 const MAX_DISPLAY_BYTES: usize = 4096;
 
 /// UTC timestamp with nanosecond precision.
+///
+/// The representation is a signed Unix seconds value plus a normalized
+/// nanosecond fraction (`0..1_000_000_000`). For negative values the normal
+/// mathematical sum is used (for example `seconds = -1, nanos = 500_000_000`
+/// is 1969-12-31T23:59:59.5Z); this matches `SystemTime` and makes decimal PAX
+/// conversion unambiguous. It supports pre-1970 and far-future times as long
+/// as they fit the `i64` seconds range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TarTime {
+    /// Whole seconds relative to the Unix epoch (negative before 1970).
     seconds: i64,
+    /// Nanoseconds within the second, always less than one billion.
     nanos: u32,
 }
 
@@ -52,6 +119,14 @@ impl TarTime {
         (nanos < 1_000_000_000).then_some(Self { seconds, nanos })
     }
 
+    /// Converts an optional `SystemTime` into this normalized representation.
+    ///
+    /// Missing values become `None`, which lets a writer choose its own fixed
+    /// fallback. `SystemTime` before the epoch is normalized with a borrow:
+    /// a fractional negative duration `-N.ns` becomes
+    /// `seconds = -(N+1), nanos = 1e9 - ns`; exact negative seconds use
+    /// `seconds = -N, nanos = 0`. Conversions that do not fit `i64` seconds or
+    /// that overflow while normalizing fail closed.
     fn from_system_time(time: Option<SystemTime>) -> Option<Self> {
         let time = time?;
         match time.duration_since(UNIX_EPOCH) {
@@ -88,6 +163,10 @@ impl TarTime {
     }
 
     /// Converts the timestamp to a `SystemTime`.
+    ///
+    /// Positive values use `UNIX_EPOCH + seconds + nanos`. Negative values
+    /// subtract the absolute whole seconds and then add the normalized nanos;
+    /// checked operations return `None` on platform/representational overflow.
     pub fn to_system_time(self) -> Option<SystemTime> {
         if self.seconds >= 0 {
             UNIX_EPOCH.checked_add(Duration::new(self.seconds as u64, self.nanos))
@@ -98,6 +177,14 @@ impl TarTime {
         }
     }
 
+    /// Formats the canonical PAX `mtime` value (decimal seconds with an optional
+    /// trimmed fractional part).
+    ///
+    /// Whole seconds are printed without a decimal point. Sub-second values use
+    /// up to nine digits with trailing zeros removed. For negative values the
+    /// fractional digits describe the forward fraction relative to the next
+    /// whole second (`seconds = -1, nanos = 500_000_000` prints `-0.5`), so
+    /// re-parsing the decimal yields the same normalized fields.
     fn to_pax_value(self) -> String {
         if self.nanos == 0 {
             return self.seconds.to_string();
@@ -121,14 +208,25 @@ impl TarTime {
         }
     }
 
+    /// Parses a PAX `mtime` value as decimal seconds with up to nine fraction digits.
+    ///
+    /// Accepted syntax is optional `+`/`-`, at least one whole digit, and an
+    /// optional `.` followed by one to nine digits. More fractional precision
+    /// is rejected rather than rounded (lossless profile). Negative fractional
+    /// values are normalized with the same borrow rule as `SystemTime`. Invalid
+    /// text/range is `corrupt-data` because the PAX record itself is malformed.
     fn from_pax_value(value: &[u8]) -> Result<Self, RnError> {
         let text =
             std::str::from_utf8(value).map_err(|_| corrupt("PAX mtime is not valid ASCII"))?;
+        // Accept an explicit plus sign as GNU tar can emit it; a bare leading
+        // digit is the common case.
         let (negative, body) = match text.as_bytes().first() {
             Some(b'-') => (true, &text[1..]),
             Some(b'+') => (false, &text[1..]),
             _ => (false, text),
         };
+        // Only one decimal point is allowed: `split_once` leaves any second
+        // point in `fraction_text`, where the all-digit check rejects it.
         let (whole_text, fraction_text) = match body.split_once('.') {
             Some((whole, fraction)) => (whole, Some(fraction)),
             None => (body, None),
@@ -147,6 +245,7 @@ impl TarTime {
             {
                 return Err(corrupt("PAX mtime has an invalid fractional part"));
             }
+            // PAX may omit trailing zeros; right-pad to nanoseconds for arithmetic.
             let mut padded = fraction.to_owned();
             while padded.len() < 9 {
                 padded.push('0');
@@ -155,6 +254,9 @@ impl TarTime {
                 .parse::<u32>()
                 .map_err(|_| corrupt("PAX mtime fraction is out of range"))?;
         }
+        // Normalize a negative fractional value so nanos is always non-negative:
+        // -0.5 => seconds=-1, nanos=500_000_000. The integer is parsed as i128
+        // first so `i64::MIN` values do not overflow during negation/adjustment.
         let mut seconds = if negative { -whole } else { whole };
         if negative && nanos != 0 {
             seconds -= 1;
@@ -167,6 +269,9 @@ impl TarTime {
 }
 
 impl std::fmt::Display for TarTime {
+    /// Formats a UTC date-time, appending nine fractional digits only when
+    /// nanoseconds are non-zero. Years outside 0..=9999 fall back to the raw
+    /// Unix-seconds representation instead of allocating arbitrary year text.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let days = self.seconds.div_euclid(86_400);
         let day_seconds = self.seconds.rem_euclid(86_400);
@@ -227,13 +332,27 @@ pub struct TarTestSummary {
 }
 
 /// A parsed tar entry.
+///
+/// `name` is the raw resolved archive name (header/prefix, GNU long name, or
+/// PAX path) retained for exact display; `path` is the normalized, host-safe
+/// path used for extraction. Ownership fields are deliberately not represented:
+/// the reader ignores uid/gid/user/group names, and only mode executable bits
+/// plus mtime are actionable metadata.
 #[derive(Debug, Clone)]
 pub struct TarEntry {
+    /// Raw archive name bytes, possibly non-UTF-8 on Unix, including trailing
+    /// slash when the producer supplied one.
     name: Vec<u8>,
+    /// Normalized destination path validated against the current host policy.
     path: SafePath,
+    /// Regular file or directory; links/special entries never reach here.
     kind: EntryKind,
+    /// Low permission bits from the header (setuid/setgid/sticky are never
+    /// restored by extraction, which uses only execute bits).
     mode: u32,
+    /// Declared payload size in bytes (already limited; rechecked while reading).
     size: u64,
+    /// Modification time from PAX `mtime` or the header, if representable.
     modified: Option<TarTime>,
 }
 
@@ -248,12 +367,18 @@ impl TarEntry {
         self.kind
     }
 
-    /// Returns permission bits stored by the tar header.
+    /// Returns permission bits stored by the tar header (reduced to 0o7777 on read).
+    ///
+    /// Extraction must treat this as untrusted metadata and apply only the safe
+    /// executable mask, never restore special/group/world bits verbatim.
     pub const fn mode(&self) -> u32 {
         self.mode
     }
 
     /// Returns the declared uncompressed size.
+    ///
+    /// Directories have size zero; table-stakes validation happened at header
+    /// time, and streaming extraction rechecks actual payload length.
     pub const fn size(&self) -> u64 {
         self.size
     }
@@ -264,6 +389,11 @@ impl TarEntry {
     }
 
     /// Returns the archive name with unsafe bytes escaped for display.
+    ///
+    /// ASCII controls and non-UTF-8 bytes become `\xNN`; Unicode control
+    /// characters become `\u{XXXX}`. A directory that lacked a trailing slash
+    /// in storage gets one for readability; the stored `name` is unchanged.
+    /// Display output is capped/folded with `...` by `escape_display`.
     pub fn display_name(&self) -> String {
         let mut display = escape_display(&self.name);
         if self.kind == EntryKind::Directory && !display.ends_with('/') {
@@ -273,21 +403,36 @@ impl TarEntry {
     }
 }
 
+/// Raw-tar byte source: ordinary filesystem reader errors stay `io-error`.
 struct PlainSource<R: Read> {
+    /// Underlying raw reader (file, cursor, or test stream).
     inner: R,
 }
 
 impl<R: Read> PlainSource<R> {
+    /// Wraps a plain reader; no buffering or format logic is added here.
     fn new(inner: R) -> Self {
         Self { inner }
     }
 }
 
+/// Byte-level input abstraction shared by tar and tar.gz parsers.
+///
+/// Unlike `std::io::Read`, this returns an `RnError` so the source can choose
+/// the correct public error class: raw I/O failures are `io-error`, while
+/// gzip decoding/CRC/header failures are archive `corrupt-data`. Returning `Ok(0)`
+/// means clean end of stream; callers treat it as EOF at a block boundary.
 trait ByteSource {
+    /// Reads up to `buffer.len()` bytes; `Ok(0)` means end of input.
+    ///
+    /// Implementations must not return `Ok(0)` for an empty buffer as a
+    /// meaningful EOF (callers avoid passing empty slices); a non-empty read
+    /// returning zero is only allowed at clean end-of-stream.
     fn read_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, RnError>;
 }
 
 impl<R: Read> ByteSource for PlainSource<R> {
+    /// Maps underlying read errors to `io-error` with tar context.
     fn read_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
         self.inner
             .read(buffer)
@@ -295,12 +440,29 @@ impl<R: Read> ByteSource for PlainSource<R> {
     }
 }
 
+/// Gzip member source that streams tar bytes while validating every member.
+///
+/// The decoder is single-member (`GzDecoder`) and owns a `BufReader`; at a
+/// member boundary we extract the buffered reader, inspect any remaining bytes,
+/// accept EOF or zero padding after the final member, and create a new decoder
+/// for a concatenated member. This state is needed because flate2's
+/// `MultiGzDecoder` treats trailing zero padding as an invalid next header,
+/// while the profile accepts RFC-style concatenated members and trailing zero
+/// padding but rejects non-zero trailing data. The decoder is stored in an
+/// `Option` so it can be moved out at EOF and reconstructed with the retained
+/// buffered reader; no self-referential borrow is required.
 struct GzipSource<R: Read> {
+    /// Active member decoder, or `None` only transiently / after finish.
+    ///
+    /// The `BufReader` inside preserves read-ahead bytes across member
+    /// boundaries, so `into_inner` gives back the exact remaining stream.
     decoder: Option<GzDecoder<BufReader<R>>>,
+    /// Set once all members and trailing zero padding reached EOF.
     finished: bool,
 }
 
 impl<R: Read> GzipSource<R> {
+    /// Creates a streaming source with the first gzip member.
     fn new(inner: R) -> Self {
         Self {
             decoder: Some(GzDecoder::new(BufReader::new(inner))),
@@ -310,6 +472,17 @@ impl<R: Read> GzipSource<R> {
 }
 
 impl<R: Read> ByteSource for GzipSource<R> {
+    /// Returns decompressed bytes and transparently advances across members.
+    ///
+    /// Loop outline: read from the current member; on non-zero bytes return
+    /// them; on decoder EOF extract the buffered reader. If buffered bytes are
+    /// empty we are done. Runs of zero bytes after a member are consumed as
+    /// padding only if they lead to EOF; any non-zero byte after padding is
+    /// `corrupt-data`. A non-zero byte without intervening padding starts the
+    /// next member (malformed header/CRC is reported by the new decoder).
+    /// `GzDecoder` validates each member's header flags, CRC32 and ISIZE as
+    /// part of reaching EOF; truncated input becomes an error rather than a
+    /// silent short archive.
     fn read_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
         if buffer.is_empty() || self.finished {
             return Ok(0);
@@ -330,9 +503,13 @@ impl<R: Read> ByteSource for GzipSource<R> {
                 .decoder
                 .take()
                 .ok_or_else(|| internal_error("gzip decoder state is missing"))?;
+            // A single-member decoder stops exactly after the 8-byte trailer
+            // and returns the BufReader with any following bytes still buffered.
             let mut reader = decoder.into_inner();
             let mut saw_padding = false;
             loop {
+                // Peek instead of consuming arbitrary bytes: zeros may be
+                // trailing padding, but a non-zero after padding is garbage.
                 let (zeros, finished, next_member) = {
                     let available = reader
                         .fill_buf()
@@ -372,6 +549,11 @@ impl<R: Read> ByteSource for GzipSource<R> {
     }
 }
 
+/// Maps flate2 gzip errors to archive corruption or raw I/O failure.
+///
+/// flate2 reports malformed headers, CRC/ISIZE mismatches and truncation as
+/// `InvalidInput`/`InvalidData`/`UnexpectedEof`; those are archive
+/// `corrupt-data`. Other I/O kinds (for example disk failure) remain `io-error`.
 fn map_gzip_error(error: io::Error) -> RnError {
     match error.kind() {
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
@@ -384,18 +566,31 @@ fn map_gzip_error(error: io::Error) -> RnError {
     }
 }
 
+/// Result of trying to fill one complete 512-byte tar block.
+///
+/// `Partial` distinguishes a mid-block stream end from a clean block-boundary
+/// `Eof`; that distinction drives `invalid-format` vs `corrupt-data`/truncation
+/// errors.
 enum ReadBlock {
+    /// A complete block (`Box` keeps the enum small so reads do not copy 512
+    /// bytes through the return slot).
     Full(Box<[u8; BLOCK_SIZE]>),
+    /// Some bytes arrived, then end-of-stream before a full block.
     Partial,
+    /// Clean end-of-stream at a block boundary.
     Eof,
 }
 
+/// Header dialect identified by the magic/version bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeaderMagic {
+    /// POSIX ustar (`ustar\0` + `00`), with a real `prefix` field at offset 345.
     Ustar,
+    /// GNU tar (`ustar  \0`); the old GNU prefix area is not a path prefix.
     Gnu,
 }
 
+/// Numeric/name fields decoded from one non-extension 512-byte header.
 struct HeaderFields {
     name: Vec<u8>,
     prefix: Vec<u8>,
@@ -406,6 +601,12 @@ struct HeaderFields {
     magic: HeaderMagic,
 }
 
+/// Per-entry overrides accumulated from PAX `x` records (and GNU long name).
+///
+/// Only the fields implemented by the profile are stored. `None` means the
+/// ustar header value remains authoritative. Duplicate keys across multiple
+/// extension headers are rejected by `apply_overrides` rather than silently
+/// picking a last value.
 #[derive(Debug, Default)]
 struct PaxOverrides {
     path: Option<Vec<u8>>,
@@ -413,20 +614,40 @@ struct PaxOverrides {
     mtime: Option<TarTime>,
 }
 
+/// Streaming tar parser state for one archive/tar.gz stream.
+///
+/// The reader enforces that the previous entry's payload and padding are fully
+/// consumed before reading another header. `remaining`/`padding_remaining`
+/// describe the current payload; `blocks_read` tracks whether a failure is at
+/// the very first block (used for `invalid-format`); entry/extension counts and
+/// total size feed `Limits`; `seen` detects duplicate normalized paths;
+/// `ended` makes subsequent `next_entry` calls return `None`.
 struct TarReader<S: ByteSource> {
+    /// Byte stream (plain or gzip-decoded) supplying the tar bytes.
     source: S,
+    /// Snapshot of limits applied to every entry and metadata payload.
     limits: Limits,
+    /// Declared bytes left in the current entry's payload.
     remaining: u64,
+    /// Zero padding bytes left after the current payload (0..511).
     padding_remaining: u64,
+    /// Number of complete 512-byte blocks consumed so far.
     blocks_read: u64,
+    /// Number of real file/directory entries emitted (extension headers excluded).
     entry_count: u64,
+    /// Number of PAX/GNU extension headers consumed, separately bounded.
     extension_count: u64,
+    /// Cumulative declared bytes of regular files, checked against total limit.
     total_size: u64,
+    /// Normalized paths already emitted, for duplicate rejection.
     seen: HashSet<PathBuf>,
+    /// Whether the end-of-archive marker and trailing padding were consumed.
     ended: bool,
 }
 
 impl<S: ByteSource> TarReader<S> {
+    /// Creates a reader at the first block with zeroed counters and consumed
+    /// data state; `limits` is snapshotted for the whole parse.
     fn new(source: S, limits: &Limits) -> Self {
         Self {
             source,
@@ -442,6 +663,11 @@ impl<S: ByteSource> TarReader<S> {
         }
     }
 
+    /// Reads until a complete 512-byte block is assembled or EOF is reached.
+    ///
+    /// Collects short reads from the byte source. End-of-stream with zero
+    /// buffered bytes is `Eof`; with a partial block it is `Partial`. A full
+    /// block is boxed to avoid copying 512 bytes through the enum return value.
     fn read_block(&mut self) -> Result<ReadBlock, RnError> {
         let mut block = [0_u8; BLOCK_SIZE];
         let mut filled = 0_usize;
@@ -459,6 +685,11 @@ impl<S: ByteSource> TarReader<S> {
         Ok(ReadBlock::Full(Box::new(block)))
     }
 
+    /// Fills `buffer` completely from the byte source or reports truncation.
+    ///
+    /// Used for metadata payloads and block padding; short reads are legal as
+    /// long as more bytes eventually arrive, while a zero-length read before
+    /// completion is `corrupt-data`.
     fn read_exact_source(&mut self, buffer: &mut [u8]) -> Result<(), RnError> {
         let mut filled = 0_usize;
         while filled < buffer.len() {
@@ -471,6 +702,14 @@ impl<S: ByteSource> TarReader<S> {
         Ok(())
     }
 
+    /// Consumes the `padding_for(size)` alignment bytes after a metadata payload.
+    ///
+    /// The exact length is enforced so the next header starts on a 512-byte
+    /// boundary; a short padding read is truncation. This initial parser
+    /// consumes padding as opaque structure and does not yet verify that every
+    /// pad byte is NUL (entry-data padding follows the same policy in
+    /// `skip_data`). Non-zero bytes beyond the declared padding are still
+    /// rejected by the next-header/end-marker logic.
     fn consume_zero_padding(&mut self, size: u64) -> Result<(), RnError> {
         let padding = padding_for(size);
         if padding == 0 {
@@ -481,6 +720,12 @@ impl<S: ByteSource> TarReader<S> {
         Ok(())
     }
 
+    /// Reads the complete payload of a PAX/GNU metadata header into memory.
+    ///
+    /// Size is untrusted but bounded by [`MAX_META_BYTES`] and the configured
+    /// memory budget before allocation. The payload's block padding is
+    /// consumed immediately so the next header starts on a block boundary. A
+    /// short payload/padding is truncation.
     fn read_meta_payload(&mut self, size: u64) -> Result<Vec<u8>, RnError> {
         if size > MAX_META_BYTES {
             return Err(RnError::new(
@@ -497,6 +742,11 @@ impl<S: ByteSource> TarReader<S> {
         Ok(data)
     }
 
+    /// Charges one PAX/GNU extension header against the entry-count limit.
+    ///
+    /// Extension headers are counted separately from real entries so a file
+    /// with one/few metadata headers still has room in `max_entries`, while a
+    /// stream of extension headers cannot bypass resource accounting.
     fn count_extension_header(&mut self) -> Result<(), RnError> {
         self.extension_count = self
             .extension_count
@@ -505,6 +755,22 @@ impl<S: ByteSource> TarReader<S> {
         self.limits.check_entries(self.extension_count)
     }
 
+    /// Advances to the next real file/directory entry, consuming metadata headers.
+    ///
+    /// Returns `Ok(None)` only after the two-block end marker and all allowed
+    /// trailing zero padding have been consumed to EOF (important for gzip
+    /// trailer/member validation). Conversely, it refuses to start a new
+    /// header until the previous entry's payload and padding were fully read.
+    ///
+    /// The loop applies pending `x`/GNU `L` metadata to the next real header:
+    /// PAX path/size/mtime override ustar fields, GNU long name overrides the
+    /// name field, and conflicting PAX/GNU names are rejected. Typeflags are
+    /// whitelisted into regular/directory; links, devices, sparse and unknown
+    /// types fail before data is exposed. Names are normalized through
+    /// `SafePath`; `.`-only root directory markers are skipped. Limits are
+    /// charged for real entries, names/paths, sizes and cumulative regular-file
+    /// bytes, duplicates are rejected, and payload state is then recorded for
+    /// `read_data`/`skip_data`.
     fn next_entry(&mut self) -> Result<Option<TarEntry>, RnError> {
         if self.ended {
             return Ok(None);
@@ -515,6 +781,8 @@ impl<S: ByteSource> TarReader<S> {
                 "previous tar entry data was not fully consumed",
             ));
         }
+        // Metadata headers apply only to the immediately following real entry;
+        // reset local state for each call (a skipped root marker also resets).
         let mut pending = PaxOverrides::default();
         let mut gnu_longname: Option<Vec<u8>> = None;
         loop {
@@ -534,6 +802,10 @@ impl<S: ByteSource> TarReader<S> {
                 .blocks_read
                 .checked_add(1)
                 .ok_or_else(|| limit_error("tar block count overflows"))?;
+            // A zero block is the end marker only when no extension header is
+            // still waiting for its target. Two zero blocks are required before
+            // optional trailing zero padding; non-zero bytes after padding or
+            // a partial block are corruption, not silently ignored data.
             if block.iter().all(|&byte| byte == 0) {
                 if pending.path.is_some()
                     || pending.size.is_some()
@@ -578,9 +850,14 @@ impl<S: ByteSource> TarReader<S> {
                 return Ok(None);
             }
 
+            // Parse/validate the fixed header before applying any extension
+            // state. Extension headers are not real entries and do not touch
+            // the duplicate set or size totals.
             let header = parse_header(block.as_ref(), first_block)?;
             match header.typeflag {
                 TYPE_PAX_EXTENDED => {
+                    // Per-file PAX: payload size is bounded metadata, and its
+                    // path/size/mtime keys are merged into pending overrides.
                     self.count_extension_header()?;
                     let data = self.read_meta_payload(header.size)?;
                     let overrides = parse_pax_records(&data, false)?;
@@ -588,12 +865,15 @@ impl<S: ByteSource> TarReader<S> {
                     continue;
                 }
                 TYPE_PAX_GLOBAL => {
+                    // Global PAX is accepted only for ignored comment/charset;
+                    // parse_pax_records rejects anything that could affect layout.
                     self.count_extension_header()?;
                     let data = self.read_meta_payload(header.size)?;
                     let _ = parse_pax_records(&data, true)?;
                     continue;
                 }
                 TYPE_GNU_LONGNAME => {
+                    // GNU L carries a NUL-terminated raw name for the next entry.
                     self.count_extension_header()?;
                     let data = self.read_meta_payload(header.size)?;
                     if gnu_longname.is_some() {
@@ -603,9 +883,12 @@ impl<S: ByteSource> TarReader<S> {
                     continue;
                 }
                 TYPE_GNU_LONGLINK => {
+                    // K would describe a link target we would never create.
                     return Err(unsupported_feature("GNU long link names are not supported"));
                 }
                 TYPE_GNU_SPARSE => {
+                    // Old GNU sparse encodes data fragments outside the normal
+                    // payload model; reject instead of treating it as plain data.
                     return Err(unsupported_feature(
                         "GNU sparse tar entries are not supported",
                     ));
@@ -613,6 +896,9 @@ impl<S: ByteSource> TarReader<S> {
                 _ => {}
             }
 
+            // Map typeflags to the profile's two entry kinds. Contiguous `7`
+            // is equivalent to a regular file; old GNU `N`/volume records and
+            // other unknown types are rejected as unsupported features.
             let mut kind = match header.typeflag {
                 TYPE_REGULAR | 0 | TYPE_CONTIGUOUS => EntryKind::File,
                 TYPE_DIRECTORY => EntryKind::Directory,
@@ -633,6 +919,8 @@ impl<S: ByteSource> TarReader<S> {
                 }
             };
 
+            // GNU L and PAX path would be two competing names; refuse the
+            // ambiguity rather than choosing one silently.
             if pending.path.is_some() && gnu_longname.is_some() {
                 return Err(corrupt("conflicting PAX path and GNU long-name metadata"));
             }
@@ -649,6 +937,9 @@ impl<S: ByteSource> TarReader<S> {
                 header.name
             };
             let size = pending.size.unwrap_or(header.size);
+            // Some producers encode directories as type 0 with a trailing `/`.
+            // Accept that only with zero size; a non-zero "directory" payload
+            // would make layout semantics ambiguous and is rejected.
             if kind == EntryKind::File && name.ends_with(b"/") {
                 if size != 0 {
                     return Err(corrupt("tar directory-like entry has non-zero data size"));
@@ -658,14 +949,22 @@ impl<S: ByteSource> TarReader<S> {
             if kind == EntryKind::Directory && size != 0 {
                 return Err(corrupt("tar directory entry has non-zero data size"));
             }
+            // PAX mtime overrides the header; otherwise the ustar seconds value
+            // becomes a whole-second TarTime. A malformed header mtime already
+            // failed in parse_header.
             let modified = pending
                 .mtime
                 .take()
                 .or_else(|| TarTime::new(header.mtime, 0));
+            // `None` means a harmless `./`-style root directory marker: skip it
+            // and reset all pending extension state for the next real header.
             let Some(path) = normalize_entry_name(&name, kind, &self.limits)? else {
                 pending = PaxOverrides::default();
                 continue;
             };
+            // Charge name/path limits before adding the entry to the duplicate
+            // set. Directory payload bytes are not charged to total-size; only
+            // regular files contribute to the cumulative archive byte budget.
             let name_len = name.len() as u64;
             self.limits.check_name_bytes(name_len)?;
             self.limits.check_path(name_len, path.component_count())?;
@@ -685,6 +984,8 @@ impl<S: ByteSource> TarReader<S> {
             if !self.seen.insert(path.as_path().to_path_buf()) {
                 return Err(policy_error("duplicate tar entry path"));
             }
+            // Payload state for `read_data`/`skip_data`: caller must consume the
+            // declared bytes and then the alignment padding before next_entry.
             self.remaining = size;
             self.padding_remaining = padding_for(size);
             return Ok(Some(TarEntry {
@@ -698,6 +999,13 @@ impl<S: ByteSource> TarReader<S> {
         }
     }
 
+    /// Reads up to `buffer.len()` bytes from the current entry payload.
+    ///
+    /// Returns `Ok(0)` once the declared payload has been fully consumed (the
+    /// caller must still call `skip_data` to consume padding). A zero-length
+    /// source read before `remaining` reaches zero means truncation and is
+    /// `corrupt-data`. The read is capped by `remaining`, so callers cannot
+    /// consume bytes beyond the declared size through this method.
     fn read_data(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
         if self.remaining == 0 || buffer.is_empty() {
             return Ok(0);
@@ -712,6 +1020,12 @@ impl<S: ByteSource> TarReader<S> {
         Ok(count)
     }
 
+    /// Consumes any unread payload bytes and then the entry's alignment padding.
+    ///
+    /// Used by `list`/`info`/`test` and for directory entries. Reading (rather
+    /// than seeking) keeps this compatible with gzip streams, validates actual
+    /// stream length, and drives gzip CRC/member coverage to EOF by the time
+    /// the end marker is reached.
     fn skip_data(&mut self) -> Result<(), RnError> {
         let mut buffer = [0_u8; COPY_BUFFER_SIZE];
         while self.remaining != 0 {
@@ -726,6 +1040,12 @@ impl<S: ByteSource> TarReader<S> {
     }
 }
 
+/// Merges PAX overrides into the pending state, rejecting duplicate fields.
+///
+/// A second `x` header for the same entry may supply previously absent fields
+/// but may not redefine a field already set (path/size/mtime); that would make
+/// the effective value order-dependent beyond the simple "later x applies"
+/// case this profile is prepared to support.
 fn apply_overrides(pending: &mut PaxOverrides, overrides: PaxOverrides) -> Result<(), RnError> {
     if let Some(path) = overrides.path
         && pending.path.replace(path).is_some()
@@ -745,6 +1065,16 @@ fn apply_overrides(pending: &mut PaxOverrides, overrides: PaxOverrides) -> Resul
     Ok(())
 }
 
+/// Parses and validates one non-extension tar header block.
+///
+/// Magic/version bytes select ustar or GNU dialect. A non-tar first block is
+/// `invalid-format` (the caller had no evidence this was a tar archive); an
+/// unrecognized magic in a later block is `unsupported-feature`. Checksum is
+/// verified before any field is trusted. Name/prefix are trimmed at the first
+/// NUL (raw bytes, not UTF-8); mode/size/mtime use the octal-or-base-256 parser
+/// with signedness matching each field. Mode is reduced to low permission bits
+/// (type comes from typeflag; setuid/etc are never restored). The GNU prefix
+/// area is intentionally ignored because old GNU headers reuse it.
 fn parse_header(block: &[u8; BLOCK_SIZE], first_block: bool) -> Result<HeaderFields, RnError> {
     let magic = if &block[257..263] == TAR_MAGIC && &block[263..265] == TAR_VERSION {
         Some(HeaderMagic::Ustar)
@@ -764,10 +1094,14 @@ fn parse_header(block: &[u8; BLOCK_SIZE], first_block: bool) -> Result<HeaderFie
             ));
         }
     };
+    // Checksum covers the whole block with its own eight-byte field read as
+    // spaces; a mismatch means the header cannot be trusted at all.
     if !checksum_matches(block) {
         return Err(corrupt("tar header checksum mismatch"));
     }
     let name = trimmed_c_string(&block[0..100]);
+    // Only POSIX ustar has a path prefix at offset 345. GNU's old header area
+    // contains unrelated fields there, so treating it as a prefix corrupts names.
     let prefix = if magic == HeaderMagic::Ustar {
         trimmed_c_string(&block[345..500])
     } else {
@@ -793,6 +1127,14 @@ fn parse_header(block: &[u8; BLOCK_SIZE], first_block: bool) -> Result<HeaderFie
     })
 }
 
+/// Verifies the tar header checksum against both common interpretations.
+///
+/// Standard ustar sums unsigned bytes with the checksum field treated as eight
+/// spaces. Old tar implementations/negative-byte hosts also wrote signed-byte
+/// sums; if that signed sum is negative its two's-complement value may appear
+/// in the checksum field as a base-256 value, so the parser compares the signed
+/// sum only for a negative stored integer. A positive stored value must equal
+/// the unsigned sum.
 fn checksum_matches(block: &[u8; BLOCK_SIZE]) -> bool {
     let Some(stored) = parse_number(&block[148..156], false) else {
         return false;
@@ -811,15 +1153,28 @@ fn checksum_matches(block: &[u8; BLOCK_SIZE]) -> bool {
     stored == i128::from(unsigned) || (stored < 0 && stored == i128::from(signed))
 }
 
+/// Parses a tar numeric field as octal ASCII or GNU base-256 binary.
+///
+/// Octal fields accept leading spaces/NULs, a single optional sign (minus only
+/// when `allow_negative` is true), then octal digits ending at the first
+/// NUL/space; every remaining byte must be NUL/space. An empty/blank numeric
+/// field is zero. GNU base-256 has the high bit set on the first byte; the next
+/// bit is the sign, the remaining 6 bits plus following bytes form a two's
+/// complement big-endian integer. `i128` accumulation uses checked arithmetic
+/// so oversized base-256 fields cannot wrap; callers then narrow to the target
+/// field width. `None` means the field was malformed/overflowed.
 fn parse_number(field: &[u8], allow_negative: bool) -> Option<i128> {
     if field.is_empty() {
         return None;
     }
+    // GNU base-256 extension: 0x80 marks binary representation.
     if field[0] & 0x80 != 0 {
         let negative = field[0] & 0x40 != 0;
         if negative && !allow_negative {
             return None;
         }
+        // Start with a sign-extended first data chunk: negative values start at
+        // -64 + low six bits (so all-ones becomes -1 after shifting).
         let mut value = i128::from(field[0] & 0x3f);
         if negative {
             value -= 64;
@@ -829,6 +1184,8 @@ fn parse_number(field: &[u8], allow_negative: bool) -> Option<i128> {
         }
         return Some(value);
     }
+    // Octal ASCII: skip leading padding, find the terminator, then require the
+    // rest of the field to be padding as well (reject embedded junk like "12 34").
     let trimmed = field
         .iter()
         .copied()
@@ -865,6 +1222,10 @@ fn parse_number(field: &[u8], allow_negative: bool) -> Option<i128> {
     Some(if negative { -value } else { value })
 }
 
+/// Returns the raw bytes before the first NUL in a fixed-width name field.
+///
+/// Tar name/prefix fields are NUL-terminated/padded, not Rust strings; preserving
+/// raw bytes is what allows Unix non-UTF-8 names to survive.
 fn trimmed_c_string(field: &[u8]) -> Vec<u8> {
     let end = field
         .iter()
@@ -873,10 +1234,29 @@ fn trimmed_c_string(field: &[u8]) -> Vec<u8> {
     field[..end].to_vec()
 }
 
+/// Parses PAX extended-header records and applies the profile's keyword whitelist.
+///
+/// A record is `<decimal length> <keyword>=<value>\n`, where `length` includes
+/// its own digits, space and newline. Lengths are checked against the bounded
+/// metadata buffer; keywords are printable ASCII without `=`/space; a record
+/// must end in `\n`. Duplicate per-file `path`/`size`/`mtime` are rejected.
+///
+/// Per-file (`x`): `path`, `size`, `mtime` produce overrides; `uid`, `gid`,
+/// `uname`, `gname`, `atime`, `ctime`, `comment`, `hdrcharset` are accepted and
+/// ignored because ownership and those timestamps are intentionally not
+/// restored. `linkpath` is rejected (links are unsupported), `GNU.sparse.*` is
+/// rejected explicitly, and every other keyword — including vendor/xattr and
+/// unknown layout-affecting extensions — is `unsupported-feature`.
+///
+/// Global (`g`): only ignored `comment`, `charset`, and `hdrcharset` are allowed;
+/// any other global keyword would affect semantics we do not implement and is
+/// rejected. The returned overrides are empty for global headers.
 fn parse_pax_records(data: &[u8], global: bool) -> Result<PaxOverrides, RnError> {
     let mut result = PaxOverrides::default();
     let mut position = 0_usize;
     while position < data.len() {
+        // Locate the space between length and keyword within this record only;
+        // reject non-decimal or oversized lengths before indexing.
         let space = data[position..]
             .iter()
             .position(|&byte| byte == b' ')
@@ -896,6 +1276,8 @@ fn parse_pax_records(data: &[u8], global: bool) -> Result<PaxOverrides, RnError>
         {
             return Err(corrupt("PAX record length is invalid or out of range"));
         }
+        // A record must fit entirely in the bounded metadata buffer, end in a
+        // newline, and contain an '=' separating a non-empty ASCII keyword.
         let record = &data[position..position + length];
         if record.last() != Some(&b'\n') {
             return Err(corrupt("PAX record is not newline-terminated"));
@@ -912,6 +1294,8 @@ fn parse_pax_records(data: &[u8], global: bool) -> Result<PaxOverrides, RnError>
         }
         let key = std::str::from_utf8(key_bytes).map_err(|_| corrupt("PAX keyword is invalid"))?;
         if global {
+            // Global state is deliberately limited to harmless display/encoding
+            // annotations; even path/mtime-style keys are rejected here.
             match key {
                 "comment" | "charset" | "hdrcharset" => {}
                 _ => {
@@ -921,6 +1305,8 @@ fn parse_pax_records(data: &[u8], global: bool) -> Result<PaxOverrides, RnError>
                 }
             }
         } else {
+            // Per-file known keys: take only the fields the writer/extractor
+            // can represent; silently ignore metadata that the profile drops.
             match key {
                 "path" => {
                     if value.is_empty() {
@@ -956,11 +1342,15 @@ fn parse_pax_records(data: &[u8], global: bool) -> Result<PaxOverrides, RnError>
                 }
                 "uid" | "gid" | "uname" | "gname" | "atime" | "ctime" | "comment"
                 | "hdrcharset" => {}
+                // Sparse maps are a layout-changing extension; never treat the
+                // file as dense based only on the header size.
                 key if key.starts_with("GNU.sparse.") => {
                     return Err(unsupported_feature(format!(
                         "PAX sparse keyword '{key}' is not supported"
                     )));
                 }
+                // Unknown keywords are rejected rather than guessed: they could
+                // change names, data layout or integrity semantics.
                 key => {
                     return Err(unsupported_feature(format!(
                         "PAX keyword '{key}' is not supported"
@@ -973,6 +1363,11 @@ fn parse_pax_records(data: &[u8], global: bool) -> Result<PaxOverrides, RnError>
     Ok(result)
 }
 
+/// Extracts the NUL-terminated raw name from a GNU `L` long-name payload.
+///
+/// GNU stores the long name followed by a NUL and (in the payload range) only
+/// zero bytes; anything non-zero after the terminator is rejected as corrupt.
+/// Empty names are invalid; the name-byte limit is charged before returning.
 fn parse_gnu_longname(data: &[u8], limits: &Limits) -> Result<Vec<u8>, RnError> {
     let end = data
         .iter()
@@ -991,6 +1386,16 @@ fn parse_gnu_longname(data: &[u8], limits: &Limits) -> Result<Vec<u8>, RnError> 
     Ok(name)
 }
 
+/// Validates a raw tar entry name and converts it into a host-safe path.
+///
+/// Returns `Ok(None)` only for a directory whose components are all empty or
+/// `.` (the common `./` root marker); callers skip that marker. Rejections
+/// before host conversion: empty/NUL, leading `/` (absolute), or any `..`
+/// component. The raw name-byte limit is charged here; `next_entry` charges
+/// path bytes/components too. On Unix raw bytes are passed directly to
+/// `SafePath` (non-UTF-8 names preserved); on non-Unix valid UTF-8 is required
+/// and backslashes are rejected to prevent Windows separator reinterpretation.
+/// `SafePath` then applies the host's component rules and normalization.
 fn normalize_entry_name(
     name: &[u8],
     kind: EntryKind,
@@ -1039,11 +1444,20 @@ fn normalize_entry_name(
     Ok(Some(safe))
 }
 
+/// Produces a bounded, terminal-safe display string for raw tar name bytes.
+///
+/// ASCII printable bytes (except DEL) pass through; ASCII controls become
+/// `\xNN`. Valid UTF-8 runs keep printable Unicode and turn control scalars into
+/// `\u{XXXX}`. Invalid UTF-8 bytes become `\xNN` one at a time; a final
+/// incomplete sequence is escaped by the error-length fallback. Output stops
+/// once `MAX_DISPLAY_BYTES` is exceeded and appends `...`, preventing crafted
+/// long names from flooding listings. This function is display-only.
 fn escape_display(bytes: &[u8]) -> String {
     let mut result = String::new();
     let mut position = 0_usize;
     while position < bytes.len() && result.len() < MAX_DISPLAY_BYTES {
         let byte = bytes[position];
+        // Fast path for ASCII (including control escapes).
         if byte.is_ascii() {
             if byte < 0x20 || byte == 0x7f {
                 use std::fmt::Write as _;
@@ -1054,6 +1468,8 @@ fn escape_display(bytes: &[u8]) -> String {
             position += 1;
             continue;
         }
+        // For high bytes, decode the longest valid prefix; only genuine valid
+        // UTF-8 is rendered as characters, invalid bytes are visible hex.
         match std::str::from_utf8(&bytes[position..]) {
             Ok(text) => {
                 for character in text.chars() {
@@ -1098,15 +1514,26 @@ fn escape_display(bytes: &[u8]) -> String {
     result
 }
 
+/// Returns the number of NUL bytes needed to round a tar payload up to 512.
 fn padding_for(size: u64) -> u64 {
     (BLOCK_SIZE as u64 - size % BLOCK_SIZE as u64) % BLOCK_SIZE as u64
 }
 
+/// Split result for ustar's 100-byte name plus 155-byte prefix fields.
 struct UstarName {
+    /// Final path component field (at most 100 bytes).
     name: Vec<u8>,
+    /// Directory prefix field (empty or at most 155 bytes, no trailing slash).
     prefix: Vec<u8>,
 }
 
+/// Tries to fit a raw tar path into the ustar name/prefix fields.
+///
+/// Names up to 100 bytes go directly into the name field. Longer names are
+/// split at a `/` with suffix ≤100 and prefix ≤155; the search prefers the
+/// longest possible prefix (scanning downward), which leaves the shortest
+/// suffix and is closest to standard tools' split. Returns `None` when no split
+/// exists, in which case the writer must use PAX `path` (which requires UTF-8).
 fn split_ustar_name(name: &[u8]) -> Option<UstarName> {
     if name.is_empty() {
         return None;
@@ -1117,6 +1544,8 @@ fn split_ustar_name(name: &[u8]) -> Option<UstarName> {
             prefix: Vec::new(),
         });
     }
+    // A valid split has at least one byte of suffix and prefix; the loop checks
+    // suffix/prefix lengths explicitly, so this is just a safe upper bound.
     let max_prefix = name.len().saturating_sub(2).min(155);
     for split in (1..=max_prefix).rev() {
         if name[split] != b'/' {
@@ -1138,6 +1567,12 @@ fn split_ustar_name(name: &[u8]) -> Option<UstarName> {
     None
 }
 
+/// Writes an octal numeric field with leading zeros and a terminating NUL.
+///
+/// The last byte of the fixed field is reserved for NUL; `width` is calculated
+/// from the caller's 8-byte (7 digits) or 12-byte (11 digits) field. Values
+/// beyond the field's capacity return `limit-exceeded`; callers select a PAX
+/// override before calling when a value is too large.
 fn write_octal(field: &mut [u8], value: u64, label: &str) -> Result<(), RnError> {
     let width = field.len() - 1;
     let max = if width >= 22 {
@@ -1161,6 +1596,14 @@ fn write_octal(field: &mut [u8], value: u64, label: &str) -> Result<(), RnError>
     Ok(())
 }
 
+/// Builds one 512-byte ustar header block for a file, directory or PAX record.
+///
+/// Layout follows POSIX ustar: name[100], mode/uid/gid/size/mtime octal fields,
+/// checksum placeholder spaces, typeflag, magic `ustar\0` + version `00`,
+/// devmajor/devminor zeros, and prefix[155]. Ownership is erased (uid/gid 0,
+/// uname/gname left NUL); linkname is left empty because links are rejected.
+/// The checksum is the unsigned byte sum with the checksum field as spaces and
+/// is stored as six octal digits, NUL, and a space.
 fn build_header(
     name_field: &[u8],
     prefix: &[u8],
@@ -1186,12 +1629,21 @@ fn build_header(
     write_octal(&mut block[329..337], 0, "devmajor")?;
     write_octal(&mut block[337..345], 0, "devminor")?;
     block[345..345 + prefix.len()].copy_from_slice(prefix);
+    // Checksum field is currently eight spaces; sum every byte, then replace
+    // those spaces with the standard "000000\0 " textual representation.
     let checksum: u64 = block.iter().map(|&byte| u64::from(byte)).sum();
     let checksum_text = format!("{checksum:06o}\0 ");
     block[148..156].copy_from_slice(checksum_text.as_bytes());
     Ok(block)
 }
 
+/// Encodes one PAX `key=value` record with its self-inclusive decimal length.
+///
+/// The length prefix includes the digits, the space, keyword, `=`, value, and
+/// final newline; the loop iterates until the digit count is self-consistent
+/// (for example crossing 9→10 or 99→100). The returned vector ends with `\n`.
+/// Keys/values are not validated here; callers only pass fixed ASCII keys and
+/// already-validated UTF-8/text values.
 fn pax_record(key: &str, value: &[u8]) -> Result<Vec<u8>, RnError> {
     let body_len = key.len() + 1 + value.len() + 1;
     let mut digits = 1_usize;
@@ -1211,6 +1663,14 @@ fn pax_record(key: &str, value: &[u8]) -> Result<Vec<u8>, RnError> {
     }
 }
 
+/// Builds the sorted PAX record payload for one entry, or `None` if no fields
+/// need overriding.
+///
+/// Records are emitted in deterministic key order (`mtime`, `path`, `size`) so
+/// reproducible archives have identical metadata bytes. A long `path` must be
+/// valid UTF-8 for PAX; a raw non-UTF-8 path that did not fit ustar returns a
+/// policy error. The resulting payload is capped at `MAX_META_BYTES`, matching
+/// the reader's bound. This function does not write the PAX header itself.
 fn make_pax_payload(
     name: &[u8],
     size: u64,
@@ -1234,6 +1694,8 @@ fn make_pax_payload(
     if records.is_empty() {
         return Ok(None);
     }
+    // Sort by key for deterministic bytes; values for these keys have only one
+    // record each, so the sort is stable enough for reproducibility.
     records.sort_by(|left, right| left.0.cmp(right.0));
     let mut payload = Vec::new();
     for (key, value) in records {
@@ -1245,6 +1707,24 @@ fn make_pax_payload(
     Ok(Some(payload))
 }
 
+/// Writes a complete tar stream for validated sources and returns entry totals.
+///
+/// For each source:
+/// - its archive name gets `/` appended for directories;
+/// - mtime is fixed to 1980-01-01 UTC in reproducible mode, otherwise the
+///   source's mtime with nanoseconds (missing values use the Unix epoch);
+/// - mode is 0755 for directories/executable files and 0644 otherwise (owner is
+///   always 0 with empty names);
+/// - ustar is attempted first. PAX records are built only for a path that does
+///   not split into name/prefix, size beyond 11 octal digits, or negative/
+///   out-of-range/sub-second mtime;
+/// - a PAX `x` header is written before the real header; the real header then
+///   uses a deterministic short placeholder name and zeroes the fields that PAX
+///   overrides (the actual data is still written under that header);
+/// - file data is streamed by `write_source_entry` and followed by NUL padding.
+///
+/// The stream ends with exactly two zero blocks and is flushed. `tar.gz`
+/// wrapping happens in the caller, so this function is compressor-agnostic.
 fn write_tar_stream<W: Write>(
     writer: &mut W,
     sources: &[TarSourceEntry],
@@ -1255,10 +1735,15 @@ fn write_tar_stream<W: Write>(
     let mut file_bytes = 0_u64;
     for source in sources {
         cancel.check()?;
+        // Archive names use `/` separators; directories get the conventional
+        // trailing slash in the header (the collector stores no trailing slash).
         let mut name = source.stored_path.clone();
         if source.kind == EntryKind::Directory {
             name.push(b'/');
         }
+        // Reproducible mode uses the fixed profile timestamp. Default mode keeps
+        // the source time to nanoseconds; a missing/invalid SystemTime falls
+        // back to the Unix epoch rather than failing an otherwise valid file.
         let time = if options.reproducible {
             TarTime::new(315_532_800, 0)
                 .ok_or_else(|| internal_error("fixed tar time is invalid"))?
@@ -1267,17 +1752,25 @@ fn write_tar_stream<W: Write>(
                 .or_else(|| TarTime::new(0, 0))
                 .ok_or_else(|| internal_error("source modification time cannot be represented"))?
         };
+        // Only the type/executable bit are retained; no original group/world
+        // bits or special bits are copied into the archive.
         let mode = match source.kind {
             EntryKind::Directory => 0o755,
             EntryKind::File if source.executable => 0o755,
             EntryKind::File => 0o644,
         };
+        // Decide which fields need PAX. Path PAX is the only option when the
+        // raw name cannot fit ustar; make_pax_payload enforces UTF-8 for it.
         let ustar_name = split_ustar_name(&name);
         let needs_path = ustar_name.is_none();
         let needs_size = source.size > USTAR_OCTAL_MAX;
         let needs_mtime = time.seconds < 0
             || u64::try_from(time.seconds).is_ok_and(|value| value > USTAR_OCTAL_MAX)
             || time.nanos != 0;
+        // PAX payload records are sorted deterministically by make_pax_payload.
+        // If present, the `x` header carries them as its payload before the real
+        // header; its own header name is a deterministic index (entry counter
+        // includes only real entries so far, unique within the archive).
         let pax_payload = make_pax_payload(
             &name,
             source.size,
@@ -1304,6 +1797,11 @@ fn write_tar_stream<W: Write>(
                 .map_err(|error| write_failure("failed to write PAX metadata", error))?;
             write_zero_padding(writer, payload.len() as u64)?;
         }
+        // Two paths: a real ustar name/prefix (possibly with PAX mtime/size
+        // overrides) or a short placeholder plus PAX path. The duplicated header
+        // write below keeps the borrow of ustar_name straightforward; fields
+        // overridden by PAX are written as zero so readers that ignore PAX would
+        // still see a structurally valid (though placeholder-named) header.
         let (name_field, prefix) = match (&ustar_name, needs_path) {
             (Some(ustar), false) => (ustar.name.as_slice(), ustar.prefix.as_slice()),
             _ => {
@@ -1370,6 +1868,8 @@ fn write_tar_stream<W: Write>(
                 .ok_or_else(|| limit_error("tar file byte count overflows"))?;
         }
     }
+    // End-of-archive marker: exactly two zero blocks, then flush. Callers
+    // that wrap in gzip finish the encoder afterward, producing its trailer.
     let trailer = [0_u8; BLOCK_SIZE * 2];
     writer
         .write_all(&trailer)
@@ -1383,6 +1883,7 @@ fn write_tar_stream<W: Write>(
     })
 }
 
+/// Writes NUL bytes to round a payload up to the next 512-byte boundary.
 fn write_zero_padding<W: Write>(writer: &mut W, size: u64) -> Result<(), RnError> {
     let padding = padding_for(size) as usize;
     if padding != 0 {
@@ -1393,6 +1894,14 @@ fn write_zero_padding<W: Write>(writer: &mut W, size: u64) -> Result<(), RnError
     Ok(())
 }
 
+/// Streams a regular file's payload and its tar padding into `writer`.
+///
+/// Directories produce no payload. For files: reopen, compare metadata with the
+/// collection snapshot, stream chunks while polling cancellation, ensure the
+/// file never exceeds its snapshot size, then re-inspect metadata and require
+/// exact byte count/size/mtime equality before writing padding. Any mismatch is
+/// an `io-error` ("source changed"), and the surrounding creator leaves the
+/// archive uncommitted.
 fn write_source_entry<W: Write>(
     writer: &mut W,
     source: &TarSourceEntry,
@@ -1434,6 +1943,8 @@ fn write_source_entry<W: Write>(
     let final_metadata = file
         .metadata()
         .map_err(|error| read_failure("failed to re-inspect source", error))?;
+    // Re-inspect the original handle after reading; a concurrent rewrite that
+    // kept the same length but changed mtime (or vice versa) is rejected here.
     if written != source.size
         || !final_metadata.is_file()
         || final_metadata.len() != source.size
@@ -1445,6 +1956,12 @@ fn write_source_entry<W: Write>(
     Ok(())
 }
 
+/// Verifies a reopened tar source against its collection snapshot.
+///
+/// Requires a regular file, identical length and identical modification time
+/// (including its `Option` presence). This is the pre-read half of the
+/// change-detection pair used by tar creation; the post-read half is in
+/// `write_source_entry`.
 fn verify_source_snapshot(
     source: &TarSourceEntry,
     metadata: &std::fs::Metadata,
@@ -1461,6 +1978,15 @@ fn verify_source_snapshot(
 }
 
 /// Creates a tar or tar.gz archive at `output_path` through the confined output layer.
+///
+/// `options.gzip_level` selects raw tar (`None`) or gzip-wrapped tar
+/// (`Some(0..=9)`; invalid values are usage errors). The function validates
+/// output containment, collects deterministic source entries, opens the output
+/// parent as a [`TargetDir`], reserves a fresh temporary file, and writes into
+/// it. For tar.gz the gzip encoder is configured with fixed `MTIME=0`, OS=255
+/// and no optional header fields; its `finish()` writes the gzip trailer before
+/// the pending file is committed. Nothing is published on any error; the
+/// temporary file is dropped and cleaned up. No parent directories are created.
 pub fn create_tar_file(
     output_path: &Path,
     inputs: &[PathBuf],
@@ -1489,6 +2015,9 @@ pub fn create_tar_file(
     let mut pending = target.create_file(&safe_name, overwrite)?;
     let cancel = CancelToken::new();
     let summary = if let Some(level) = options.gzip_level {
+        // Fixed gzip header fields for the profile: zero MTIME, OS=unknown.
+        // `GzBuilder::write` emits no FNAME/FEXTRA/FCOMMENT/FHCRC; XFL is
+        // derived from the compression level by flate2.
         let mut encoder = GzBuilder::new()
             .mtime(0)
             .operating_system(255)
@@ -1506,6 +2035,11 @@ pub fn create_tar_file(
 }
 
 /// Lists all entries of a raw tar or tar.gz file after validating the whole stream.
+///
+/// Tar is streaming, so even a listing drains payload bytes (via `skip_data`)
+/// and, for gzip, validates every member/CRC through EOF. The returned entries
+/// retain raw display names and normalized safe paths. `gzip` is a caller
+/// decision based on content detection, not a filename check.
 pub fn list_tar_file(path: &Path, gzip: bool, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
     let file = open_archive_file(path)?;
     if gzip {
@@ -1516,6 +2050,11 @@ pub fn list_tar_file(path: &Path, gzip: bool, limits: &Limits) -> Result<Vec<Tar
 }
 
 /// Tests structural integrity of a raw tar or tar.gz file.
+///
+/// For raw tar this validates headers, names, sizes, padding boundaries, the
+/// end marker and stream length only; tar has no per-entry checksum. For gzip
+/// the stream wrapper additionally validates member CRC32/ISIZE and trailing
+/// rules. No filesystem output is written.
 pub fn test_tar_file(path: &Path, gzip: bool, limits: &Limits) -> Result<TarTestSummary, RnError> {
     let file = open_archive_file(path)?;
     if gzip {
@@ -1526,6 +2065,11 @@ pub fn test_tar_file(path: &Path, gzip: bool, limits: &Limits) -> Result<TarTest
 }
 
 /// Extracts a raw tar or tar.gz file into an existing confined directory.
+///
+/// Convenience wrapper: opens the archive, opens the destination as a
+/// capability root, and uses a fresh default cancellation token. The archive is
+/// read as a stream, so a later failure may occur after earlier files have
+/// committed; the returned error then names the incomplete extraction.
 pub fn extract_tar_file(
     archive_path: &Path,
     destination: &Path,
@@ -1544,26 +2088,42 @@ pub fn extract_tar_file(
 }
 
 /// Reads entries from a raw tar stream, draining the complete stream.
+///
+/// The caller keeps ownership of the reader; returning means the end marker
+/// and all allowed trailing zero padding were consumed (or an error occurred).
 pub fn read_tar_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
     read_entries_from_source(PlainSource::new(reader), limits)
 }
 
 /// Reads entries from a tar.gz stream, draining and validating all gzip members.
+///
+/// Uses the same tar parser as raw tar; only the byte source differs, so gzip
+/// CRC/ISIZE checks and trailing-member rules apply in addition to tar checks.
 pub fn read_tar_gz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
     read_entries_from_source(GzipSource::new(reader), limits)
 }
 
 /// Tests a raw tar stream without writing output.
+///
+/// `TarTestSummary::bytes` counts declared regular-file payload bytes that the
+/// parser actually skipped/validated; it is not a content checksum.
 pub fn test_tar<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
     test_from_source(PlainSource::new(reader), limits)
 }
 
 /// Tests a tar.gz stream without writing output.
+///
+/// In addition to the raw-tar structural checks, the gzip wrapper validates
+/// each member's CRC32/ISIZE and rejects non-zero trailing data.
 pub fn test_tar_gz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
     test_from_source(GzipSource::new(reader), limits)
 }
 
 /// Extracts a raw tar stream into an existing confined directory.
+///
+/// `cancel` is polled between entries and between read/decode chunks; on
+/// cancellation the current pending file is dropped, while previously committed
+/// files remain and the error message notes the incomplete extraction.
 pub fn extract_tar<R: Read>(
     reader: R,
     target: &TargetDir,
@@ -1575,6 +2135,9 @@ pub fn extract_tar<R: Read>(
 }
 
 /// Extracts a tar.gz stream into an existing confined directory.
+///
+/// Same commit/incomplete/cancellation semantics as [`extract_tar`], with gzip
+/// member validation performed as part of reading the tar stream.
 pub fn extract_tar_gz<R: Read>(
     reader: R,
     target: &TargetDir,
@@ -1585,6 +2148,10 @@ pub fn extract_tar_gz<R: Read>(
     extract_from_source(GzipSource::new(reader), target, overwrite, cancel, limits)
 }
 
+/// Shared listing implementation: parse all entries, skip payloads, drain EOF.
+///
+/// The loop intentionally skips data even though it only needs metadata; this
+/// is what advances through padding and validates the stream/gzip trailer.
 fn read_entries_from_source<S: ByteSource>(
     source: S,
     limits: &Limits,
@@ -1598,6 +2165,10 @@ fn read_entries_from_source<S: ByteSource>(
     Ok(entries)
 }
 
+/// Shared structural test: count regular files/bytes and drain every payload.
+///
+/// Counters use checked addition; actual stream length and padding are checked
+/// by `skip_data`/`next_entry`. No bytes are written to disk.
 fn test_from_source<S: ByteSource>(source: S, limits: &Limits) -> Result<TarTestSummary, RnError> {
     let mut reader = TarReader::new(source, limits);
     let mut files = 0_u64;
@@ -1614,6 +2185,16 @@ fn test_from_source<S: ByteSource>(source: S, limits: &Limits) -> Result<TarTest
     Ok(TarTestSummary { files, bytes })
 }
 
+/// Shared streaming extraction for raw tar and tar.gz byte sources.
+///
+/// Entries are handled as encountered: directories are created through the
+/// confined target; files get a temporary [`PendingFile`], receive decoded
+/// chunks while cancellation/size/overflow are checked, then must match the
+/// declared length before safe metadata and commit. There is no archive-wide
+/// prevalidation of payload contents, so a later error can leave earlier files
+/// committed; [`incomplete_extraction`] makes that explicit in the returned
+/// error while preserving its code. The end marker is only reached after all
+/// gzip members are drained/validated.
 fn extract_from_source<S: ByteSource>(
     source: S,
     target: &TargetDir,
@@ -1626,6 +2207,9 @@ fn extract_from_source<S: ByteSource>(
     let mut bytes = 0_u64;
     loop {
         cancel.check()?;
+        // Errors while reading the next header after files were committed carry
+        // the incomplete notice too; before any commit the original error is
+        // returned unchanged.
         let entry = match reader.next_entry() {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
@@ -1634,15 +2218,22 @@ fn extract_from_source<S: ByteSource>(
         let result = (|| -> Result<(), RnError> {
             match entry.kind {
                 EntryKind::Directory => {
+                    // Consume any (normally zero) declared payload/padding before
+                    // creating the directory. Existing directories are accepted.
                     reader.skip_data()?;
                     target.create_dir_all(&entry.path)?;
                 }
                 EntryKind::File => {
+                    // Exclusive temp file; default no-overwrite policy is enforced
+                    // by the target and at commit. Dropped uncommitted on error.
                     let mut pending = target.create_file(&entry.path, overwrite)?;
                     let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
                     let mut written = 0_u64;
                     loop {
                         cancel.check()?;
+                        // `read_data` is capped by declared remaining bytes, so
+                        // this loop cannot read beyond `entry.size` by design;
+                        // the explicit `written > size` check is defense in depth.
                         let count = reader.read_data(&mut buffer)?;
                         if count == 0 {
                             break;
@@ -1660,6 +2251,8 @@ fn extract_from_source<S: ByteSource>(
                             return Err(corrupt("tar entry produced more bytes than declared"));
                         }
                     }
+                    // After payload EOF, `skip_data` consumes the padding and
+                    // leaves the stream aligned for the next header.
                     reader.skip_data()?;
                     if written != entry.size {
                         return Err(corrupt("tar entry data is shorter than its declared size"));
@@ -1681,6 +2274,12 @@ fn extract_from_source<S: ByteSource>(
     Ok(TarExtractSummary { files, bytes })
 }
 
+/// Applies safe tar metadata to a temporary file before it is committed.
+///
+/// On Unix, mode becomes owner read/write plus the entry's executable bits
+/// (other stored bits are dropped, so setuid/setgid/sticky never appear). On
+/// all platforms, a representable mtime is applied (nanoseconds preserved only
+/// as far as the filesystem supports). Directory mtime is not applied here.
 fn apply_tar_metadata(pending: &PendingFile, entry: &TarEntry) -> Result<(), RnError> {
     #[cfg(unix)]
     {
@@ -1694,6 +2293,12 @@ fn apply_tar_metadata(pending: &PendingFile, entry: &TarEntry) -> Result<(), RnE
     Ok(())
 }
 
+/// Wraps a later extraction failure with an explicit "incomplete" message once
+/// at least one regular file was committed.
+///
+/// The original stable error code is preserved so scripts still see the cause,
+/// while the message clarifies that earlier files remain and no whole-archive
+/// rollback occurred. With zero committed files the error is returned unchanged.
 fn incomplete_extraction(error: RnError, committed_files: u64) -> RnError {
     if committed_files == 0 {
         error
@@ -1708,6 +2313,8 @@ fn incomplete_extraction(error: RnError, committed_files: u64) -> RnError {
     }
 }
 
+/// Opens an archive path for reading, mapping OS failures to `io-error` with
+/// the path in the context. Read commands perform their own content detection.
 fn open_archive_file(path: &Path) -> Result<File, RnError> {
     File::open(path).map_err(|error| {
         io_failure(
@@ -1718,6 +2325,8 @@ fn open_archive_file(path: &Path) -> Result<File, RnError> {
 }
 
 #[cfg(test)]
+/// Test-only inverse of `civil_from_days`, reproducing the era-based civil-date
+/// conversion so the production display path can be round-trip checked.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -1728,6 +2337,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// Converts days since 1970-01-01 to a proleptic Gregorian date.
+///
+/// Inverse of the test helper `days_from_civil`; uses Hinnant's era algorithm
+/// with a March-based month. Used by `TarTime` display and unit round-trips.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
@@ -1746,42 +2359,54 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// Constructs an `invalid-format` error for input not recognizable as tar.
 fn invalid_format(message: &str) -> RnError {
     RnError::new(ErrorCode::InvalidFormat, message)
 }
 
+/// Constructs a `corrupt-data` error for malformed/truncated tar structure or
+/// gzip stream failures.
 fn corrupt(message: &str) -> RnError {
     RnError::new(ErrorCode::CorruptData, message)
 }
 
+/// Constructs an `unsupported-feature` error for disallowed tar/PAX/gzip
+/// features; accepts an owned formatted message as well as a static string.
 fn unsupported_feature(message: impl Into<String>) -> RnError {
     RnError::new(ErrorCode::UnsupportedFeature, message)
 }
 
+/// Constructs a `policy-denied` error for names/entry types outside the profile.
 fn policy_error(message: &str) -> RnError {
     RnError::new(ErrorCode::PolicyDenied, message)
 }
 
+/// Constructs a `limit-exceeded` error for an enforced resource bound.
 fn limit_error(message: &str) -> RnError {
     RnError::new(ErrorCode::LimitExceeded, message)
 }
 
+/// Constructs an `io-error` for a source that changed after collection.
 fn source_changed(message: &str) -> RnError {
     RnError::new(ErrorCode::IoError, message)
 }
 
+/// Constructs an `internal-error` for violated implementation invariants.
 fn internal_error(message: &str) -> RnError {
     RnError::new(ErrorCode::InternalError, message)
 }
 
+/// Maps an I/O failure to `io-error` with a diagnostic prefix.
 fn io_failure(context: &str, error: io::Error) -> RnError {
     RnError::new(ErrorCode::IoError, format!("{context}: {error}"))
 }
 
+/// Maps a source-read I/O failure with the supplied context.
 fn read_failure(context: &str, error: io::Error) -> RnError {
     io_failure(context, error)
 }
 
+/// Maps an archive-output I/O failure with the supplied context.
 fn write_failure(context: &str, error: io::Error) -> RnError {
     io_failure(context, error)
 }
@@ -1794,6 +2419,8 @@ mod tests {
     };
 
     #[test]
+    /// Civil-date inversion and PAX decimal timestamp round-trips (including
+    /// negative fractional values) behave as documented.
     fn time_conversion_round_trips_and_formats() {
         for days in [-10_000, -1, 0, 1, 10_957, 20_000, 46_000] {
             let (year, month, day) = civil_from_days(days);
@@ -1814,6 +2441,7 @@ mod tests {
     }
 
     #[test]
+    /// Known PAX fields parse while an unknown vendor keyword is unsupported.
     fn pax_records_reject_unknown_keywords_and_parse_common_ones() {
         let mut valid = pax_record("path", b"hello/world.txt").expect("record");
         valid.extend_from_slice(&pax_record("mtime", b"1234.5").expect("record"));
@@ -1833,6 +2461,7 @@ mod tests {
     }
 
     #[test]
+    /// Header checksum, NUL padding arithmetic and positive base-256 parsing.
     fn header_checksum_and_padding_helpers() {
         let header = build_header(b"hello.txt", &[], 0o644, 5, 0, b'0').expect("header");
         assert_eq!(&header[257..263], b"ustar\0");
@@ -1847,6 +2476,7 @@ mod tests {
     }
 
     #[test]
+    /// Display output escapes ASCII controls and invalid byte sequences.
     fn display_escapes_controls_and_invalid_bytes() {
         assert_eq!(escape_display(b"plain.txt"), "plain.txt");
         assert_eq!(escape_display(b"bad\nname"), r"bad\x0aname");

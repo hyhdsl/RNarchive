@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Resource limits shared by archive adapters and the I/O layer.
+//!
+//! [`Limits`] is a plain value object: adapters call its `check_*` methods
+//! before allocating, declaring progress totals, or exposing entry data. The
+//! checks are inclusive (a value equal to the limit is accepted) and return
+//! `limit-exceeded` with the measured value and limit in the message.
+//!
+//! These methods are policy checks, not enforcement by themselves. In
+//! particular:
+//!
+//! - `max_entries` counts logical entries; adapters may separately bound
+//!   metadata/extension records with the same numeric budget;
+//! - `max_entry_size` and `max_total_size` must be checked both against
+//!   declared sizes and against actual produced bytes;
+//! - `max_memory_bytes` is a workspace/codec budget and does not replace
+//!   streaming or per-read size caps.
+//!
+//! All arithmetic that accumulates sizes must use checked addition before
+//! calling these methods, so overflow cannot wrap into a passing check.
 
 use crate::error::{ErrorCode, RnError};
 
@@ -29,6 +47,10 @@ pub struct Limits {
 }
 
 impl Default for Limits {
+    /// Returns the initial v0.1.0 policy values (1,000,000 entries, 4 KiB
+    /// names, 32 KiB paths, 256 components, 1 TiB per entry, 8 TiB total,
+    /// 256 MiB workspace memory). These are starting values for tests and will
+    /// be calibrated in the profile.
     fn default() -> Self {
         Self {
             max_entries: 1_000_000,
@@ -74,6 +96,8 @@ impl Limits {
         self.check("memory budget", bytes, self.max_memory_bytes)
     }
 
+    /// Shared inclusive check producing a `limit-exceeded` error with measured
+    /// value and policy limit in its English diagnostic.
     fn check(&self, what: &str, actual: u64, limit: u64) -> Result<(), RnError> {
         if actual > limit {
             Err(RnError::new(
@@ -91,6 +115,7 @@ mod tests {
     use super::Limits;
     use crate::ErrorCode;
 
+    /// Builds intentionally small limits to test boundary behavior.
     fn tiny_limits() -> Limits {
         Limits {
             max_entries: 2,
@@ -104,6 +129,7 @@ mod tests {
     }
 
     #[test]
+    /// Values equal to limits are accepted; one more is limit-exceeded.
     fn inclusive_boundaries_are_accepted_and_excess_is_rejected() {
         let limits = tiny_limits();
         assert!(limits.check_entries(2).is_ok());
@@ -144,6 +170,7 @@ mod tests {
     }
 
     #[test]
+    /// Default policy values are positive, ordered and fit the documented model.
     fn default_limits_are_positive_and_fit_64_bit_arithmetic() {
         let limits = Limits::default();
         assert!(limits.max_entries > 0);

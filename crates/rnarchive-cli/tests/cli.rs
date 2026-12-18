@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//! Black-box tests that run the built `rnarchive` executable.
+//!
+//! Each test uses a fresh temporary tree; `run_in` sets the process current
+//! directory so relative input/output rules are exercised exactly as a user
+//! would experience them. Output assertions focus on stable codes, exit status
+//! and the human-readable table phrases used in the public CLI contract.
+
 use std::fs;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -9,13 +16,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rnarchive::Limits;
 use rnarchive::archive::zip::ZipArchive;
 
+/// Serializes temporary directory names within this test process.
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Per-test unique directory removed when dropped.
 struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
+    /// Creates a fresh temporary directory with a serialized name.
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "rnarchive-cli-test-{}-{}",
@@ -26,17 +36,20 @@ impl TempDir {
         Self { path }
     }
 
+    /// Returns the temporary directory root.
     fn path(&self) -> &Path {
         &self.path
     }
 }
 
 impl Drop for TempDir {
+    /// Best-effort recursive cleanup; test assertions determine failures.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
+/// Runs the binary with `args` from the test process current directory.
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rnarchive"))
         .args(args)
@@ -44,6 +57,7 @@ fn run(args: &[&str]) -> Output {
         .expect("run rnarchive")
 }
 
+/// Runs the binary with a specified working directory (for relative paths).
 fn run_in(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rnarchive"))
         .current_dir(directory)
@@ -52,11 +66,13 @@ fn run_in(directory: &Path, args: &[&str]) -> Output {
         .expect("run rnarchive")
 }
 
+/// Decodes process output for tolerant string assertions.
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[test]
+/// `--help`/`--version` are non-error stdout output and exit zero.
 fn version_and_help_succeed_on_stdout() {
     let version = run(&["--version"]);
     assert!(version.status.success());
@@ -73,6 +89,7 @@ fn version_and_help_succeed_on_stdout() {
 }
 
 #[test]
+/// No arguments and an unknown subcommand are usage errors (exit 2, stderr code).
 fn missing_and_unknown_commands_are_usage_errors() {
     for args in [vec![], vec!["not-a-command"]] {
         let output = run(&args);
@@ -83,6 +100,8 @@ fn missing_and_unknown_commands_are_usage_errors() {
 }
 
 #[test]
+/// Clap-level validation (level range, missing output, unknown extension) maps
+/// to the stable usage-error envelope.
 fn malformed_create_arguments_are_usage_errors() {
     let invalid_level = run(&["create", "-o", "out.zip", "-l", "10", "input"]);
     assert_eq!(invalid_level.status.code(), Some(2));
@@ -98,6 +117,8 @@ fn malformed_create_arguments_are_usage_errors() {
 }
 
 #[test]
+/// Known unimplemented creation formats are unsupported-feature, while a plain
+/// non-archive read fails as invalid-format without creating files.
 fn unsupported_formats_and_non_zip_files_fail_cleanly() {
     let temp = TempDir::new();
     let output = run_in(
@@ -117,6 +138,8 @@ fn unsupported_formats_and_non_zip_files_fail_cleanly() {
 }
 
 #[test]
+/// Full ZIP CLI round trip: create, list, info, test, extract, no-overwrite
+/// conflict and explicit overwrite replace verified regular files.
 fn zip_commands_round_trip_and_respect_no_overwrite() {
     let temp = TempDir::new();
     let work = temp.path().join("work");
@@ -202,6 +225,9 @@ fn zip_commands_round_trip_and_respect_no_overwrite() {
 }
 
 #[test]
+/// Inspects product ZIP bytes directly: level 0 Store, default Deflate for
+/// compressible data, Store fallback for incompressible data, reproducible
+/// byte equality, self-inclusion/conflict rejection.
 fn zip_creation_uses_profile_methods_and_reproducible_mode() {
     let temp = TempDir::new();
     let work = temp.path().join("work");
@@ -319,6 +345,9 @@ fn zip_creation_uses_profile_methods_and_reproducible_mode() {
 }
 
 #[test]
+/// Full tar/tar.gz/tgz round trip including PAX long names, gzip fixed header
+/// fields, info/test messages, no-overwrite/overwrite, level validation,
+/// reproducibility, trailing garbage rejection and gzip zero-padding acceptance.
 fn tar_and_tar_gz_commands_round_trip_and_use_fixed_gzip_header() {
     let temp = TempDir::new();
     let work = temp.path().join("work");
@@ -544,6 +573,7 @@ fn tar_and_tar_gz_commands_round_trip_and_use_fixed_gzip_header() {
 
 #[cfg(unix)]
 #[test]
+/// On Unix a non-UTF-8 source filename survives tar create/test/extract.
 fn unix_tar_preserves_non_utf8_file_names() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;

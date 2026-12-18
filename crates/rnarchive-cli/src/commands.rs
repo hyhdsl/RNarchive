@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Execution glue between parsed CLI arguments and the archive library.
+//!
+//! This module is intentionally thin: it chooses a format, calls one public
+//! library entry point, and formats read-only output for humans. Containment,
+//! limits, checksum verification and atomic publication live in `rnarchive`
+//! and `rnarchive-io`, not here. Read commands detect the format from bytes so
+//! an archive cannot be misinterpreted merely because of its filename.
+//!
+//! All successful mutating commands are silent; only `list`, `info` and `test`
+//! print normal output. Error lines are emitted by `main.rs` from `RnError`.
 
 use std::fs::File;
 use std::io::Read;
@@ -15,13 +24,26 @@ use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 use crate::cli::{Command, CreateArgs, ExtractArgs, Format, ReadArgs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Archive families the content-based read dispatcher can currently handle.
+///
+/// ZIP and tar use different container parsers; tar.gz is tar behind a gzip
+/// stream wrapper. The enum carries only the family, never a trusted filename
+/// extension.
 enum ReadFormat {
+    /// ZIP container (local/EOCD/ZIP64 structures).
     Zip,
+    /// Raw, uncompressed tar stream.
     Tar,
+    /// tar stream wrapped in one or more gzip members.
     TarGz,
 }
 
-/// Executes a parsed command.
+/// Executes one parsed CLI command and maps it to a library operation.
+///
+/// `Create` is the only command that uses an explicit or inferred format;
+/// `Extract`, `List`, `Info` and `Test` call [`detect_read_format`] first. The
+/// function returns `Ok(())` for successful no-output and printed-output
+/// commands alike; process exit mapping is handled by `main.rs`.
 pub fn execute(command: Command) -> Result<(), RnError> {
     match command {
         Command::Create(args) => create(args),
@@ -32,6 +54,17 @@ pub fn execute(command: Command) -> Result<(), RnError> {
     }
 }
 
+/// Dispatches `create` according to an explicit `-t` or the output extension.
+///
+/// Level semantics are format-owned:
+/// - ZIP and tar.gz default to Deflate level 6 and accept `0..=9`;
+/// - raw tar has no compressor, so any explicit `--level` is a usage error
+///   rather than a silently ignored option;
+/// - known-but-unimplemented formats return `unsupported-feature`.
+///
+/// Library creators collect/validate inputs and open the output through the
+/// confined temporary-file layer, so this function never independently creates
+/// an output file.
 fn create(args: CreateArgs) -> Result<(), RnError> {
     let format = match args.format {
         Some(format) => format,
@@ -53,6 +86,8 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
             )?;
         }
         Format::Tar => {
+            // Raw tar has no compression level. Reject any explicit value
+            // (including 6) instead of pretending to honor it.
             if args.level.is_some() {
                 return Err(RnError::usage(
                     "compression level is not valid for uncompressed tar; omit --level",
@@ -71,6 +106,8 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
             )?;
         }
         Format::TarGz => {
+            // Per profile, gzip level 0 is a valid uncompressed Deflate stream
+            // (not Store fallback) and the default is 6.
             let level = args.level.unwrap_or(6);
             let options = TarCreateOptions {
                 reproducible: args.reproducible,
@@ -89,6 +126,12 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
     Ok(())
 }
 
+/// Dispatches `extract` to the matching content-detected archive adapter.
+///
+/// The destination directory must already exist; the library's `TargetDir`
+/// opens it as a capability root. `--overwrite` is passed through so the
+/// adapters can keep the default no-replace policy. `--unrar` is currently
+/// unused because the RAR backend is not implemented.
 fn extract(args: ExtractArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
@@ -109,6 +152,12 @@ fn extract(args: ExtractArgs) -> Result<(), RnError> {
     Ok(())
 }
 
+/// Lists entries using a common human-readable table for ZIP and tar families.
+///
+/// ZIP entries come from validated central/local headers. Tar entries require
+/// draining the stream (and gzip members), so this command may do full
+/// decompression even though it writes no files. Control/non-UTF-8 name bytes
+/// are escaped by the adapters' `display_name` before printing.
 fn list(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
@@ -140,6 +189,13 @@ fn list(args: ReadArgs) -> Result<(), RnError> {
     Ok(())
 }
 
+/// Prints archive-level information for humans.
+///
+/// ZIP reports declared compression totals, ZIP64/comment metadata. Tar reports
+/// counts and total file bytes rather than a compressed size because its
+/// compressed size is not a sum of per-entry containers (and raw tar is not
+/// compressed at all). Output layout is stable enough for tests but is not a
+/// JSON/machine-readable API.
 fn info(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
@@ -156,11 +212,16 @@ fn info(args: ReadArgs) -> Result<(), RnError> {
         }
         ReadFormat::Tar | ReadFormat::TarGz => {
             let entries = list_tar_file(&args.archive, format == ReadFormat::TarGz, &limits)?;
+            // Count directories as "everything else": the adapters only expose
+            // File and Directory kinds.
             let files = entries
                 .iter()
                 .filter(|entry| entry.kind() == EntryKind::File)
                 .count();
             let directories = entries.len() - files;
+            // Entry sizes were already bounded by Limits during parsing; the
+            // saturating fold keeps this display-only sum panic-free even if a
+            // future adapter exposes a different total policy.
             let file_bytes = entries
                 .iter()
                 .filter(|entry| entry.kind() == EntryKind::File)
@@ -182,6 +243,12 @@ fn info(args: ReadArgs) -> Result<(), RnError> {
     Ok(())
 }
 
+/// Verifies an archive without writing extracted files.
+///
+/// ZIP recomputes each entry's CRC-32 and size. Raw tar checks header/path/data
+/// structure and stream length only (tar has no per-entry checksum); tar.gz
+/// additionally validates gzip member trailers. The printed message deliberately
+/// differs so tar's limitation is not hidden behind ZIP's "verified" wording.
 fn test(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
@@ -214,6 +281,7 @@ fn test(args: ReadArgs) -> Result<(), RnError> {
     Ok(())
 }
 
+/// Prints the column header shared by every `list` format.
 fn print_list_header() {
     println!(
         "{:>10}  {:<29}  {:<4}  Name",
@@ -221,6 +289,10 @@ fn print_list_header() {
     );
 }
 
+/// Prints one table row with fixed-width numeric/time/type columns.
+///
+/// `name` is expected to already be display-escaped; this helper does not touch
+/// terminal control bytes, so a caller must not pass raw archive names.
 fn print_list_row(size: u64, modified: &str, kind: EntryKind, name: &str) {
     let kind = match kind {
         EntryKind::File => "file",
@@ -229,6 +301,7 @@ fn print_list_row(size: u64, modified: &str, kind: EntryKind, name: &str) {
     println!("{size:>10}  {modified:<29}  {kind:<4}  {name}");
 }
 
+/// Formats one tar entry as a table row (including nanosecond mtime when set).
 fn print_tar_list_row(entry: &TarEntry) {
     let modified = entry
         .modified()
@@ -237,6 +310,11 @@ fn print_tar_list_row(entry: &TarEntry) {
     print_list_row(entry.size(), &modified, entry.kind(), &entry.display_name());
 }
 
+/// Opens a file as a ZIP archive with the default v0.1.0 limits.
+///
+/// Called only after [`detect_read_format`] has selected ZIP. File-open
+/// failures are reported as `io-error` with the path; malformed structures are
+/// classified by `ZipArchive::open` itself.
 fn open_zip(path: &Path) -> Result<ZipArchive<File>, RnError> {
     let file = File::open(path).map_err(|error| {
         RnError::new(
@@ -247,6 +325,22 @@ fn open_zip(path: &Path) -> Result<ZipArchive<File>, RnError> {
     ZipArchive::open(file, &Limits::default())
 }
 
+/// Classifies an archive by its first eight bytes.
+///
+/// Content, not extension, decides the adapter:
+/// - `1f 8b` selects tar.gz (gzip is only supported as a tar wrapper; the tar
+///   parser will reject gzip streams whose payload is not a supported tar);
+/// - ZIP local-header/EOCD signatures, or an `MZ` prefix that the ZIP reader
+///   will classify as a rejected SFX archive, select ZIP;
+/// - recognized 7z/bzip2/xz/RAR magics return `unsupported-feature` so those
+///   files are not misreported as generic corrupt input;
+/// - every other file is routed to the tar parser, whose first-block checks
+///   return `invalid-format` for non-tar text and `corrupt-data` for a damaged
+///   tar stream.
+///
+/// Only classification happens here; each command reopens the file through its
+/// library adapter. That avoids retaining an open handle in a dispatcher enum
+/// while keeping error ownership with the adapter.
 fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     let mut file = File::open(path).map_err(|error| {
         RnError::new(
@@ -265,7 +359,9 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     if magic.starts_with(&[0x1F, 0x8B]) {
         return Ok(ReadFormat::TarGz);
     }
+    /// ZIP local-file-header signature `PK\x03\x04`.
     const ZIP_LOCAL: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
+    /// ZIP end-of-central-directory signature `PK\x05\x06`.
     const ZIP_EOCD: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     if magic.starts_with(&ZIP_LOCAL) || magic.starts_with(&ZIP_EOCD) || magic.starts_with(b"MZ") {
         return Ok(ReadFormat::Zip);
@@ -279,6 +375,10 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     Ok(ReadFormat::Tar)
 }
 
+/// Returns whether `magic` identifies a known archive family not yet wired.
+///
+/// The signatures are the on-disk magics for 7z, bzip2, xz and RAR. gzip is
+/// intentionally absent because it is handled as tar.gz before this check.
 fn recognized_unsupported_format(magic: &[u8]) -> bool {
     magic.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
         || magic.starts_with(b"BZh")
@@ -286,6 +386,14 @@ fn recognized_unsupported_format(magic: &[u8]) -> bool {
         || magic.starts_with(b"Rar!")
 }
 
+/// Infers a creation format only from an unambiguous output extension.
+///
+/// The documented suffix table is matched case-insensitively by lowercasing
+/// the final extension (and checking the full lowercase name for compound
+/// `.tar.gz`/`.tar.bz2`/`.tar.xz` forms). Short aliases `.tgz`, `.tbz2`, `.txz`
+/// are accepted. Unknown or missing extensions return a usage error: the CLI
+/// never guesses a format from a bare filename. Recognized but unimplemented
+/// formats return `Format` values that `create` maps to `unsupported-feature`.
 fn infer_format(output: &Path) -> Result<Format, RnError> {
     let extension = output
         .extension()
@@ -328,6 +436,8 @@ fn infer_format(output: &Path) -> Result<Format, RnError> {
     }
 }
 
+/// Creates the stable unsupported-feature error for known creation formats
+/// whose writers are not implemented yet (currently 7z, tar.bz2 and tar.xz).
 fn unsupported_format() -> RnError {
     RnError::new(
         ErrorCode::UnsupportedFeature,

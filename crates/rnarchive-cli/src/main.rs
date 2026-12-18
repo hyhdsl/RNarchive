@@ -4,9 +4,12 @@
 
 //! Thin command-line entry point for RNarchive.
 //!
-//! M2 provides the command grammar, help/version handling, stable error output,
-//! and exit semantics. Archive operations return `unsupported-feature` until
-//! their format milestones are implemented.
+//! The binary owns only process concerns: parsing argv through clap, turning
+//! parser diagnostics into the stable `[usage-error]` envelope, forwarding
+//! valid commands to [`commands::execute`], and mapping results to the exit
+//! codes documented by the public error model (0 success, 1 runtime failure,
+//! 2 usage error). Archive logic lives in the library so future GUIs/TUIs can
+//! reuse it without shelling out.
 
 mod cli;
 mod commands;
@@ -19,10 +22,21 @@ use rnarchive::RnError;
 
 use crate::cli::Cli;
 
+/// Process entry point: forwards the real argument iterator and maps the
+/// numeric status into `std::process::ExitCode`.
 fn main() -> ExitCode {
     ExitCode::from(run(std::env::args_os()))
 }
 
+/// Runs one parsed command and returns the process status without exiting.
+///
+/// Kept generic over the argument iterator so unit tests can call it directly
+/// without spawning a process. Clap classifies help/version as non-error output
+/// (`use_stderr() == false`): those are printed to stdout and return 0. Parser
+/// failures that ask for stderr are wrapped as `RnError::usage` so scripts see
+/// the same `rnarchive: [usage-error] ...` envelope and exit code 2 as for
+/// library-detected usage errors. Runtime errors are printed once to stderr and
+/// return their stable exit code.
 fn run(arguments: impl IntoIterator<Item = OsString>) -> u8 {
     match Cli::try_parse_from(arguments) {
         Ok(parsed) => match commands::execute(parsed.command) {
@@ -34,17 +48,26 @@ fn run(arguments: impl IntoIterator<Item = OsString>) -> u8 {
         },
         Err(error) if error.use_stderr() => {
             let message = error.to_string();
+            // clap already includes the program name and a newline; Trim only
+            // the trailing line break, then use the same error prefix as
+            // runtime failures so the CLI has one diagnostic shape.
             let error = RnError::usage(message.trim_end().to_owned());
             emit_error(&error);
             error.exit_code()
         }
         Err(error) => {
+            // Help/version output is successful, not an error. `print!` keeps
+            // clap's own formatting intact and returns exit status 0.
             print!("{error}");
             0
         }
     }
 }
 
+/// Writes one stable error line to standard error.
+///
+/// The exact prefix and bracketed code are parsed by tests and scripts; human
+/// message wording after the code is intentionally not stable.
 fn emit_error(error: &RnError) {
     eprintln!("rnarchive: {error}");
 }
@@ -56,6 +79,7 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
+    /// Help and version are successful non-error output and return status 0.
     fn help_and_version_use_stdout_and_exit_zero() {
         let args = [OsString::from("rnarchive"), OsString::from("--help")];
         assert_eq!(run(args), 0);
@@ -64,6 +88,7 @@ mod tests {
     }
 
     #[test]
+    /// Invalid clap grammar maps to exit status 2.
     fn invalid_grammar_is_a_usage_error() {
         let args = [
             OsString::from("rnarchive"),
@@ -78,6 +103,7 @@ mod tests {
     }
 
     #[test]
+    /// A known-but-unimplemented creation format exits 1 (runtime unsupported).
     fn unsupported_formats_are_reported() {
         let args = [
             OsString::from("rnarchive"),
@@ -92,6 +118,7 @@ mod tests {
     }
 
     #[test]
+    /// The generated clap command still carries the public binary name.
     fn command_factory_has_expected_name() {
         assert_eq!(super::Cli::command().get_name(), "rnarchive");
     }

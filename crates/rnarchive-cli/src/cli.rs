@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Command-line grammar for the rnarchive executable.
+//!
+//! This module only declares the clap surface. Defaults and constraints here
+//! are part of the CLI contract (for example level range `0..=9` and the
+//! required output/inputs); command execution, format inference and error
+//! classification live in `commands.rs`. Keeping the grammar separate makes
+//! `--help` text reviewable without pulling in archive/codec dependencies.
 
 use std::path::PathBuf;
 
@@ -36,6 +42,12 @@ pub enum Command {
 }
 
 /// Arguments accepted by `rnarchive create`.
+///
+/// `format` is optional because the output extension may identify it; an
+/// explicit `--format` always wins. `level` is validated here to the shared
+/// 0..=9 range, but each format decides whether an explicit level is valid
+/// (raw tar rejects any explicit level). `inputs` are relative paths; archive
+/// path mapping and output containment are enforced by `rnarchive`.
 #[derive(Debug, Args)]
 pub struct CreateArgs {
     /// Output archive format; inferred from the output extension when omitted.
@@ -56,14 +68,27 @@ pub struct CreateArgs {
     #[arg(long)]
     pub reproducible: bool,
     /// Replace an existing output archive.
+    ///
+    /// The replacement is performed through the same-directory temporary
+    /// mechanism in `rnarchive-io`; without this flag a pre-existing output is
+    /// an `already-exists` error.
     #[arg(long)]
     pub overwrite: bool,
     /// Files or directories to archive.
+    ///
+    /// At least one input is required. Paths are interpreted relative to the
+    /// process current directory and may not contain `..` or be absolute; the
+    /// output archive may not be inside an input directory or overwrite an
+    /// input file.
     #[arg(value_name = "INPUTS", required = true, num_args = 1..)]
     pub inputs: Vec<PathBuf>,
 }
 
 /// Arguments accepted by `rnarchive extract`.
+///
+/// The destination directory defaults to the current directory and must
+/// already exist. `--overwrite` applies only to regular files, never to
+/// links/special destinations; archive format is detected by content.
 #[derive(Debug, Args)]
 pub struct ExtractArgs {
     /// Destination directory.
@@ -78,6 +103,9 @@ pub struct ExtractArgs {
     #[arg(long)]
     pub overwrite: bool,
     /// Path to the external official UnRAR executable for RAR archives.
+    ///
+    /// The option is part of the accepted grammar now; the RAR backend is not
+    /// implemented yet, so it currently has no effect for ZIP/tar/tar.gz.
     #[arg(long, value_name = "PATH")]
     pub unrar: Option<PathBuf>,
     /// Archive to extract.
@@ -85,10 +113,17 @@ pub struct ExtractArgs {
     pub archive: PathBuf,
 }
 
-/// Arguments accepted by read-only archive operations.
+/// Arguments accepted by read-only archive operations (`list`, `info`, `test`).
+///
+/// These commands never write extracted files. They still parse and validate
+/// the whole stream (and, for tar.gz, all gzip members) so structural errors
+/// and trailing garbage are reported.
 #[derive(Debug, Args)]
 pub struct ReadArgs {
     /// Path to the external official UnRAR executable for RAR archives.
+    ///
+    /// Reserved for the future RAR read-only backend; currently ignored by the
+    /// implemented formats.
     #[arg(long, value_name = "PATH")]
     pub unrar: Option<PathBuf>,
     /// Archive to inspect.
@@ -97,6 +132,11 @@ pub struct ReadArgs {
 }
 
 /// Archive format names accepted by `create --format`.
+///
+/// The full v0.1.0 vocabulary is accepted by the parser so usage errors and
+/// `unsupported-feature` stay distinguishable; only ZIP, tar and tar.gz are
+/// wired to creators so far. Read commands do not use this enum: they detect
+/// format from content instead of trusting an extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
     /// ZIP container.

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Minimal archive-entry domain model.
+//!
+//! This module deliberately models only regular files and directories. Link
+//! and special-file entries are rejected by every adapter before an [`Entry`]
+//! is exposed; keeping them out of the type prevents later code from treating
+//! them as ordinary files by accident.
 
 use std::path::{Path, PathBuf};
 
@@ -22,8 +27,14 @@ pub enum EntryKind {
 /// are not trusted or validated until `rnarchive-io` accepts them for use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    /// Logical relative path as stored in an archive (not yet host-validated).
     path: PathBuf,
+    /// Whether the entry is a regular file or a directory.
     kind: EntryKind,
+    /// Declared uncompressed size for regular files; `None` for directories.
+    ///
+    /// The value is a claim from archive metadata, not a trusted allocation
+    /// size. Adapters must still bound actual output.
     size: Option<u64>,
 }
 
@@ -47,6 +58,10 @@ impl Entry {
     }
 
     /// Returns the logical archive path.
+    ///
+    /// The path is advisory metadata here; it has not passed
+    /// [`rnarchive_io::SafePath`] and must be validated before any filesystem
+    /// operation.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -57,6 +72,9 @@ impl Entry {
     }
 
     /// Returns the declared uncompressed size for regular files.
+    ///
+    /// Returns `None` for directories. Callers must treat the value as
+    /// untrusted metadata and compare it with actual produced bytes and limits.
     pub const fn size(&self) -> Option<u64> {
         self.size
     }
@@ -67,6 +85,7 @@ mod tests {
     use super::{Entry, EntryKind};
 
     #[test]
+    /// File constructors preserve path, kind and declared size.
     fn file_entries_carry_declared_size() {
         let entry = Entry::file("docs/readme.txt", 42);
         assert_eq!(entry.kind(), EntryKind::File);
@@ -75,6 +94,7 @@ mod tests {
     }
 
     #[test]
+    /// Directory constructors never carry a declared payload size.
     fn directory_entries_have_no_declared_size() {
         let entry = Entry::directory("docs/empty");
         assert_eq!(entry.kind(), EntryKind::Directory);

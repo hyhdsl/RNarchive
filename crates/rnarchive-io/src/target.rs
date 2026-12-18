@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Confined destination-directory operations.
+//!
+//! `TargetDir` never joins an untrusted relative path onto an ambient string
+//! and asks the OS to resolve it. It starts from an open capability handle to
+//! the user-selected root, walks one validated component at a time with
+//! `symlink_metadata`, and opens child directories with no-follow semantics.
+//! Regular-file writes are published by [`PendingFile`] from the same parent
+//! handle. This keeps archive extraction inside the selected directory and
+//! turns symlink/reparse points into explicit policy errors.
+//!
+//! Two names are created inside the parent directory for each output file:
+//! the hidden exclusive temporary name and the final leaf name. No user entry
+//! path is ever used as a temporary name. `create_file` checks destination
+//! policy before writing; publication re-checks the no-overwrite conflict
+//! atomically through the [`PendingFile`] commit operation.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -17,7 +31,13 @@ use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 
+/// Process-global serial used together with the process ID to name temporary
+/// files; it only needs uniqueness, not security, because names are created
+/// exclusively and collisions retry.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Upper bound on retries when a global temporary serial collides with a
+/// pre-existing name. Collisions are unexpected; failing after 64 attempts
+/// avoids an unbounded loop under directory tampering.
 const MAX_TEMP_ATTEMPTS: u32 = 64;
 
 /// A handle to an existing, user-selected destination directory.
@@ -25,6 +45,12 @@ const MAX_TEMP_ATTEMPTS: u32 = 64;
 /// All entry paths are resolved relative to this handle through the
 /// capability-based API in `cap-std`. The methods below additionally refuse to
 /// traverse or replace symbolic links or non-regular special files.
+///
+/// The root itself is opened once with ambient authority because it is the
+/// user-selected destination. Descendant operations use only the stored `Dir`
+/// handle, so a rename/symlink swap of an ancestor outside the handle cannot
+/// redirect traversal. The target directory must already exist; callers choose
+/// it explicitly (the CLI's `-C`/default `.`).
 #[derive(Debug)]
 pub struct TargetDir {
     root: Dir,
@@ -32,6 +58,11 @@ pub struct TargetDir {
 
 impl TargetDir {
     /// Opens an existing directory as the confined destination root.
+    ///
+    /// This is the only operation that consumes an ambient path. It does not
+    /// create the root; a caller that wants a new destination must create it
+    /// explicitly before extraction. The returned handle is tied to the opened
+    /// directory object, not to a name that can later be retargeted.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, IoError> {
         let dir = Dir::open_ambient_dir(root.as_ref(), ambient_authority())
             .map_err(|error| io_error("failed to open destination root", error))?;
@@ -42,6 +73,11 @@ impl TargetDir {
     ///
     /// Existing directories are accepted. A symlink/reparse point, file, or
     /// other non-directory in any component is rejected.
+    ///
+    /// The walk is sequential from the root handle; each next child is opened
+    /// relative to the previous child handle, so a path cannot escape through
+    /// `..` or a link. The final component may be newly created; after
+    /// creation its metadata is checked again before the no-follow open.
     pub fn create_dir_all(&self, path: &SafePath) -> Result<(), IoError> {
         let mut current = self
             .root
@@ -60,7 +96,19 @@ impl TargetDir {
     /// points and non-regular destinations are rejected even when `overwrite`
     /// is true. The returned [`PendingFile`] must be committed explicitly;
     /// dropping it without committing removes the temporary file.
+    ///
+    /// # Temporary naming and retries
+    ///
+    /// The temporary name is `.rnarchive-<pid>-<serial>.tmp`, created with
+    /// `create_new(true)` (and mode `0600` on Unix) in the destination's
+    /// parent. The process ID plus a process-global atomic serial makes names
+    /// unique within normal operation; if an unrelated or crashed process
+    /// already holds that name, `AlreadyExists` retries up to
+    /// `MAX_TEMP_ATTEMPTS` times. The destination is checked before
+    /// allocation and then again at commit (atomically for no-overwrite).
     pub fn create_file(&self, path: &SafePath, overwrite: bool) -> Result<PendingFile, IoError> {
+        // Split off the final leaf; every preceding component must be (or
+        // become) a directory. SafePath guarantees at least one component.
         let components = path.raw_components();
         let (file_name, parent_components) = components
             .split_last()
@@ -70,10 +118,14 @@ impl TargetDir {
             .root
             .try_clone()
             .map_err(|error| io_error("failed to clone destination root handle", error))?;
+        // Open/create parents through child handles only.
         for component in parent_components {
             parent = open_or_create_child_dir(&parent, component)?;
         }
 
+        // Reject links/special entries and (unless overwriting) existing
+        // regular files before creating a temporary file. The no-overwrite
+        // conflict is re-checked atomically by PendingFile's hard-link commit.
         check_file_destination(&parent, file_name, overwrite)?;
 
         for _ in 0..MAX_TEMP_ATTEMPTS {
@@ -108,7 +160,15 @@ impl TargetDir {
     }
 }
 
+/// Creates a brand-new temporary file with `create_new(true)` so an existing
+/// name/link is never opened or truncated. Unix starts from mode 0600; archive
+/// adapters apply a safe final mode before commit. The returned std handle is
+/// converted from the capability-opened file for metadata setters and seeking,
+/// while publication still goes through the retained parent capability `Dir`.
 fn open_exclusive_temp(parent: &Dir, name: &OsStr) -> io::Result<std::fs::File> {
+    // Exclusive create is both the collision check and the protection against
+    // following an attacker-controlled existing name. Unix starts at mode
+    // 0600; archive adapters apply safe final modes before commit.
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -121,6 +181,12 @@ fn open_exclusive_temp(parent: &Dir, name: &OsStr) -> io::Result<std::fs::File> 
         .map(cap_std::fs::File::into_std)
 }
 
+/// Returns a handle to the existing or newly created child directory `name`.
+///
+/// The function first inspects the child without following links, creates it
+/// only on `NotFound`, then re-inspects and opens it with `FollowSymlinks::No`.
+/// The re-check plus no-follow open closes the common create/race window where
+/// another process substitutes a link between metadata lookup and open.
 fn open_or_create_child_dir(parent: &Dir, name: &OsStr) -> Result<Dir, IoError> {
     match parent.symlink_metadata(name) {
         Ok(metadata) => {
@@ -151,6 +217,12 @@ fn open_or_create_child_dir(parent: &Dir, name: &OsStr) -> Result<Dir, IoError> 
         .map_err(|error| io_error("failed to open destination directory", error))
 }
 
+/// Rejects a path component that is not a real directory.
+///
+/// A symlink/reparse point is a policy violation; an existing regular file or
+/// other non-directory is reported as a destination conflict. Keeping these
+/// classes separate lets callers distinguish "dangerous link" from "the
+/// destination tree already has a conflicting object".
 fn check_existing_dir(metadata: &Metadata) -> Result<(), IoError> {
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
@@ -167,6 +239,12 @@ fn check_existing_dir(metadata: &Metadata) -> Result<(), IoError> {
     Ok(())
 }
 
+/// Opens a child directory relative to `parent` without following a final
+/// symlink/reparse point.
+///
+/// `maybe_dir(true)` permits opening a directory as the requested handle and
+/// `reopen_dir` converts the capability-opened file into a `Dir` handle. The
+/// open is relative to the parent handle, so it never consults a global path.
 fn open_dir_no_follow(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
     let mut options = OpenOptions::new();
     options
@@ -177,6 +255,15 @@ fn open_dir_no_follow(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
     Dir::reopen_dir(&file)
 }
 
+/// Applies the destination rules for a regular-file leaf before writing.
+///
+/// - missing destination: allowed;
+/// - symlink/reparse point: policy error (never followed/replaced);
+/// - directory or other non-regular entry: conflict/policy error;
+/// - existing regular file: allowed only when `overwrite` is true.
+///
+/// This is a preflight check. The no-overwrite commit uses an atomic hard link
+/// so a file that appears after this check is not silently replaced.
 fn check_file_destination(parent: &Dir, name: &OsStr, overwrite: bool) -> Result<(), IoError> {
     match parent.symlink_metadata(name) {
         Ok(metadata) => {
