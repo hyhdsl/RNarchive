@@ -675,21 +675,36 @@ impl<R: Read + Seek> ZipArchive<R> {
         let mut files = 0_u64;
         let mut bytes = 0_u64;
         for entry in entries.iter() {
-            cancel.check()?;
-            match entry.kind {
-                EntryKind::Directory => {
-                    target.create_dir_all(&entry.path)?;
+            let result = (|| -> Result<(), RnError> {
+                cancel.check()?;
+                match entry.kind {
+                    EntryKind::Directory => {
+                        target.create_dir_all(&entry.path)?;
+                    }
+                    EntryKind::File => {
+                        let mut pending = target.create_file(&entry.path, overwrite)?;
+                        copy_entry(reader, entry, &mut pending, cancel)?;
+                        apply_metadata(&pending, entry)?;
+                        pending.commit()?;
+                        files += 1;
+                        bytes = bytes
+                            .checked_add(entry.uncompressed_size)
+                            .ok_or_else(|| limit_error("extracted byte count overflows"))?;
+                    }
                 }
-                EntryKind::File => {
-                    let mut pending = target.create_file(&entry.path, overwrite)?;
-                    copy_entry(reader, entry, &mut pending, cancel)?;
-                    apply_metadata(&pending, entry)?;
-                    pending.commit()?;
-                    files += 1;
-                    bytes = bytes
-                        .checked_add(entry.uncompressed_size)
-                        .ok_or_else(|| limit_error("extracted byte count overflows"))?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                if files == 0 {
+                    return Err(error);
                 }
+                return Err(RnError::new(
+                    error.code(),
+                    format!(
+                        "extraction incomplete after {files} committed files: {}",
+                        error.message()
+                    ),
+                ));
             }
         }
         Ok(ExtractSummary { files, bytes })

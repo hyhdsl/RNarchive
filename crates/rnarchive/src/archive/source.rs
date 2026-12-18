@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use crate::{EntryKind, ErrorCode, Limits, RnError};
 
-/// A validated input for archive creation.
+/// A validated input for ZIP creation.
 #[derive(Debug, Clone)]
 pub struct SourceEntry {
     pub(crate) stored_path: String,
@@ -37,7 +37,51 @@ impl SourceEntry {
     }
 }
 
-/// Collects regular files and directories from relative input paths.
+/// A validated input for tar creation, retaining raw filename bytes.
+#[derive(Debug, Clone)]
+pub struct TarSourceEntry {
+    pub(crate) stored_path: Vec<u8>,
+    pub(crate) kind: EntryKind,
+    pub(crate) fs_path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) modified: Option<SystemTime>,
+    pub(crate) executable: bool,
+}
+
+impl TarSourceEntry {
+    /// Returns the normalized archive path bytes, without a trailing slash.
+    pub fn stored_path_bytes(&self) -> &[u8] {
+        &self.stored_path
+    }
+
+    /// Returns whether this source is a regular file or directory.
+    pub const fn kind(&self) -> EntryKind {
+        self.kind
+    }
+
+    /// Returns the declared size in bytes (zero for directories).
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawSourceEntry {
+    stored_path: Vec<u8>,
+    kind: EntryKind,
+    fs_path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    executable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamePolicy {
+    ZipUtf8,
+    TarRaw,
+}
+
+/// Collects regular files and directories from relative input paths for ZIP.
 ///
 /// Inputs must be relative to the current directory and must not contain
 /// parent-directory components. Hidden files and empty directories are
@@ -51,6 +95,56 @@ impl SourceEntry {
 /// for duplicate stored paths, `limit-exceeded` for resource limits, and
 /// `io-error` when reading filesystem metadata or directories fails.
 pub fn collect_sources(inputs: &[PathBuf], limits: &Limits) -> Result<Vec<SourceEntry>, RnError> {
+    let raw = collect_raw(inputs, limits, NamePolicy::ZipUtf8)?;
+    raw.into_iter()
+        .map(|entry| {
+            let stored_path = String::from_utf8(entry.stored_path).map_err(|_| {
+                RnError::new(
+                    ErrorCode::PolicyDenied,
+                    "ZIP entry names must be valid UTF-8",
+                )
+            })?;
+            Ok(SourceEntry {
+                stored_path,
+                kind: entry.kind,
+                fs_path: entry.fs_path,
+                size: entry.size,
+                modified: entry.modified,
+                executable: entry.executable,
+            })
+        })
+        .collect()
+}
+
+/// Collects regular files and directories from relative input paths for tar.
+///
+/// On Unix, raw filename bytes are retained. On Windows, names must be valid
+/// UTF-8. Control characters, NUL, and path separators inside components are
+/// rejected. Hidden files, empty directories, links, special files, duplicate
+/// paths, and output-path safety follow the same rules as [`collect_sources`].
+pub fn collect_tar_sources(
+    inputs: &[PathBuf],
+    limits: &Limits,
+) -> Result<Vec<TarSourceEntry>, RnError> {
+    collect_raw(inputs, limits, NamePolicy::TarRaw).map(|raw| {
+        raw.into_iter()
+            .map(|entry| TarSourceEntry {
+                stored_path: entry.stored_path,
+                kind: entry.kind,
+                fs_path: entry.fs_path,
+                size: entry.size,
+                modified: entry.modified,
+                executable: entry.executable,
+            })
+            .collect()
+    })
+}
+
+fn collect_raw(
+    inputs: &[PathBuf],
+    limits: &Limits,
+    policy: NamePolicy,
+) -> Result<Vec<RawSourceEntry>, RnError> {
     let cwd = std::env::current_dir().map_err(|error| {
         RnError::new(
             ErrorCode::IoError,
@@ -60,12 +154,19 @@ pub fn collect_sources(inputs: &[PathBuf], limits: &Limits) -> Result<Vec<Source
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for input in inputs {
-        let prefix = normalize_input(input)?;
+        let prefix = normalize_input(input, policy)?;
         let fs_path = match &prefix {
-            Some(prefix) => cwd.join(prefix_to_fs(prefix)),
+            Some(prefix) => cwd.join(raw_path_to_fs(prefix)),
             None => cwd.clone(),
         };
-        collect_path(&fs_path, prefix.as_deref(), limits, &mut entries, &mut seen)?;
+        collect_path(
+            &fs_path,
+            prefix.as_deref(),
+            limits,
+            policy,
+            &mut entries,
+            &mut seen,
+        )?;
     }
     Ok(entries)
 }
@@ -142,26 +243,21 @@ pub fn validate_output_path(output: &Path, inputs: &[PathBuf]) -> Result<(), RnE
     Ok(())
 }
 
-fn normalize_input(input: &Path) -> Result<Option<String>, RnError> {
+fn normalize_input(input: &Path, policy: NamePolicy) -> Result<Option<Vec<u8>>, RnError> {
     if input.as_os_str().is_empty() {
         return Err(RnError::new(
             ErrorCode::UsageError,
             "input path must not be empty",
         ));
     }
-    let mut parts = Vec::new();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
     for component in input.components() {
         match component {
             Component::CurDir => {}
             Component::Normal(name) => {
-                let name = name.to_str().ok_or_else(|| {
-                    RnError::new(
-                        ErrorCode::PolicyDenied,
-                        "ZIP entry names must be valid UTF-8",
-                    )
-                })?;
-                validate_component(name)?;
-                parts.push(name.to_owned());
+                let bytes = os_str_to_bytes(name, policy)?;
+                validate_component(&bytes, policy)?;
+                parts.push(bytes);
             }
             Component::ParentDir => {
                 return Err(RnError::new(
@@ -177,28 +273,89 @@ fn normalize_input(input: &Path) -> Result<Option<String>, RnError> {
             }
         }
     }
-    Ok(if parts.is_empty() {
-        None
+    if parts.is_empty() {
+        Ok(None)
     } else {
-        Some(parts.join("/"))
-    })
+        Ok(Some(join_bytes(&parts, b'/')))
+    }
 }
 
-fn prefix_to_fs(prefix: &str) -> PathBuf {
-    prefix.split('/').collect()
+fn join_bytes(parts: &[Vec<u8>], separator: u8) -> Vec<u8> {
+    let total = parts.iter().map(Vec::len).sum::<usize>() + parts.len().saturating_sub(1);
+    let mut joined = Vec::with_capacity(total);
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            joined.push(separator);
+        }
+        joined.extend_from_slice(part);
+    }
+    joined
 }
 
-fn validate_component(name: &str) -> Result<(), RnError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.chars().any(char::is_control)
-    {
+fn raw_path_to_fs(path: &[u8]) -> PathBuf {
+    path.split(|&byte| byte == b'/')
+        .map(os_bytes_to_os_str)
+        .collect()
+}
+
+fn os_str_to_bytes(name: &std::ffi::OsStr, policy: NamePolicy) -> Result<Vec<u8>, RnError> {
+    #[cfg(unix)]
+    if policy == NamePolicy::TarRaw {
+        use std::os::unix::ffi::OsStrExt;
+        return Ok(name.as_bytes().to_vec());
+    }
+    #[cfg(not(unix))]
+    let _ = policy;
+    name.to_str()
+        .map(|name| name.as_bytes().to_vec())
+        .ok_or_else(|| {
+            RnError::new(
+                ErrorCode::PolicyDenied,
+                "archive entry names must be valid UTF-8",
+            )
+        })
+}
+
+#[cfg(unix)]
+fn os_bytes_to_os_str(bytes: &[u8]) -> &std::ffi::OsStr {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes)
+}
+
+#[cfg(not(unix))]
+fn os_bytes_to_os_str(bytes: &[u8]) -> &std::ffi::OsStr {
+    std::ffi::OsStr::new(std::str::from_utf8(bytes).unwrap_or(""))
+}
+
+fn validate_component(bytes: &[u8], policy: NamePolicy) -> Result<(), RnError> {
+    let invalid = bytes.is_empty()
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+        || bytes.iter().any(|&byte| byte.is_ascii_control());
+    let invalid =
+        invalid || (bytes.len() == 1 && bytes[0] == b'\\' && policy == NamePolicy::ZipUtf8);
+    if invalid {
         return Err(RnError::new(
             ErrorCode::PolicyDenied,
-            "input name cannot be represented portably in a ZIP archive",
+            "input name cannot be represented portably in this archive format",
+        ));
+    }
+    let require_unicode = policy == NamePolicy::ZipUtf8 || cfg!(windows);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let unicode_control = text.chars().any(char::is_control);
+        let backslash = policy == NamePolicy::ZipUtf8 || cfg!(windows);
+        if unicode_control || (backslash && text.contains('\\')) {
+            return Err(RnError::new(
+                ErrorCode::PolicyDenied,
+                "input name cannot be represented portably in this archive format",
+            ));
+        }
+    } else if require_unicode {
+        return Err(RnError::new(
+            ErrorCode::PolicyDenied,
+            "archive entry names must be valid UTF-8",
         ));
     }
     Ok(())
@@ -206,10 +363,11 @@ fn validate_component(name: &str) -> Result<(), RnError> {
 
 fn collect_path(
     fs_path: &Path,
-    stored: Option<&str>,
+    stored: Option<&[u8]>,
     limits: &Limits,
-    entries: &mut Vec<SourceEntry>,
-    seen: &mut HashSet<String>,
+    policy: NamePolicy,
+    entries: &mut Vec<RawSourceEntry>,
+    seen: &mut HashSet<Vec<u8>>,
 ) -> Result<(), RnError> {
     let metadata = fs::symlink_metadata(fs_path).map_err(|error| {
         RnError::new(
@@ -227,8 +385,8 @@ fn collect_path(
     if file_type.is_dir() {
         if let Some(stored) = stored {
             add_entry(
-                SourceEntry {
-                    stored_path: stored.to_owned(),
+                RawSourceEntry {
+                    stored_path: stored.to_vec(),
                     kind: EntryKind::Directory,
                     fs_path: fs_path.to_path_buf(),
                     size: 0,
@@ -258,22 +416,23 @@ fn collect_path(
                 )
             })?;
             let name = child.file_name();
-            let name = name.to_str().ok_or_else(|| {
-                RnError::new(
-                    ErrorCode::PolicyDenied,
-                    "ZIP entry names must be valid UTF-8",
-                )
-            })?;
-            validate_component(name)?;
-            children.push((name.to_owned(), child.path()));
+            let bytes = os_str_to_bytes(&name, policy)?;
+            validate_component(&bytes, policy)?;
+            children.push((bytes, child.path()));
         }
-        children.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+        children.sort_by(|left, right| left.0.cmp(&right.0));
         for (name, path) in children {
             let child_stored = match stored {
-                Some(stored) => format!("{stored}/{name}"),
+                Some(stored) => {
+                    let mut combined = Vec::with_capacity(stored.len() + 1 + name.len());
+                    combined.extend_from_slice(stored);
+                    combined.push(b'/');
+                    combined.extend_from_slice(&name);
+                    combined
+                }
                 None => name,
             };
-            collect_path(&path, Some(&child_stored), limits, entries, seen)?;
+            collect_path(&path, Some(&child_stored), limits, policy, entries, seen)?;
         }
         return Ok(());
     }
@@ -298,8 +457,8 @@ fn collect_path(
     let modified = metadata.modified().ok();
     let executable = is_executable(&metadata);
     add_entry(
-        SourceEntry {
-            stored_path: stored.to_owned(),
+        RawSourceEntry {
+            stored_path: stored.to_vec(),
             kind: EntryKind::File,
             fs_path: fs_path.to_path_buf(),
             size: metadata.len(),
@@ -313,21 +472,29 @@ fn collect_path(
 }
 
 fn add_entry(
-    entry: SourceEntry,
+    entry: RawSourceEntry,
     limits: &Limits,
-    entries: &mut Vec<SourceEntry>,
-    seen: &mut HashSet<String>,
+    entries: &mut Vec<RawSourceEntry>,
+    seen: &mut HashSet<Vec<u8>>,
 ) -> Result<(), RnError> {
     let count = entries.len() as u64 + 1;
     limits.check_entries(count)?;
     let name_len = entry.stored_path.len() as u64;
     limits.check_name_bytes(name_len)?;
-    let components = entry.stored_path.split('/').count() as u64;
+    let components = entry
+        .stored_path
+        .iter()
+        .filter(|&&byte| byte == b'/')
+        .count() as u64
+        + 1;
     limits.check_path(name_len, components)?;
     if !seen.insert(entry.stored_path.clone()) {
         return Err(RnError::new(
             ErrorCode::AlreadyExists,
-            format!("duplicate archive path '{}'", entry.stored_path),
+            format!(
+                "duplicate archive path '{}'",
+                String::from_utf8_lossy(&entry.stored_path)
+            ),
         ));
     }
     let total = entries

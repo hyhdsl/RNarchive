@@ -1,0 +1,51 @@
+# tar and tar.gz Usage and Limits
+
+RNarchive supports raw tar and gzip-compressed tar (`.tar.gz` / `.tgz`) alongside ZIP. This is still an early preview; do not rely on it as a backup tool.
+
+## Commands
+
+```sh
+rnarchive create [-t tar] -o ../out.tar [--reproducible] [--overwrite] <inputs...>
+rnarchive create [-t tar.gz] -o ../out.tar.gz [-l 0..9] [--reproducible] [--overwrite] <inputs...>
+rnarchive extract [-C destination] [--overwrite] <archive>
+rnarchive list <archive>
+rnarchive info <archive>
+rnarchive test <archive>
+```
+
+Formats are detected from content, not from the filename. A gzip magic starts the tar.gz reader; ZIP signatures select ZIP; other inputs are tried as tar. Creation uses `--format`, or infers `.tar`, `.tar.gz`, or `.tgz` (and the other documented extensions for formats not yet implemented). Explicit `-t` is authoritative.
+
+Input paths must be relative to the current directory and must not contain `..`. The output parent directory must exist, and the output archive must not be inside an input directory or overwrite an input file. The destination directory for extraction must already exist.
+
+## tar creation
+
+- Raw tar has no compression. Passing `--level` with `-t tar` is a usage error.
+- Regular files and directories are accepted, including hidden files and empty directories. Inputs are traversed in deterministic path-byte order.
+- On Unix raw filename bytes are retained; on Windows names must be valid UTF-8. Creation rejects NUL, control characters, separators inside components, symbolic links, special files, and Unix hard-linked files (link count > 1).
+- The writer uses ustar whenever possible and a finite PAX profile only when a field needs it: paths that cannot be split into ustar name/prefix fields, sizes beyond the ustar octal range, and negative, out-of-range, or sub-second modification times.
+- Owners are stripped: uid/gid are 0 and user/group names are empty. File/directory type and the executable bit are stored; setuid/setgid/sticky and other permission bits are not retained.
+- `--reproducible` fixes entry mtimes to 1980-01-01 00:00:00 UTC in addition to the fixed ownership and deterministic ordering. The default preserves source modification times, including nanoseconds via PAX when needed.
+- The archive is written through the same temporary-file/commit layer as ZIP. Existing output requires `--overwrite`; the two zero end-of-archive blocks are written, with no extra padding.
+
+## tar reading and extraction
+
+- Accepted containers: ustar, GNU headers with GNU long names (`L` entries), and a tested PAX subset. Accepted per-file PAX keys: `path`, `size`, `mtime` (nanoseconds), and ignored metadata keys `uid`, `gid`, `uname`, `gname`, `atime`, `ctime`, `comment`, `hdrcharset`. Global PAX headers are limited to ignored `comment`, `charset`, and `hdrcharset` keys.
+- Rejected: GNU sparse entries and sparse PAX keywords, hard/symbolic link entries, devices, FIFOs, sockets, unknown typeflags, unknown PAX keywords (including vendor/xattr keys), and conflicting PAX/GNU names.
+- Zero padding between entries and after the two zero end-of-archive blocks is accepted. A missing second zero block, truncated blocks/data, invalid checksums, non-zero trailing data, and trailing zero padding beyond 64 MiB are rejected.
+- Entry names are validated before each entry is written. Absolute paths, `..`, NUL, duplicate normalized paths, and names rejected by the host path policy (including Windows reserved names and backslashes on Windows) are rejected. A leading `./` is normalized; `./` root directory markers are ignored.
+- Regular files are streamed into the same exclusive temporary file/commit layer as ZIP. Declared sizes, actual produced bytes, entry counts, name/path lengths, total bytes, PAX metadata (1 MiB cap), and memory budgets are checked. A later failure leaves previously committed files in place and reports `extraction incomplete after N committed files`.
+- Extracted files receive safe Unix permissions (owner read/write plus stored executable bits) and stored modification times (nanoseconds where the filesystem supports them). Directory mtime and group/world permission bits are not restored yet.
+- `test` checks tar structure and stream readability only. Raw tar has no per-entry content checksum, so it cannot detect an arbitrary bit flip inside file data; tar.gz additionally relies on gzip's whole-stream CRC-32/ISIZE check. There is still no per-file checksum and CRC is not an authenticity mechanism.
+
+## gzip / tar.gz
+
+- Creation defaults to Deflate level 6; `--level 0..9` maps to the Deflate level (0 is a valid uncompressed Deflate stream). There is no Store fallback for gzip.
+- Every gzip member header written by RNarchive has `MTIME=0`, no FNAME/FEXTRA/FCOMMENT/FHCRC, and OS=255 (unknown). The tar entries inside still carry their own times.
+- Reading uses strict gzip members: standard FHCRC/FEXTRA/FNAME/FCOMMENT headers are accepted, header filename/time never determines output paths, concatenated gzip members are decoded as one tar stream, and trailing zero padding is accepted. Non-zero trailing bytes, invalid headers, CRC/ISIZE mismatches, and truncation fail with `corrupt-data`.
+- `--reproducible` fixes tar entry metadata in addition to the always-fixed gzip header. Gzip output bytes are deterministic for the same inputs, level, and zlib-rs version; there is no promise of identical compressed bytes across different tool versions.
+
+## Not yet supported
+
+- tar.bz2, tar.xz, 7z, RAR, encryption/signatures, multi-volume archives, hard/special entries, sparse tar, xattrs/ACLs, and archive modification.
+- Directory modification times, group/world permission bits, and whole-archive rollback are not restored or promised.
+- tar `test` cannot detect arbitrary content corruption; use tar.gz or ZIP when per-entry CRC validation is needed.

@@ -5,6 +5,7 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 ## Current documents
 
 - [ZIP usage and limits](zip.md) — the first working archive format slice.
+- [tar and gzip usage and limits](tar-gzip.md) — raw tar and tar.gz support, PAX/ustar/GNU name rules, and gzip stream behavior.
 - [Contributing](../CONTRIBUTING.md) — development workflow, DCO, and contribution requirements.
 - [Security policy](../SECURITY.md) — private vulnerability reporting and supported versions.
 - [License](../LICENSE) — GNU General Public License, version 3 or later.
