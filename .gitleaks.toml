@@ -1,0 +1,6 @@
+title = "RNarchive secret scanning configuration"
+
+[extend]
+# Keep the built-in Gitleaks rules. Add only reviewed, narrow allowlists here
+# when a false positive is confirmed; do not exclude the test trees wholesale.
+useDefault = true
