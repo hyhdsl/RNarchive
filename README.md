@@ -6,17 +6,18 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 32-bit and 64-bit x86 systems on Windows and Linux, uses NASM for selected x86 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early preview.** ZIP Store/Deflate support is now available through the CLI on Windows and Linux x86. Other planned formats (7z, tar, RAR) still return `unsupported-feature`. This is pre-release software; do not rely on it as a backup tool yet.
+> **Status: early preview.** ZIP (Store/Deflate) and tar/tar.gz support are now available through the CLI on Windows and Linux x86. Other planned formats (7z, tar.bz2, tar.xz, RAR) still return `unsupported-feature`. This is pre-release software; do not rely on it as a backup tool yet.
 
 ## Current and planned v0.1.0 scope
 
-**Available now (early ZIP slice):**
+**Available now (early ZIP and tar/tar.gz slices):**
 
 - create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names, CRC-32 verification, and safe file commits. See [ZIP usage](help_docs/zip.md) for the exact limits.
+- create, extract, list, inspect, and test raw tar and tar.gz archives using ustar, a bounded PAX subset, and GNU long names; gzip defaults to level 6 with fixed headers. See [tar and gzip usage](help_docs/tar-gzip.md) for the exact limits.
 
 **Planned, not yet implemented:**
 
-- 7z, tar, tar.gz, tar.bz2, and tar.xz support within a documented compatibility profile;
+- 7z, tar.bz2, and tar.xz support within a documented compatibility profile;
 - read and extract RAR4/RAR5 single-volume, unencrypted archives through a separately installed official UnRAR process (never bundled or linked);
 - a reusable synchronous core library with a thin CLI, and a clear extension path for additional compression algorithms.
 
@@ -49,6 +50,17 @@ rnarchive list ../bundle.zip
 rnarchive test ../bundle.zip
 mkdir ../extracted
 rnarchive extract -C ../extracted ../bundle.zip
+```
+
+Example tar/tar.gz session:
+
+```sh
+cd path/to/work
+rnarchive create -o ../bundle.tar.gz ./directory
+rnarchive list ../bundle.tar.gz
+rnarchive test ../bundle.tar.gz
+mkdir ../extracted-tar
+rnarchive extract -C ../extracted-tar ../bundle.tar.gz
 ```
 
 The version command prints `rnarchive 0.1.0`. The dependency policy is in `deny.toml`. A Debian 12.10 development image is defined in `docker/debian-12.10.Dockerfile`.

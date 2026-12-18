@@ -317,3 +317,265 @@ fn zip_creation_uses_profile_methods_and_reproducible_mode() {
     assert_eq!(conflict.status.code(), Some(1));
     assert!(text(&conflict.stderr).contains("[already-exists]"));
 }
+
+#[test]
+fn tar_and_tar_gz_commands_round_trip_and_use_fixed_gzip_header() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(input.join("nested")).expect("create nested input");
+    fs::create_dir_all(input.join("empty-dir")).expect("create empty input dir");
+    let long_name = format!("{}.txt", "long-".to_owned() + &"x".repeat(110));
+    let payload = b"tar and gzip payload ".repeat(80);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("nested").join(&long_name), b"long name").expect("write long source");
+    fs::write(input.join("nested").join("empty.txt"), b"").expect("write empty source");
+
+    let created_tar = run_in(&work, &["create", "-o", "../sample.tar", "data"]);
+    assert!(
+        created_tar.status.success(),
+        "tar create failed: {}",
+        text(&created_tar.stderr)
+    );
+    let created_gz = run_in(&work, &["create", "-o", "../sample.tar.gz", "data"]);
+    assert!(
+        created_gz.status.success(),
+        "tar.gz create failed: {}",
+        text(&created_gz.stderr)
+    );
+    let created_tgz = run_in(&work, &["create", "-o", "../sample.tgz", "data"]);
+    assert!(
+        created_tgz.status.success(),
+        "tgz create failed: {}",
+        text(&created_tgz.stderr)
+    );
+    let tar_path = temp.path().join("sample.tar");
+    let gz_path = temp.path().join("sample.tar.gz");
+    let tgz_path = temp.path().join("sample.tgz");
+
+    let tar_text = tar_path.to_string_lossy().into_owned();
+    let gz_text = gz_path.to_string_lossy().into_owned();
+    let tgz_text = tgz_path.to_string_lossy().into_owned();
+    let listed_tar = run(&["list", &tar_text]);
+    assert!(listed_tar.status.success());
+    let list_text = text(&listed_tar.stdout);
+    for expected in ["data/hello.txt", "data/empty-dir/", "data/nested/empty.txt"] {
+        assert!(list_text.contains(expected), "missing tar entry {expected}");
+    }
+    assert!(
+        list_text.contains(&long_name),
+        "long PAX path should be listed"
+    );
+    let listed_gz = run(&["list", &gz_text]);
+    assert!(listed_gz.status.success());
+    assert_eq!(text(&listed_gz.stdout), list_text);
+    let listed_tgz = run(&["list", &tgz_text]);
+    assert!(listed_tgz.status.success());
+    assert_eq!(text(&listed_tgz.stdout), list_text);
+
+    let info_tar = run(&["info", &tar_text]);
+    assert!(info_tar.status.success());
+    assert!(text(&info_tar.stdout).contains("Format: tar\n"));
+    assert!(text(&info_tar.stdout).contains("Regular files: 3"));
+    let info_gz = run(&["info", &gz_text]);
+    assert!(info_gz.status.success());
+    assert!(text(&info_gz.stdout).contains("Format: tar.gz\n"));
+
+    let tested_tar = run(&["test", &tar_text]);
+    assert!(tested_tar.status.success());
+    assert!(text(&tested_tar.stdout).contains("tar has no per-file checksum"));
+    let tested_gz = run(&["test", &gz_text]);
+    assert!(tested_gz.status.success());
+    assert!(text(&tested_gz.stdout).contains("gzip CRC verified"));
+
+    let gz_bytes = fs::read(&gz_path).expect("read gzip file");
+    assert_eq!(&gz_bytes[0..2], &[0x1f, 0x8b]);
+    assert_eq!(
+        gz_bytes[3] & 0x1f,
+        0,
+        "gzip flags must omit FNAME/FEXTRA/FCOMMENT/FHCRC"
+    );
+    assert_eq!(&gz_bytes[4..8], &[0, 0, 0, 0], "gzip MTIME must be zero");
+    assert_eq!(gz_bytes[9], 255, "gzip OS must be unknown (255)");
+
+    let out_tar = temp.path().join("out-tar");
+    let out_gz = temp.path().join("out-gz");
+    fs::create_dir_all(&out_tar).expect("create output dir");
+    fs::create_dir_all(&out_gz).expect("create output dir");
+    let out_tar_text = out_tar.to_string_lossy().into_owned();
+    let out_gz_text = out_gz.to_string_lossy().into_owned();
+    let extracted_tar = run(&["extract", "-C", &out_tar_text, &tar_text]);
+    assert!(
+        extracted_tar.status.success(),
+        "tar extract failed: {}",
+        text(&extracted_tar.stderr)
+    );
+    let extracted_gz = run(&["extract", "-C", &out_gz_text, &tgz_text]);
+    assert!(
+        extracted_gz.status.success(),
+        "tar.gz extract failed: {}",
+        text(&extracted_gz.stderr)
+    );
+    for destination in [&out_tar, &out_gz] {
+        assert_eq!(
+            fs::read(destination.join("data").join("hello.txt")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read(destination.join("data").join("nested").join(&long_name)).unwrap(),
+            b"long name"
+        );
+        assert_eq!(
+            fs::read(destination.join("data").join("nested").join("empty.txt")).unwrap(),
+            b""
+        );
+        assert!(destination.join("data").join("empty-dir").is_dir());
+    }
+
+    fs::write(out_tar.join("data").join("hello.txt"), b"local edit").expect("edit extracted");
+    let conflict = run(&["extract", "-C", &out_tar_text, &tar_text]);
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(text(&conflict.stderr).contains("[already-exists]"));
+    let overwrite = run(&["extract", "--overwrite", "-C", &out_tar_text, &tar_text]);
+    assert!(overwrite.status.success());
+    assert_eq!(
+        fs::read(out_tar.join("data").join("hello.txt")).unwrap(),
+        payload
+    );
+
+    let bad_level = run_in(&work, &["create", "-l", "1", "-o", "../bad.tar", "data"]);
+    assert_eq!(bad_level.status.code(), Some(2));
+    assert!(text(&bad_level.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad.tar").exists());
+    let inside = run_in(&work, &["create", "-o", "data/self.tar", "data"]);
+    assert_eq!(inside.status.code(), Some(1));
+    assert!(text(&inside.stderr).contains("[policy-denied]"));
+    assert!(!input.join("self.tar").exists());
+    let conflict = run_in(&work, &["create", "-o", "../sample.tar", "data"]);
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(text(&conflict.stderr).contains("[already-exists]"));
+    let level_zero_gz = run_in(
+        &work,
+        &["create", "-l", "0", "-o", "../zero.tar.gz", "data"],
+    );
+    assert!(
+        level_zero_gz.status.success(),
+        "tar.gz level 0 failed: {}",
+        text(&level_zero_gz.stderr)
+    );
+
+    let reproducible_tar_one = run_in(
+        &work,
+        &["create", "--reproducible", "-o", "../repro-one.tar", "data"],
+    );
+    let reproducible_tar_two = run_in(
+        &work,
+        &["create", "--reproducible", "-o", "../repro-two.tar", "data"],
+    );
+    assert!(reproducible_tar_one.status.success());
+    assert!(reproducible_tar_two.status.success());
+    assert_eq!(
+        fs::read(temp.path().join("repro-one.tar")).unwrap(),
+        fs::read(temp.path().join("repro-two.tar")).unwrap()
+    );
+    let reproducible_gz_one = run_in(
+        &work,
+        &[
+            "create",
+            "--reproducible",
+            "-o",
+            "../repro-one.tar.gz",
+            "data",
+        ],
+    );
+    let reproducible_gz_two = run_in(
+        &work,
+        &[
+            "create",
+            "--reproducible",
+            "-o",
+            "../repro-two.tar.gz",
+            "data",
+        ],
+    );
+    assert!(reproducible_gz_one.status.success());
+    assert!(reproducible_gz_two.status.success());
+    assert_eq!(
+        fs::read(temp.path().join("repro-one.tar.gz")).unwrap(),
+        fs::read(temp.path().join("repro-two.tar.gz")).unwrap()
+    );
+    let listed_repro = run(&[
+        "list",
+        &temp.path().join("repro-one.tar.gz").to_string_lossy(),
+    ]);
+    assert!(listed_repro.status.success());
+    assert!(text(&listed_repro.stdout).contains("1980-01-01 00:00:00"));
+
+    let mut tar_garbage = fs::read(&tar_path).unwrap();
+    tar_garbage.extend_from_slice(b"junk");
+    let garbage_tar = temp.path().join("garbage.tar");
+    fs::write(&garbage_tar, tar_garbage).unwrap();
+    let garbage_tar_text = garbage_tar.to_string_lossy().into_owned();
+    let tested_garbage_tar = run(&["test", &garbage_tar_text]);
+    assert_eq!(tested_garbage_tar.status.code(), Some(1));
+    assert!(text(&tested_garbage_tar.stderr).contains("[corrupt-data]"));
+
+    let mut gz_garbage = fs::read(&gz_path).unwrap();
+    gz_garbage.extend_from_slice(b"junk");
+    let garbage_gz = temp.path().join("garbage.tar.gz");
+    fs::write(&garbage_gz, gz_garbage).unwrap();
+    let garbage_gz_text = garbage_gz.to_string_lossy().into_owned();
+    let tested_garbage_gz = run(&["test", &garbage_gz_text]);
+    assert_eq!(tested_garbage_gz.status.code(), Some(1));
+    assert!(text(&tested_garbage_gz.stderr).contains("[corrupt-data]"));
+
+    let mut padded_gz = fs::read(&gz_path).unwrap();
+    padded_gz.extend_from_slice(&[0_u8; 17]);
+    let padded_gz_path = temp.path().join("padded.tar.gz");
+    fs::write(&padded_gz_path, padded_gz).unwrap();
+    let padded_text = padded_gz_path.to_string_lossy().into_owned();
+    let tested_padded = run(&["test", &padded_text]);
+    assert!(
+        tested_padded.status.success(),
+        "{}",
+        text(&tested_padded.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_tar_preserves_non_utf8_file_names() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    let out = temp.path().join("out");
+    fs::create_dir_all(&input).expect("create input");
+    fs::create_dir_all(&out).expect("create output");
+    let raw_name = b"raw-\xff-name.txt".to_vec();
+    let source_name = OsString::from_vec(raw_name.clone());
+    fs::write(input.join(&source_name), b"raw bytes name").expect("write raw name file");
+    let created = run_in(&work, &["create", "-o", "../raw.tar", "data"]);
+    assert!(
+        created.status.success(),
+        "raw-name tar create failed: {}",
+        text(&created.stderr)
+    );
+    let archive = temp.path().join("raw.tar");
+    let archive_text = archive.to_string_lossy().into_owned();
+    let tested = run(&["test", &archive_text]);
+    assert!(tested.status.success(), "{}", text(&tested.stderr));
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run(&["extract", "-C", &out_text, &archive_text]);
+    assert!(
+        extracted.status.success(),
+        "raw-name extraction failed: {}",
+        text(&extracted.stderr)
+    );
+    assert_eq!(
+        fs::read(out.join("data").join(OsString::from_vec(raw_name))).unwrap(),
+        b"raw bytes name"
+    );
+}
