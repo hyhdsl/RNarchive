@@ -571,6 +571,216 @@ fn tar_and_tar_gz_commands_round_trip_and_use_fixed_gzip_header() {
     );
 }
 
+#[test]
+/// Full tar.bz2/tar.xz round trip including inferred compound/alias
+/// extensions, BZh/xz magic, info/test messages, level mapping, XZ memory
+/// budget rejection, reproducibility, trailing-data rules and extraction.
+fn tar_bz2_and_tar_xz_commands_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(input.join("nested")).expect("create nested input");
+    let payload = b"tar bzip2 and xz payload ".repeat(80);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("nested").join("note.txt"), b"nested note").expect("write nested");
+    fs::write(input.join("nested").join("empty.txt"), b"").expect("write empty");
+
+    for output in [
+        "../sample.tar.bz2",
+        "../sample.tbz2",
+        "../sample.tar.xz",
+        "../sample.txz",
+    ] {
+        let created = run_in(&work, &["create", "-o", output, "data"]);
+        assert!(
+            created.status.success(),
+            "create {output} failed: {}",
+            text(&created.stderr)
+        );
+    }
+
+    let bz2_path = temp.path().join("sample.tar.bz2");
+    let tbz2_path = temp.path().join("sample.tbz2");
+    let xz_path = temp.path().join("sample.tar.xz");
+    let txz_path = temp.path().join("sample.txz");
+    let bz2_bytes = fs::read(&bz2_path).expect("read bzip2 file");
+    assert_eq!(&bz2_bytes[0..3], b"BZh");
+    assert_eq!(&bz2_bytes[0..4], b"BZh9", "bzip2 default block level is 9");
+    assert_eq!(fs::read(&tbz2_path).unwrap(), bz2_bytes);
+    let xz_bytes = fs::read(&xz_path).expect("read xz file");
+    assert_eq!(&xz_bytes[0..6], &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]);
+    assert_eq!(xz_bytes[7], 0x04, "xz default check is CRC64");
+    assert_eq!(fs::read(&txz_path).unwrap(), xz_bytes);
+
+    let bz2_text = bz2_path.to_string_lossy().into_owned();
+    let tbz2_text = tbz2_path.to_string_lossy().into_owned();
+    let xz_text = xz_path.to_string_lossy().into_owned();
+    let txz_text = txz_path.to_string_lossy().into_owned();
+    let listed_bz2 = run(&["list", &bz2_text]);
+    assert!(listed_bz2.status.success());
+    let list_text = text(&listed_bz2.stdout);
+    for expected in [
+        "data/hello.txt",
+        "data/nested/note.txt",
+        "data/nested/empty.txt",
+    ] {
+        assert!(list_text.contains(expected), "missing tar entry {expected}");
+    }
+    let listed_tbz2 = run(&["list", &tbz2_text]);
+    let listed_xz = run(&["list", &xz_text]);
+    let listed_txz = run(&["list", &txz_text]);
+    assert!(
+        listed_tbz2.status.success() && listed_xz.status.success() && listed_txz.status.success()
+    );
+    assert_eq!(text(&listed_tbz2.stdout), list_text);
+    assert_eq!(text(&listed_xz.stdout), list_text);
+    assert_eq!(text(&listed_txz.stdout), list_text);
+
+    let info_bz2 = run(&["info", &bz2_text]);
+    assert!(info_bz2.status.success());
+    assert!(text(&info_bz2.stdout).contains("Format: tar.bz2\n"));
+    let info_xz = run(&["info", &xz_text]);
+    assert!(info_xz.status.success());
+    assert!(text(&info_xz.stdout).contains("Format: tar.xz\n"));
+
+    let tested_bz2 = run(&["test", &bz2_text]);
+    assert!(tested_bz2.status.success());
+    assert!(text(&tested_bz2.stdout).contains("bzip2 CRC verified"));
+    let tested_xz = run(&["test", &xz_text]);
+    assert!(tested_xz.status.success());
+    assert!(text(&tested_xz.stdout).contains("xz stream validated"));
+
+    let out_bz2 = temp.path().join("out-bz2");
+    let out_xz = temp.path().join("out-xz");
+    fs::create_dir_all(&out_bz2).expect("create bzip2 output dir");
+    fs::create_dir_all(&out_xz).expect("create xz output dir");
+    let out_bz2_text = out_bz2.to_string_lossy().into_owned();
+    let out_xz_text = out_xz.to_string_lossy().into_owned();
+    let extracted_bz2 = run(&["extract", "-C", &out_bz2_text, &bz2_text]);
+    assert!(
+        extracted_bz2.status.success(),
+        "tar.bz2 extract failed: {}",
+        text(&extracted_bz2.stderr)
+    );
+    let extracted_xz = run(&["extract", "-C", &out_xz_text, &xz_text]);
+    assert!(
+        extracted_xz.status.success(),
+        "tar.xz extract failed: {}",
+        text(&extracted_xz.stderr)
+    );
+    for destination in [&out_bz2, &out_xz] {
+        assert_eq!(
+            fs::read(destination.join("data").join("hello.txt")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            fs::read(destination.join("data").join("nested").join("note.txt")).unwrap(),
+            b"nested note"
+        );
+        assert_eq!(
+            fs::read(destination.join("data").join("nested").join("empty.txt")).unwrap(),
+            b""
+        );
+    }
+
+    // bzip2 level 0 maps to the fastest legal block level 1; level 9 is the
+    // default and must also succeed.
+    let zero_bz2 = run_in(
+        &work,
+        &["create", "-l", "0", "-o", "../zero.tar.bz2", "data"],
+    );
+    let one_bz2 = run_in(
+        &work,
+        &["create", "-l", "1", "-o", "../one.tar.bz2", "data"],
+    );
+    assert!(zero_bz2.status.success());
+    assert!(one_bz2.status.success());
+    assert_eq!(
+        fs::read(temp.path().join("zero.tar.bz2")).unwrap(),
+        fs::read(temp.path().join("one.tar.bz2")).unwrap(),
+        "bzip2 level 0 must map to level 1"
+    );
+    let nine_bz2 = run_in(
+        &work,
+        &["create", "-l", "9", "-o", "../nine.tar.bz2", "data"],
+    );
+    assert!(nine_bz2.status.success(), "{}", text(&nine_bz2.stderr));
+    let zero_xz = run_in(
+        &work,
+        &["create", "-l", "0", "-o", "../zero.tar.xz", "data"],
+    );
+    assert!(zero_xz.status.success(), "{}", text(&zero_xz.stderr));
+
+    // Preset 8 needs about 369 MiB for encoding and the default shared budget
+    // is 256 MiB; it must fail before opening output.
+    let too_large = run_in(
+        &work,
+        &["create", "-l", "8", "-o", "../too-large.tar.xz", "data"],
+    );
+    assert_eq!(too_large.status.code(), Some(1));
+    assert!(text(&too_large.stderr).contains("[limit-exceeded]"));
+    assert!(!temp.path().join("too-large.tar.xz").exists());
+
+    for (prefix, ext) in [("repro-bz2", "tar.bz2"), ("repro-xz", "tar.xz")] {
+        let one = run_in(
+            &work,
+            &[
+                "create",
+                "--reproducible",
+                "-o",
+                &format!("../{prefix}-one.{ext}"),
+                "data",
+            ],
+        );
+        let two = run_in(
+            &work,
+            &[
+                "create",
+                "--reproducible",
+                "-o",
+                &format!("../{prefix}-two.{ext}"),
+                "data",
+            ],
+        );
+        assert!(one.status.success(), "{}", text(&one.stderr));
+        assert!(two.status.success(), "{}", text(&two.stderr));
+        assert_eq!(
+            fs::read(temp.path().join(format!("{prefix}-one.{ext}"))).unwrap(),
+            fs::read(temp.path().join(format!("{prefix}-two.{ext}"))).unwrap()
+        );
+    }
+    let listed_repro = run(&[
+        "list",
+        &temp.path().join("repro-bz2-one.tar.bz2").to_string_lossy(),
+    ]);
+    assert!(listed_repro.status.success());
+    assert!(text(&listed_repro.stdout).contains("1980-01-01 00:00:00"));
+
+    for (name, mut bytes) in [
+        ("garbage.tar.bz2", bz2_bytes.clone()),
+        ("garbage.tar.xz", xz_bytes.clone()),
+    ] {
+        bytes.extend_from_slice(b"junk");
+        let path = temp.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let output = run(&["test", &path.to_string_lossy()]);
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(text(&output.stderr).contains("[corrupt-data]"), "{name}");
+    }
+
+    let mut padded_xz = xz_bytes;
+    padded_xz.extend_from_slice(&[0_u8; 8]);
+    let padded_xz_path = temp.path().join("padded.tar.xz");
+    fs::write(&padded_xz_path, padded_xz).unwrap();
+    let padded_text = padded_xz_path.to_string_lossy().into_owned();
+    let tested_padded = run(&["test", &padded_text]);
+    assert!(
+        tested_padded.status.success(),
+        "{}",
+        text(&tested_padded.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 /// On Unix a non-UTF-8 source filename survives tar create/test/extract.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Handcrafted tar and gzip fixtures for parser, security and extraction tests.
+//! Handcrafted tar, gzip, bzip2 and xz fixtures for parser, security and
+//! extraction tests.
 //!
 //! Tests construct raw headers/payloads themselves so malformed typeflags,
 //! PAX records, GNU long names, trailing bytes and gzip member layouts can be
@@ -12,14 +13,19 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bzip2::Compression as Bzip2Compression;
+use bzip2::write::BzEncoder;
 use flate2::write::GzEncoder;
 use flate2::{Compression, GzBuilder};
+use lzma_rust2::{CheckType, FilterType, XzOptions, XzWriter};
 use rnarchive::archive::tar::{
-    TarTime, extract_tar, extract_tar_gz, read_tar_entries, read_tar_gz_entries, test_tar,
-    test_tar_gz,
+    TarTime, extract_tar, extract_tar_bz2, extract_tar_gz, extract_tar_xz, read_tar_bz2_entries,
+    read_tar_entries, read_tar_gz_entries, read_tar_xz_entries, test_tar, test_tar_bz2,
+    test_tar_gz, test_tar_xz,
 };
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 use rnarchive_io::TargetDir;
+use rnarchive_kernels::crc32;
 
 /// Serializes temporary directory names within this test process.
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -183,6 +189,20 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
     encoder.write_all(data).expect("write gzip data");
     encoder.finish().expect("finish gzip")
+}
+
+/// Bzip2-compresses fixture bytes with the configured native block level.
+fn bzip2(data: &[u8], level: u32) -> Vec<u8> {
+    let mut encoder = BzEncoder::new(Vec::new(), Bzip2Compression::new(level));
+    encoder.write_all(data).expect("write bzip2 data");
+    encoder.finish().expect("finish bzip2")
+}
+
+/// XZ-compresses fixture bytes with explicit lzma-rust2 options.
+fn xz(data: &[u8], options: XzOptions) -> Vec<u8> {
+    let mut encoder = XzWriter::new(Vec::new(), options).expect("create xz writer");
+    encoder.write_all(data).expect("write xz data");
+    encoder.finish().expect("finish xz")
 }
 
 /// Parses fixture tar bytes with default limits.
@@ -633,5 +653,219 @@ fn unix_extraction_restores_executable_bits_and_mtime() {
     assert_eq!(
         metadata.modified().expect("mtime"),
         UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    );
+}
+
+#[test]
+/// Bzip2 concatenated streams decode as one tar stream; corrupt, truncated
+/// and trailing-byte inputs fail with the stable corruption code.
+fn bzip2_multistream_crc_truncation_and_trailing_rules() {
+    let tar = build_tar(&[
+        Entry::new("alpha.txt", b"alpha payload"),
+        Entry::new("beta.txt", b"beta payload"),
+    ]);
+    let split = tar.len() / 2;
+    let mut concatenated = bzip2(&tar[..split], 1);
+    concatenated.extend_from_slice(&bzip2(&tar[split..], 9));
+
+    let listed = read_tar_bz2_entries(Cursor::new(concatenated.clone()), &Limits::default())
+        .expect("read bzip2 multistream");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].safe_path().as_path(), Path::new("alpha.txt"));
+    assert_eq!(listed[1].safe_path().as_path(), Path::new("beta.txt"));
+    let summary = test_tar_bz2(Cursor::new(concatenated.clone()), &Limits::default())
+        .expect("test bzip2 multistream");
+    assert_eq!(summary.files, 2);
+
+    let temp = TempDir::new();
+    let target = TargetDir::open(temp.path()).expect("open destination");
+    let extracted = extract_tar_bz2(
+        Cursor::new(concatenated.clone()),
+        &target,
+        false,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract bzip2");
+    assert_eq!(extracted.files, 2);
+    assert_eq!(
+        fs::read(temp.path().join("alpha.txt")).unwrap(),
+        b"alpha payload"
+    );
+    assert_eq!(
+        fs::read(temp.path().join("beta.txt")).unwrap(),
+        b"beta payload"
+    );
+
+    let mut corrupt = bzip2(&tar, 9);
+    let middle = corrupt.len() / 2;
+    corrupt[middle] ^= 0xFF;
+    assert_code(
+        test_tar_bz2(Cursor::new(corrupt), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+
+    let mut truncated = bzip2(&tar, 9);
+    truncated.truncate(truncated.len() - 5);
+    assert_code(
+        read_tar_bz2_entries(Cursor::new(truncated), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+
+    let mut trailing = bzip2(&tar, 9);
+    trailing.extend_from_slice(b"not-a-bzip2-stream");
+    assert_code(
+        test_tar_bz2(Cursor::new(trailing), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+
+    let mut zero_trailing = bzip2(&tar, 9);
+    zero_trailing.extend_from_slice(&[0; 4]);
+    assert_code(
+        test_tar_bz2(Cursor::new(zero_trailing), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+}
+
+#[test]
+/// XZ accepts all four library-supported check types, concatenated streams and
+/// stream padding multiples of four, while corrupt/truncated/bad padding fails.
+fn xz_checks_concat_padding_and_corruption_rules() {
+    let tar = build_tar(&[
+        Entry::new("alpha.txt", b"alpha payload"),
+        Entry::dir("empty"),
+    ]);
+    for check_type in [
+        CheckType::None,
+        CheckType::Crc32,
+        CheckType::Crc64,
+        CheckType::Sha256,
+    ] {
+        let mut options = XzOptions::with_preset(1);
+        options.check_type = check_type;
+        let compressed = xz(&tar, options);
+        let listed = read_tar_xz_entries(Cursor::new(compressed.clone()), &Limits::default())
+            .expect("read xz check type");
+        assert_eq!(listed.len(), 2);
+        test_tar_xz(Cursor::new(compressed), &Limits::default()).expect("test xz check type");
+    }
+
+    let split = tar.len() / 2;
+    let mut concatenated = xz(&tar[..split], XzOptions::with_preset(1));
+    concatenated.extend_from_slice(&xz(&tar[split..], XzOptions::with_preset(1)));
+    // XZ stream padding is any multiple of four zero bytes.
+    concatenated.extend_from_slice(&[0; 8]);
+    let listed = read_tar_xz_entries(Cursor::new(concatenated.clone()), &Limits::default())
+        .expect("read concatenated xz");
+    assert_eq!(listed.len(), 2);
+
+    let temp = TempDir::new();
+    let target = TargetDir::open(temp.path()).expect("open destination");
+    let extracted = extract_tar_xz(
+        Cursor::new(concatenated.clone()),
+        &target,
+        false,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract xz");
+    assert_eq!(extracted.files, 1);
+    assert_eq!(
+        fs::read(temp.path().join("alpha.txt")).unwrap(),
+        b"alpha payload"
+    );
+    assert!(temp.path().join("empty").is_dir());
+
+    let mut bad_padding = concatenated.clone();
+    bad_padding.extend_from_slice(&[0; 2]);
+    assert_code(
+        read_tar_xz_entries(Cursor::new(bad_padding), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+
+    let mut non_zero_trailing = concatenated;
+    non_zero_trailing.extend_from_slice(&[1, 0, 0, 0]);
+    assert_code(
+        read_tar_xz_entries(Cursor::new(non_zero_trailing), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+
+    let mut corrupt_footer = xz(&tar, XzOptions::with_preset(1));
+    let last = corrupt_footer.len() - 1;
+    corrupt_footer[last] ^= 0xFF;
+    assert_code(
+        test_tar_xz(Cursor::new(corrupt_footer), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+
+    let mut truncated = xz(&tar, XzOptions::with_preset(1));
+    truncated.truncate(truncated.len() - 4);
+    assert_code(
+        read_tar_xz_entries(Cursor::new(truncated), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+}
+
+#[test]
+/// XZ rejects non-whitelisted stream check IDs and invalid flags, and accepts
+/// supported single and multiple pre-filter chains.
+fn xz_check_and_filter_whitelist_behavior() {
+    let tar = build_tar(&[Entry::new("alpha.txt", b"alpha payload")]);
+
+    // Change the stream-header check type to 0x02 (not implemented by
+    // lzma-rust2) and repair the 32-bit CRC over the two stream-flag bytes.
+    let mut unsupported_check = xz(&tar, XzOptions::with_preset(1));
+    unsupported_check[7] = 0x02;
+    let header_crc = crc32(&unsupported_check[6..8]);
+    unsupported_check[8..12].copy_from_slice(&header_crc.to_le_bytes());
+    assert_code(
+        read_tar_xz_entries(Cursor::new(unsupported_check), &Limits::default()),
+        ErrorCode::UnsupportedFeature,
+    );
+
+    let mut invalid_flags = xz(&tar, XzOptions::with_preset(1));
+    invalid_flags[6] = 1;
+    let header_crc = crc32(&invalid_flags[6..8]);
+    invalid_flags[8..12].copy_from_slice(&header_crc.to_le_bytes());
+    assert_code(
+        read_tar_xz_entries(Cursor::new(invalid_flags), &Limits::default()),
+        ErrorCode::CorruptData,
+    );
+
+    let mut filtered = XzOptions::with_preset(1);
+    filtered.prepend_pre_filter(FilterType::BcjX86, 0);
+    let filtered = xz(&tar, filtered);
+    let listed = read_tar_xz_entries(Cursor::new(filtered), &Limits::default())
+        .expect("single supported xz pre-filter");
+    assert_eq!(listed.len(), 1);
+
+    // The streaming XzReader path builds the full filter chain, so a
+    // multi-pre-filter chain within lzma-rust2's supported filter set is
+    // accepted as well (up to the XZ limit of three pre-filters).
+    let mut multi_filter = XzOptions::with_preset(1);
+    multi_filter.prepend_pre_filter(FilterType::Delta, 4);
+    multi_filter.prepend_pre_filter(FilterType::BcjX86, 0);
+    let multi_filter = xz(&tar, multi_filter);
+    let listed = read_tar_xz_entries(Cursor::new(multi_filter), &Limits::default())
+        .expect("multiple supported xz pre-filters");
+    assert_eq!(listed.len(), 1);
+}
+
+#[test]
+/// A too-small shared memory budget fails XZ decompression before allocation.
+fn xz_memory_limit_is_checked_before_dictionary_allocation() {
+    let tar = build_tar(&[Entry::new("alpha.txt", b"alpha payload")]);
+    let compressed = xz(&tar, XzOptions::with_preset(6));
+    let limits = Limits {
+        max_memory_bytes: 1024 * 1024,
+        ..Limits::default()
+    };
+    assert_code(
+        read_tar_xz_entries(Cursor::new(compressed.clone()), &limits),
+        ErrorCode::LimitExceeded,
+    );
+    assert_code(
+        test_tar_xz(Cursor::new(compressed), &limits),
+        ErrorCode::LimitExceeded,
     );
 }

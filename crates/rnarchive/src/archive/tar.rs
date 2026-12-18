@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Tar and tar.gz adapters for the v0.1.0 profile.
+//! Tar and compressed-tar adapters for the v0.1.0 profile.
 //!
 //! Read support covers ustar, the tested PAX metadata subset, GNU long names,
 //! regular files and directories. Write support uses a finite PAX profile and
@@ -14,11 +14,13 @@
 //! optional metadata headers (`x`, `g`, GNU `L`) that apply to the next real
 //! entry, and two zero blocks as the end marker. `TarReader` is a streaming
 //! state machine over a `ByteSource`; it never seeks and never buffers a
-//! whole entry. `GzipSource` is the same byte-source abstraction over gzip
-//! members, so the tar parser and extraction logic are identical for `tar`
-//! and `tar.gz`. Keeping errors typed at the byte-source boundary lets gzip
-//! corruption map to `corrupt-data` while raw filesystem failures remain
-//! `io-error`.
+//! whole entry. `GzipSource`, `Bzip2Source` and `XzSource` are byte-source
+//! adapters over the three supported stream wrappers, so the tar parser and
+//! extraction logic are identical for `tar`, `tar.gz`, `tar.bz2` and
+//! `tar.xz`. Keeping errors typed at the byte-source boundary lets wrapper
+//! corruption map to `corrupt-data`, wrapper feature limitations to
+//! `unsupported-feature`, and memory-budget failures to `limit-exceeded`,
+//! while raw filesystem failures remain `io-error`.
 //!
 //! # Trust model
 //!
@@ -31,8 +33,9 @@
 //! streaming; payload end/padding and the two-zero-block trailer are checked
 //! exactly. Zero padding after the trailer is permitted up to a fixed cap;
 //! non-zero trailing data is rejected. tar has no per-entry checksum, so
-//! `test` checks structure/stream integrity only (tar.gz additionally gets
-//! gzip CRC32/ISIZE validation from the stream wrapper).
+//! `test` checks structure/stream integrity only. Compressed wrappers add
+//! their own integrity checks: gzip CRC32/ISIZE, bzip2 block CRCs, and the XZ
+//! check type selected by the stream (none/CRC32/CRC64/SHA-256).
 //!
 //! # Writer model
 //!
@@ -41,8 +44,10 @@
 //! a size beyond octal ustar range, or a negative/out-of-range/sub-second
 //! mtime. It never writes GNU long-name records, links or sparse entries.
 //! Every entry is padded to 512 bytes and the archive ends with two zero
-//! blocks. `tar.gz` wraps the same stream in a fixed-header gzip encoder;
-//! output is always an uncommitted `PendingFile` owned by the caller.
+//! blocks. `tar.gz`, `tar.bz2` and `tar.xz` wrap the same stream in their
+//! respective encoders (fixed-header gzip, bzip2 block encoder, XZ with LZMA2
+//! presets and CRC64); output is always an uncommitted `PendingFile` owned by
+//! the caller.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -50,8 +55,12 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bzip2::Compression as Bzip2Compression;
+use bzip2::read::MultiBzDecoder;
+use bzip2::write::BzEncoder;
 use flate2::bufread::GzDecoder;
 use flate2::{Compression, GzBuilder};
+use lzma_rust2::{XzOptions, XzReader, XzWriter};
 use rnarchive_io::{PendingFile, SafePath, TargetDir};
 
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
@@ -71,6 +80,9 @@ const MAX_META_BYTES: u64 = 1 << 20;
 /// to a record size (commonly 10 KiB); this generous cap prevents a gzip bomb
 /// from streaming unlimited zeros while accepting normal producer padding.
 const MAX_TRAILING_PADDING_BYTES: u64 = 64 * 1024 * 1024;
+/// Extra wrapper/buffer allowance added to lzma-rust2's encoder memory
+/// estimate when checking `Limits::max_memory_bytes`.
+const XZ_WRAPPER_OVERHEAD_BYTES: u64 = 1 << 20;
 /// POSIX ustar magic (six bytes) followed by version `00`.
 const TAR_MAGIC: &[u8] = b"ustar\0";
 /// POSIX ustar version bytes.
@@ -295,16 +307,60 @@ impl std::fmt::Display for TarTime {
     }
 }
 
-/// Options controlling tar/tar.gz creation.
+/// Compression wrapper selected for tar creation.
+///
+/// `None` writes raw tar. Levels follow the profile mapping: gzip 0..=9 (0 is
+/// a legal uncompressed Deflate stream), bzip2 0..=9 (0 maps to block level 1),
+/// XZ preset 0..=9 (CRC64 check). Values above 9 are usage errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TarCompression {
+    /// No compression wrapper.
+    #[default]
+    None,
+    /// Gzip wrapper with a Deflate level in 0..=9.
+    Gzip(u8),
+    /// Bzip2 wrapper with a block level in 0..=9.
+    Bzip2(u8),
+    /// XZ wrapper with an LZMA2 preset in 0..=9 (CRC64).
+    Xz(u8),
+}
+
+impl TarCompression {
+    /// Returns the matching read-side stream format.
+    pub const fn stream_format(self) -> TarStreamFormat {
+        match self {
+            Self::None => TarStreamFormat::Tar,
+            Self::Gzip(_) => TarStreamFormat::Gzip,
+            Self::Bzip2(_) => TarStreamFormat::Bzip2,
+            Self::Xz(_) => TarStreamFormat::Xz,
+        }
+    }
+}
+
+/// Stream wrapper used by the file-level tar/tar.* read helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TarStreamFormat {
+    /// Raw tar stream.
+    #[default]
+    Tar,
+    /// Tar inside gzip member(s).
+    Gzip,
+    /// Tar inside bzip2 stream(s).
+    Bzip2,
+    /// Tar inside XZ stream(s).
+    Xz,
+}
+
+/// Options controlling tar/tar.gz/tar.bz2/tar.xz creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TarCreateOptions {
     /// Fixes timestamps and optional header fields for reproducible output.
     pub reproducible: bool,
-    /// `None` writes raw tar; `Some(0..=9)` writes gzip around the tar stream.
-    pub gzip_level: Option<u8>,
+    /// Compression wrapper and level; defaults to raw tar.
+    pub compression: TarCompression,
 }
 
-/// Summary of completed tar/tar.gz creation.
+/// Summary of completed tar-family creation (tar/tar.gz/tar.bz2/tar.xz).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TarCreateSummary {
     /// Number of file and directory entries written.
@@ -313,7 +369,7 @@ pub struct TarCreateSummary {
     pub file_bytes: u64,
 }
 
-/// Summary of completed tar/tar.gz extraction.
+/// Summary of completed tar-family extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TarExtractSummary {
     /// Number of regular files committed.
@@ -322,7 +378,7 @@ pub struct TarExtractSummary {
     pub bytes: u64,
 }
 
-/// Summary of completed tar/tar.gz structural testing.
+/// Summary of completed tar-family structural testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TarTestSummary {
     /// Number of regular files visited.
@@ -563,6 +619,122 @@ fn map_gzip_error(error: io::Error) -> RnError {
             )
         }
         _ => io_failure("failed to read gzip stream", error),
+    }
+}
+
+/// Bzip2 stream source using the pure-Rust `libbz2-rs-sys` backend.
+///
+/// `MultiBzDecoder` accepts concatenated bzip2 streams (the format's
+/// multistream extension) and validates each stream's block/combined CRCs.
+/// Bzip2 has no timestamp or filename header fields to ignore, and no standard
+/// trailing padding, so any trailing bytes are treated as invalid stream data.
+struct Bzip2Source<R: Read> {
+    /// Decoder spans all members until the underlying reader reports EOF.
+    inner: MultiBzDecoder<R>,
+}
+
+impl<R: Read> Bzip2Source<R> {
+    /// Creates a multistream bzip2 decoder over `inner`.
+    fn new(inner: R) -> Self {
+        Self {
+            inner: MultiBzDecoder::new(inner),
+        }
+    }
+}
+
+impl<R: Read> ByteSource for Bzip2Source<R> {
+    /// Reads decompressed bytes, mapping stream corruption separately from I/O.
+    fn read_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
+        self.inner.read(buffer).map_err(map_bzip2_error)
+    }
+}
+
+/// Maps bzip2 decoder errors to archive corruption or a memory limit failure.
+fn map_bzip2_error(error: io::Error) -> RnError {
+    match error.kind() {
+        io::ErrorKind::Unsupported => {
+            unsupported_feature(format!("bzip2 feature is not supported: {error}"))
+        }
+        io::ErrorKind::OutOfMemory => limit_error("bzip2 memory limit exceeded"),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            RnError::new(
+                ErrorCode::CorruptData,
+                format!("bzip2 stream is invalid: {error}"),
+            )
+        }
+        _ => io_failure("failed to read bzip2 stream", error),
+    }
+}
+
+/// XZ stream source backed by `lzma-rust2` (pure Rust, unsafe optimisations off).
+///
+/// The reader allows concatenated XZ streams and XZ stream padding (zero bytes
+/// in multiples of four) while rejecting non-zero trailing data or invalid
+/// padding. Its per-block LZMA2 dictionary memory check is set from the shared
+/// [`Limits::max_memory_bytes`] budget rather than the library's unlimited
+/// default, so an oversized dictionary fails before allocation with
+/// `limit-exceeded`.
+struct XzSource<R: Read> {
+    /// Decoder owns a buffered reader and the configured per-block memory cap.
+    inner: XzReader<BufReader<R>>,
+}
+
+impl<R: Read> XzSource<R> {
+    /// Creates an XZ multistream decoder with a memory cap derived from limits.
+    fn new(inner: R, limits: &Limits) -> Self {
+        // XzReader uses KiB; its u32::MAX sentinel disables limiting. Do not
+        // accidentally disable the cap when the configured budget is huge.
+        let mem_limit_kib = u32::try_from(limits.max_memory_bytes / 1024)
+            .unwrap_or(u32::MAX - 1)
+            .min(u32::MAX - 1);
+        Self {
+            inner: XzReader::new_mem_limit(BufReader::new(inner), true, mem_limit_kib),
+        }
+    }
+}
+
+impl<R: Read> ByteSource for XzSource<R> {
+    /// Reads decompressed bytes and classifies XZ errors by stable public code.
+    fn read_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
+        self.inner.read(buffer).map_err(map_xz_error)
+    }
+}
+
+/// Maps XZ decoder errors to unsupported-feature, limit-exceeded, corruption
+/// or I/O error as appropriate.
+///
+/// lzma-rust2 reports unsupported check/filter IDs as `ErrorKind::Unsupported`
+/// and its current stream API limitation ("multiple non-LZMA2 filters not
+/// supported yet") as `InvalidData`; both are feature/profile rejections.
+/// Exceeding the configured per-block memory cap is `ErrorKind::OutOfMemory`
+/// and maps to `limit-exceeded`. Other malformed header/footer/CRC/truncation
+/// errors are `corrupt-data`; ordinary reader failures stay `io-error`.
+fn map_xz_error(error: io::Error) -> RnError {
+    let message = error.to_string();
+    let lower = message.to_ascii_lowercase();
+    match error.kind() {
+        // lzma-rust2 currently labels reserved/invalid XZ stream flags as
+        // `Unsupported` even though they are malformed stream structure; keep
+        // the public classification as corruption.
+        io::ErrorKind::Unsupported if message.contains("invalid XZ stream flags") => RnError::new(
+            ErrorCode::CorruptData,
+            format!("xz stream is invalid: {error}"),
+        ),
+        io::ErrorKind::Unsupported => {
+            unsupported_feature(format!("xz feature is not supported: {error}"))
+        }
+        io::ErrorKind::OutOfMemory => limit_error(&format!("xz memory limit exceeded: {error}")),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            if lower.contains("not supported") || lower.contains("unsupported") {
+                unsupported_feature(format!("xz feature is not supported: {error}"))
+            } else {
+                RnError::new(
+                    ErrorCode::CorruptData,
+                    format!("xz stream is invalid: {error}"),
+                )
+            }
+        }
+        _ => io_failure("failed to read xz stream", error),
     }
 }
 
@@ -1977,16 +2149,58 @@ fn verify_source_snapshot(
     Ok(())
 }
 
-/// Creates a tar or tar.gz archive at `output_path` through the confined output layer.
+/// Validates the compression level for the selected tar wrapper.
 ///
-/// `options.gzip_level` selects raw tar (`None`) or gzip-wrapped tar
-/// (`Some(0..=9)`; invalid values are usage errors). The function validates
-/// output containment, collects deterministic source entries, opens the output
-/// parent as a [`TargetDir`], reserves a fresh temporary file, and writes into
-/// it. For tar.gz the gzip encoder is configured with fixed `MTIME=0`, OS=255
-/// and no optional header fields; its `finish()` writes the gzip trailer before
-/// the pending file is committed. Nothing is published on any error; the
-/// temporary file is dropped and cleaned up. No parent directories are created.
+/// Raw tar accepts no level (`None`). All compressed wrappers accept 0..=9 at
+/// this API boundary; the CLI additionally rejects an explicit `--level` for
+/// raw tar as a usage error. Levels above 9 are usage errors here as well.
+fn validate_tar_compression(options: &TarCreateOptions) -> Result<(), RnError> {
+    let level = match options.compression {
+        TarCompression::None => return Ok(()),
+        TarCompression::Gzip(level) | TarCompression::Bzip2(level) | TarCompression::Xz(level) => {
+            level
+        }
+    };
+    if level > 9 {
+        return Err(RnError::usage("compression level must be between 0 and 9"));
+    }
+    Ok(())
+}
+
+/// Builds XZ options for a validated preset and checks the encoder memory
+/// estimate against the shared memory budget before any allocation.
+///
+/// lzma-rust2's estimate is in KiB and covers the LZMA2 encoder's dictionary
+/// and match-finder structures; a fixed wrapper overhead is added
+/// conservatively. Presets whose estimate exceeds `Limits::max_memory_bytes`
+/// fail with `limit-exceeded` rather than silently reducing the dictionary or
+/// level. With the default 256 MiB budget, presets 0..=7 fit and presets
+/// 8/9 are rejected (see the M5 profile notes for measured values).
+fn xz_options(level: u8, limits: &Limits) -> Result<XzOptions, RnError> {
+    let options = XzOptions::with_preset(u32::from(level));
+    let memory_bytes = u64::from(options.lzma_options.get_memory_usage())
+        .checked_mul(1024)
+        .and_then(|bytes| bytes.checked_add(XZ_WRAPPER_OVERHEAD_BYTES))
+        .ok_or_else(|| limit_error("xz encoder memory estimate overflows"))?;
+    limits.check_memory(memory_bytes)?;
+    Ok(options)
+}
+
+/// Creates a tar/tar.gz/tar.bz2/tar.xz archive at `output_path` through the
+/// confined output layer.
+///
+/// `options.compression` selects raw tar, gzip, bzip2 or XZ. Compressed
+/// wrappers accept levels 0..=9 (bzip2 level 0 maps to 1; XZ presets use
+/// CRC64). The function validates output containment, validates compression
+/// options and XZ encoder memory budget, collects deterministic source
+/// entries, opens the output parent as a [`TargetDir`], reserves a fresh
+/// temporary file, and writes into it. Gzip uses fixed `MTIME=0`, OS=255 and
+/// no optional fields; bzip2 uses the pure-Rust encoder; XZ uses LZMA2 with
+/// CRC64 and fails before writing when the preset's memory estimate exceeds
+/// `limits.max_memory_bytes`. Each encoder is finished to write its trailer
+/// before the pending file is committed. Nothing is published on any error;
+/// the temporary file is dropped and cleaned up. No parent directories are
+/// created.
 pub fn create_tar_file(
     output_path: &Path,
     inputs: &[PathBuf],
@@ -1994,15 +2208,15 @@ pub fn create_tar_file(
     options: &TarCreateOptions,
     limits: &Limits,
 ) -> Result<TarCreateSummary, RnError> {
-    if let Some(level) = options.gzip_level
-        && level > 9
-    {
-        return Err(RnError::usage(
-            "gzip compression level must be between 0 and 9",
-        ));
-    }
+    validate_tar_compression(options)?;
     validate_output_path(output_path, inputs)?;
     let sources = collect_tar_sources(inputs, limits)?;
+    // Validate/estimate XZ memory before opening the output, so an over-budget
+    // preset fails without leaving even a temporary output file behind.
+    let xz_options = match options.compression {
+        TarCompression::Xz(level) => Some(xz_options(level, limits)?),
+        _ => None,
+    };
     let file_name = output_path
         .file_name()
         .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
@@ -2014,76 +2228,131 @@ pub fn create_tar_file(
     let target = TargetDir::open(parent)?;
     let mut pending = target.create_file(&safe_name, overwrite)?;
     let cancel = CancelToken::new();
-    let summary = if let Some(level) = options.gzip_level {
-        // Fixed gzip header fields for the profile: zero MTIME, OS=unknown.
-        // `GzBuilder::write` emits no FNAME/FEXTRA/FCOMMENT/FHCRC; XFL is
-        // derived from the compression level by flate2.
-        let mut encoder = GzBuilder::new()
-            .mtime(0)
-            .operating_system(255)
-            .write(&mut pending, Compression::new(u32::from(level)));
-        let summary = write_tar_stream(&mut encoder, &sources, options, &cancel)?;
-        encoder
-            .finish()
-            .map_err(|error| write_failure("failed to finish gzip stream", error))?;
-        summary
-    } else {
-        write_tar_stream(&mut pending, &sources, options, &cancel)?
+    let summary = match options.compression {
+        TarCompression::None => write_tar_stream(&mut pending, &sources, options, &cancel)?,
+        TarCompression::Gzip(level) => {
+            // Fixed gzip header fields for the profile: zero MTIME, OS=unknown.
+            // `GzBuilder::write` emits no FNAME/FEXTRA/FCOMMENT/FHCRC; XFL is
+            // derived from the compression level by flate2.
+            let mut encoder = GzBuilder::new()
+                .mtime(0)
+                .operating_system(255)
+                .write(&mut pending, Compression::new(u32::from(level)));
+            let summary = write_tar_stream(&mut encoder, &sources, options, &cancel)?;
+            encoder
+                .finish()
+                .map_err(|error| write_failure("failed to finish gzip stream", error))?;
+            summary
+        }
+        TarCompression::Bzip2(level) => {
+            // libbz2's native block-size levels are 1..=9; the profile maps
+            // user level 0 to the fastest legal level 1. Bzip2 has no header
+            // timestamp/name to fix and no extra metadata to strip.
+            let bzip_level = if level == 0 { 1 } else { u32::from(level) };
+            let mut encoder = BzEncoder::new(&mut pending, Bzip2Compression::new(bzip_level));
+            let summary = write_tar_stream(&mut encoder, &sources, options, &cancel)?;
+            encoder
+                .finish()
+                .map_err(|error| write_failure("failed to finish bzip2 stream", error))?;
+            summary
+        }
+        TarCompression::Xz(_) => {
+            // Options were validated and memory-checked above; they carry the
+            // selected LZMA2 preset with CRC64 and no pre-filters.
+            let writer_options =
+                xz_options.ok_or_else(|| internal_error("xz options are missing"))?;
+            let mut encoder = XzWriter::new(&mut pending, writer_options)
+                .map_err(|error| write_failure("failed to create xz stream", error))?;
+            let summary = write_tar_stream(&mut encoder, &sources, options, &cancel)?;
+            encoder
+                .finish()
+                .map_err(|error| write_failure("failed to finish xz stream", error))?;
+            summary
+        }
     };
     pending.commit()?;
     Ok(summary)
 }
 
-/// Lists all entries of a raw tar or tar.gz file after validating the whole stream.
+/// Lists all entries of a tar/tar.gz/tar.bz2/tar.xz file after validating the
+/// whole stream.
 ///
 /// Tar is streaming, so even a listing drains payload bytes (via `skip_data`)
-/// and, for gzip, validates every member/CRC through EOF. The returned entries
-/// retain raw display names and normalized safe paths. `gzip` is a caller
-/// decision based on content detection, not a filename check.
-pub fn list_tar_file(path: &Path, gzip: bool, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
+/// and validates the selected wrapper (gzip members, bzip2 multistream,
+/// XZ streams/check) through EOF. The returned entries retain raw display
+/// names and normalized safe paths. `format` is selected by the caller from
+/// content detection, not from a filename extension. XZ reading applies the
+/// per-block dictionary cap derived from `limits.max_memory_bytes`.
+pub fn list_tar_file(
+    path: &Path,
+    format: TarStreamFormat,
+    limits: &Limits,
+) -> Result<Vec<TarEntry>, RnError> {
     let file = open_archive_file(path)?;
-    if gzip {
-        read_entries_from_source(GzipSource::new(file), limits)
-    } else {
-        read_entries_from_source(PlainSource::new(file), limits)
+    match format {
+        TarStreamFormat::Tar => read_entries_from_source(PlainSource::new(file), limits),
+        TarStreamFormat::Gzip => read_entries_from_source(GzipSource::new(file), limits),
+        TarStreamFormat::Bzip2 => read_entries_from_source(Bzip2Source::new(file), limits),
+        TarStreamFormat::Xz => read_entries_from_source(XzSource::new(file, limits), limits),
     }
 }
 
-/// Tests structural integrity of a raw tar or tar.gz file.
+/// Tests structural integrity of a tar/tar.gz/tar.bz2/tar.xz file.
 ///
 /// For raw tar this validates headers, names, sizes, padding boundaries, the
-/// end marker and stream length only; tar has no per-entry checksum. For gzip
-/// the stream wrapper additionally validates member CRC32/ISIZE and trailing
-/// rules. No filesystem output is written.
-pub fn test_tar_file(path: &Path, gzip: bool, limits: &Limits) -> Result<TarTestSummary, RnError> {
+/// end marker and stream length only; tar has no per-entry checksum. Gzip adds
+/// member CRC32/ISIZE validation, bzip2 validates each stream's CRCs, and XZ
+/// validates checks per the stream's check type (none/CRC32/CRC64/SHA-256).
+/// XZ dictionary allocation is bounded by `limits.max_memory_bytes`. No
+/// filesystem output is written.
+pub fn test_tar_file(
+    path: &Path,
+    format: TarStreamFormat,
+    limits: &Limits,
+) -> Result<TarTestSummary, RnError> {
     let file = open_archive_file(path)?;
-    if gzip {
-        test_from_source(GzipSource::new(file), limits)
-    } else {
-        test_from_source(PlainSource::new(file), limits)
+    match format {
+        TarStreamFormat::Tar => test_from_source(PlainSource::new(file), limits),
+        TarStreamFormat::Gzip => test_from_source(GzipSource::new(file), limits),
+        TarStreamFormat::Bzip2 => test_from_source(Bzip2Source::new(file), limits),
+        TarStreamFormat::Xz => test_from_source(XzSource::new(file, limits), limits),
     }
 }
 
-/// Extracts a raw tar or tar.gz file into an existing confined directory.
+/// Extracts a tar/tar.gz/tar.bz2/tar.xz file into an existing confined directory.
 ///
 /// Convenience wrapper: opens the archive, opens the destination as a
 /// capability root, and uses a fresh default cancellation token. The archive is
 /// read as a stream, so a later failure may occur after earlier files have
-/// committed; the returned error then names the incomplete extraction.
+/// committed; the returned error then names the incomplete extraction. XZ
+/// per-block memory is bounded by `limits.max_memory_bytes`.
 pub fn extract_tar_file(
     archive_path: &Path,
     destination: &Path,
-    gzip: bool,
+    format: TarStreamFormat,
     overwrite: bool,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
     let file = open_archive_file(archive_path)?;
     let target = TargetDir::open(destination)?;
     let cancel = CancelToken::new();
-    if gzip {
-        extract_from_source(GzipSource::new(file), &target, overwrite, &cancel, limits)
-    } else {
-        extract_from_source(PlainSource::new(file), &target, overwrite, &cancel, limits)
+    match format {
+        TarStreamFormat::Tar => {
+            extract_from_source(PlainSource::new(file), &target, overwrite, &cancel, limits)
+        }
+        TarStreamFormat::Gzip => {
+            extract_from_source(GzipSource::new(file), &target, overwrite, &cancel, limits)
+        }
+        TarStreamFormat::Bzip2 => {
+            extract_from_source(Bzip2Source::new(file), &target, overwrite, &cancel, limits)
+        }
+        TarStreamFormat::Xz => extract_from_source(
+            XzSource::new(file, limits),
+            &target,
+            overwrite,
+            &cancel,
+            limits,
+        ),
     }
 }
 
@@ -2103,6 +2372,29 @@ pub fn read_tar_gz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<Ta
     read_entries_from_source(GzipSource::new(reader), limits)
 }
 
+/// Reads entries from a tar.bz2 stream, draining and validating all bzip2
+/// multistream members.
+///
+/// The same tar parser is used; bzip2 adds its stream/block CRC validation and
+/// rejects trailing non-stream bytes. `limits.check_memory` and the shared
+/// limits gate the parsed entries; bzip2 block memory is bounded by the
+/// library's 1..=9 block-size levels.
+pub fn read_tar_bz2_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
+    read_entries_from_source(Bzip2Source::new(reader), limits)
+}
+
+/// Reads entries from a tar.xz stream using the pure-Rust XZ decoder.
+///
+/// Concatenated XZ streams and zero stream-padding multiples of four are
+/// accepted by the decoder; non-zero trailing data is rejected. The per-block
+/// LZMA2 dictionary memory cap is derived from `limits.max_memory_bytes`, and
+/// check types supported by lzma-rust2 (none, CRC32, CRC64, SHA-256) are
+/// validated by the decoder. Unsupported checks/filters become
+/// `unsupported-feature`.
+pub fn read_tar_xz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
+    read_entries_from_source(XzSource::new(reader, limits), limits)
+}
+
 /// Tests a raw tar stream without writing output.
 ///
 /// `TarTestSummary::bytes` counts declared regular-file payload bytes that the
@@ -2117,6 +2409,24 @@ pub fn test_tar<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, R
 /// each member's CRC32/ISIZE and rejects non-zero trailing data.
 pub fn test_tar_gz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
     test_from_source(GzipSource::new(reader), limits)
+}
+
+/// Tests a tar.bz2 stream without writing output.
+///
+/// In addition to the tar structural checks, every bzip2 member and its CRCs
+/// must validate through EOF; trailing non-stream data is rejected.
+pub fn test_tar_bz2<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
+    test_from_source(Bzip2Source::new(reader), limits)
+}
+
+/// Tests a tar.xz stream without writing output.
+///
+/// In addition to the tar structural checks, XZ stream headers, indexes,
+/// footers and the selected check type are validated. The decoder is created
+/// with the memory cap derived from `limits.max_memory_bytes` before any
+/// dictionary allocation.
+pub fn test_tar_xz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
+    test_from_source(XzSource::new(reader, limits), limits)
 }
 
 /// Extracts a raw tar stream into an existing confined directory.
@@ -2146,6 +2456,42 @@ pub fn extract_tar_gz<R: Read>(
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
     extract_from_source(GzipSource::new(reader), target, overwrite, cancel, limits)
+}
+
+/// Extracts a tar.bz2 stream into an existing confined directory.
+///
+/// Same commit/incomplete/cancellation semantics as [`extract_tar`], with
+/// bzip2 multistream CRC validation performed as part of reading the tar
+/// stream.
+pub fn extract_tar_bz2<R: Read>(
+    reader: R,
+    target: &TargetDir,
+    overwrite: bool,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarExtractSummary, RnError> {
+    extract_from_source(Bzip2Source::new(reader), target, overwrite, cancel, limits)
+}
+
+/// Extracts a tar.xz stream into an existing confined directory.
+///
+/// Same commit/incomplete/cancellation semantics as [`extract_tar`], with XZ
+/// multistream/check validation and the per-block dictionary memory cap
+/// derived from `limits.max_memory_bytes`.
+pub fn extract_tar_xz<R: Read>(
+    reader: R,
+    target: &TargetDir,
+    overwrite: bool,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarExtractSummary, RnError> {
+    extract_from_source(
+        XzSource::new(reader, limits),
+        target,
+        overwrite,
+        cancel,
+        limits,
+    )
 }
 
 /// Shared listing implementation: parse all entries, skip payloads, drain EOF.
