@@ -1061,6 +1061,27 @@ impl<R: Read + Seek> ZipArchive<R> {
                 ));
             }
         }
+        for entry in entries.iter() {
+            if entry.kind != EntryKind::Directory {
+                continue;
+            }
+            let Some(modified) = entry.modified.and_then(ZipTime::to_system_time) else {
+                continue;
+            };
+            if let Err(error) = target.set_dir_modified_time(&entry.path, modified) {
+                let error: RnError = error.into();
+                if files == 0 {
+                    return Err(error);
+                }
+                return Err(RnError::new(
+                    error.code(),
+                    format!(
+                        "extraction incomplete after {files} committed files: {}",
+                        error.message()
+                    ),
+                ));
+            }
+        }
         Ok(ExtractSummary { files, bytes })
     }
 }
@@ -1345,6 +1366,7 @@ pub fn create_zip_file(
     inputs: &[PathBuf],
     overwrite: bool,
     options: &ZipCreateOptions,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<CreateSummary, RnError> {
     validate_output_path(output_path, inputs)?;
@@ -1359,8 +1381,7 @@ pub fn create_zip_file(
     let safe_name = SafePath::parse(Path::new(file_name))?;
     let target = TargetDir::open(parent)?;
     let mut pending = target.create_file(&safe_name, overwrite)?;
-    let cancel = CancelToken::new();
-    let summary = create_zip(&mut pending, &sources, options, &cancel, limits)?;
+    let summary = create_zip(&mut pending, &sources, options, cancel, limits)?;
     pending.commit()?;
     Ok(summary)
 }
@@ -1376,6 +1397,7 @@ pub fn extract_zip_file(
     archive_path: &Path,
     destination: &Path,
     overwrite: bool,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<ExtractSummary, RnError> {
     extract_zip_file_with_options(
@@ -1383,6 +1405,7 @@ pub fn extract_zip_file(
         destination,
         overwrite,
         &ZipReadOptions::default(),
+        cancel,
         limits,
     )
 }
@@ -1399,6 +1422,7 @@ pub fn extract_zip_file_with_options(
     destination: &Path,
     overwrite: bool,
     options: &ZipReadOptions,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<ExtractSummary, RnError> {
     let file = File::open(archive_path).map_err(|error| {
@@ -1409,8 +1433,7 @@ pub fn extract_zip_file_with_options(
     })?;
     let mut archive = ZipArchive::open_with_options(file, options, limits)?;
     let target = TargetDir::open(destination)?;
-    let cancel = CancelToken::new();
-    archive.extract(&target, overwrite, &cancel)
+    archive.extract(&target, overwrite, cancel)
 }
 
 /// Metadata retained while writing until the central directory is emitted.

@@ -339,7 +339,20 @@ impl<R: Read + Seek> SevenZArchive<R> {
             return Err(error);
         }
         match result {
-            Ok(()) => Ok(SevenZExtractSummary { files, bytes }),
+            Ok(()) => {
+                for entry in entries.iter() {
+                    if entry.kind != EntryKind::Directory {
+                        continue;
+                    }
+                    let Some(modified) = entry.modified.and_then(TarTime::to_system_time) else {
+                        continue;
+                    };
+                    if let Err(error) = target.set_dir_modified_time(&entry.path, modified) {
+                        return Err(incomplete_extraction(error.into(), files));
+                    }
+                }
+                Ok(SevenZExtractSummary { files, bytes })
+            }
             Err(error) => Err(incomplete_extraction(map_sevenz_error(error), files)),
         }
     }
@@ -493,6 +506,7 @@ pub fn create_sevenz_file(
     inputs: &[PathBuf],
     overwrite: bool,
     options: &SevenZCreateOptions,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZCreateSummary, RnError> {
     if options.level > 9 {
@@ -513,7 +527,6 @@ pub fn create_sevenz_file(
     let safe_name = SafePath::parse(Path::new(file_name))?;
     let target = TargetDir::open(parent)?;
     let mut pending = target.create_file(&safe_name, overwrite)?;
-    let cancel = CancelToken::new();
     pending.truncate(0)?;
     pending.seek(SeekFrom::Start(0))?;
     let mut entries = 0_u64;
@@ -533,10 +546,16 @@ pub fn create_sevenz_file(
                         .map_err(|error| sevenz_write_error("failed to add 7z directory", error))?;
                 }
                 EntryKind::File => {
-                    let reader = VerifiedSourceReader::new(source)?;
+                    let reader = VerifiedSourceReader::new(source, cancel)?;
                     writer
                         .push_archive_entry(archive_entry, Some(reader))
-                        .map_err(|error| sevenz_write_error("failed to add 7z file", error))?;
+                        .map_err(|error| {
+                            if cancel.is_cancelled() {
+                                RnError::new(ErrorCode::Interrupted, "operation cancelled")
+                            } else {
+                                sevenz_write_error("failed to add 7z file", error)
+                            }
+                        })?;
                     file_bytes = file_bytes
                         .checked_add(source.size)
                         .ok_or_else(|| limit_error("7z total file size overflows"))?;
@@ -619,11 +638,12 @@ struct VerifiedSourceReader {
     source: SourceEntry,
     file: File,
     read: u64,
+    cancel: CancelToken,
 }
 
 impl VerifiedSourceReader {
     /// Opens the source and verifies that it still matches the snapshot.
-    fn new(source: &SourceEntry) -> Result<Self, RnError> {
+    fn new(source: &SourceEntry, cancel: &CancelToken) -> Result<Self, RnError> {
         let file = File::open(&source.fs_path).map_err(read_failure)?;
         let metadata = file.metadata().map_err(read_failure)?;
         verify_source_snapshot(source, &metadata)?;
@@ -631,6 +651,7 @@ impl VerifiedSourceReader {
             source: source.clone(),
             file,
             read: 0,
+            cancel: cancel.clone(),
         })
     }
 }
@@ -638,6 +659,9 @@ impl VerifiedSourceReader {
 impl Read for VerifiedSourceReader {
     /// Streams source bytes and verifies the snapshot again at EOF.
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other("7z creation cancelled"));
+        }
         let count = self.file.read(buffer)?;
         if count != 0 {
             self.read = self
@@ -689,15 +713,24 @@ fn verify_source_after_read(
 }
 
 /// Lists all entries of a 7z file after validating its header.
-pub fn list_sevenz_file(path: &Path, limits: &Limits) -> Result<Vec<SevenZEntry>, RnError> {
+pub fn list_sevenz_file(
+    path: &Path,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<Vec<SevenZEntry>, RnError> {
     let archive = SevenZArchive::open(open_archive_file(path)?, limits)?;
+    cancel.check()?;
     Ok(archive.entries().to_vec())
 }
 
 /// Tests a 7z file by decoding every entry and checking declared CRCs.
-pub fn test_sevenz_file(path: &Path, limits: &Limits) -> Result<SevenZTestSummary, RnError> {
+pub fn test_sevenz_file(
+    path: &Path,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZTestSummary, RnError> {
     let mut archive = SevenZArchive::open(open_archive_file(path)?, limits)?;
-    archive.test(&CancelToken::new())
+    archive.test(cancel)
 }
 
 /// Extracts a 7z file into an existing confined directory.
@@ -705,11 +738,12 @@ pub fn extract_sevenz_file(
     archive_path: &Path,
     destination: &Path,
     overwrite: bool,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZExtractSummary, RnError> {
     let mut archive = SevenZArchive::open(open_archive_file(archive_path)?, limits)?;
     let target = TargetDir::open(destination)?;
-    archive.extract(&target, overwrite, &CancelToken::new())
+    archive.extract(&target, overwrite, cancel)
 }
 
 /// Opens an archive file with an `io-error` context on failure.

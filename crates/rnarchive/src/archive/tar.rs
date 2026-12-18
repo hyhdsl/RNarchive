@@ -2208,6 +2208,7 @@ pub fn create_tar_file(
     inputs: &[PathBuf],
     overwrite: bool,
     options: &TarCreateOptions,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarCreateSummary, RnError> {
     validate_tar_compression(options)?;
@@ -2229,9 +2230,8 @@ pub fn create_tar_file(
     let safe_name = SafePath::parse(Path::new(file_name))?;
     let target = TargetDir::open(parent)?;
     let mut pending = target.create_file(&safe_name, overwrite)?;
-    let cancel = CancelToken::new();
     let summary = match options.compression {
-        TarCompression::None => write_tar_stream(&mut pending, &sources, options, &cancel)?,
+        TarCompression::None => write_tar_stream(&mut pending, &sources, options, cancel)?,
         TarCompression::Gzip(level) => {
             // Fixed gzip header fields for the profile: zero MTIME, OS=unknown.
             // `GzBuilder::write` emits no FNAME/FEXTRA/FCOMMENT/FHCRC; XFL is
@@ -2240,7 +2240,7 @@ pub fn create_tar_file(
                 .mtime(0)
                 .operating_system(255)
                 .write(&mut pending, Compression::new(u32::from(level)));
-            let summary = write_tar_stream(&mut encoder, &sources, options, &cancel)?;
+            let summary = write_tar_stream(&mut encoder, &sources, options, cancel)?;
             encoder
                 .finish()
                 .map_err(|error| write_failure("failed to finish gzip stream", error))?;
@@ -2252,7 +2252,7 @@ pub fn create_tar_file(
             // timestamp/name to fix and no extra metadata to strip.
             let bzip_level = if level == 0 { 1 } else { u32::from(level) };
             let mut encoder = BzEncoder::new(&mut pending, Bzip2Compression::new(bzip_level));
-            let summary = write_tar_stream(&mut encoder, &sources, options, &cancel)?;
+            let summary = write_tar_stream(&mut encoder, &sources, options, cancel)?;
             encoder
                 .finish()
                 .map_err(|error| write_failure("failed to finish bzip2 stream", error))?;
@@ -2265,7 +2265,7 @@ pub fn create_tar_file(
                 xz_options.ok_or_else(|| internal_error("xz options are missing"))?;
             let mut encoder = XzWriter::new(&mut pending, writer_options)
                 .map_err(|error| write_failure("failed to create xz stream", error))?;
-            let summary = write_tar_stream(&mut encoder, &sources, options, &cancel)?;
+            let summary = write_tar_stream(&mut encoder, &sources, options, cancel)?;
             encoder
                 .finish()
                 .map_err(|error| write_failure("failed to finish xz stream", error))?;
@@ -2288,14 +2288,17 @@ pub fn create_tar_file(
 pub fn list_tar_file(
     path: &Path,
     format: TarStreamFormat,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<Vec<TarEntry>, RnError> {
     let file = open_archive_file(path)?;
     match format {
-        TarStreamFormat::Tar => read_entries_from_source(PlainSource::new(file), limits),
-        TarStreamFormat::Gzip => read_entries_from_source(GzipSource::new(file), limits),
-        TarStreamFormat::Bzip2 => read_entries_from_source(Bzip2Source::new(file), limits),
-        TarStreamFormat::Xz => read_entries_from_source(XzSource::new(file, limits), limits),
+        TarStreamFormat::Tar => read_entries_from_source(PlainSource::new(file), cancel, limits),
+        TarStreamFormat::Gzip => read_entries_from_source(GzipSource::new(file), cancel, limits),
+        TarStreamFormat::Bzip2 => read_entries_from_source(Bzip2Source::new(file), cancel, limits),
+        TarStreamFormat::Xz => {
+            read_entries_from_source(XzSource::new(file, limits), cancel, limits)
+        }
     }
 }
 
@@ -2310,14 +2313,15 @@ pub fn list_tar_file(
 pub fn test_tar_file(
     path: &Path,
     format: TarStreamFormat,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarTestSummary, RnError> {
     let file = open_archive_file(path)?;
     match format {
-        TarStreamFormat::Tar => test_from_source(PlainSource::new(file), limits),
-        TarStreamFormat::Gzip => test_from_source(GzipSource::new(file), limits),
-        TarStreamFormat::Bzip2 => test_from_source(Bzip2Source::new(file), limits),
-        TarStreamFormat::Xz => test_from_source(XzSource::new(file, limits), limits),
+        TarStreamFormat::Tar => test_from_source(PlainSource::new(file), cancel, limits),
+        TarStreamFormat::Gzip => test_from_source(GzipSource::new(file), cancel, limits),
+        TarStreamFormat::Bzip2 => test_from_source(Bzip2Source::new(file), cancel, limits),
+        TarStreamFormat::Xz => test_from_source(XzSource::new(file, limits), cancel, limits),
     }
 }
 
@@ -2333,26 +2337,26 @@ pub fn extract_tar_file(
     destination: &Path,
     format: TarStreamFormat,
     overwrite: bool,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
     let file = open_archive_file(archive_path)?;
     let target = TargetDir::open(destination)?;
-    let cancel = CancelToken::new();
     match format {
         TarStreamFormat::Tar => {
-            extract_from_source(PlainSource::new(file), &target, overwrite, &cancel, limits)
+            extract_from_source(PlainSource::new(file), &target, overwrite, cancel, limits)
         }
         TarStreamFormat::Gzip => {
-            extract_from_source(GzipSource::new(file), &target, overwrite, &cancel, limits)
+            extract_from_source(GzipSource::new(file), &target, overwrite, cancel, limits)
         }
         TarStreamFormat::Bzip2 => {
-            extract_from_source(Bzip2Source::new(file), &target, overwrite, &cancel, limits)
+            extract_from_source(Bzip2Source::new(file), &target, overwrite, cancel, limits)
         }
         TarStreamFormat::Xz => extract_from_source(
             XzSource::new(file, limits),
             &target,
             overwrite,
-            &cancel,
+            cancel,
             limits,
         ),
     }
@@ -2363,7 +2367,7 @@ pub fn extract_tar_file(
 /// The caller keeps ownership of the reader; returning means the end marker
 /// and all allowed trailing zero padding were consumed (or an error occurred).
 pub fn read_tar_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
-    read_entries_from_source(PlainSource::new(reader), limits)
+    read_entries_from_source(PlainSource::new(reader), &CancelToken::new(), limits)
 }
 
 /// Reads entries from a tar.gz stream, draining and validating all gzip members.
@@ -2371,7 +2375,7 @@ pub fn read_tar_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEn
 /// Uses the same tar parser as raw tar; only the byte source differs, so gzip
 /// CRC/ISIZE checks and trailing-member rules apply in addition to tar checks.
 pub fn read_tar_gz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
-    read_entries_from_source(GzipSource::new(reader), limits)
+    read_entries_from_source(GzipSource::new(reader), &CancelToken::new(), limits)
 }
 
 /// Reads entries from a tar.bz2 stream, draining and validating all bzip2
@@ -2382,7 +2386,7 @@ pub fn read_tar_gz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<Ta
 /// limits gate the parsed entries; bzip2 block memory is bounded by the
 /// library's 1..=9 block-size levels.
 pub fn read_tar_bz2_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
-    read_entries_from_source(Bzip2Source::new(reader), limits)
+    read_entries_from_source(Bzip2Source::new(reader), &CancelToken::new(), limits)
 }
 
 /// Reads entries from a tar.xz stream using the pure-Rust XZ decoder.
@@ -2394,7 +2398,7 @@ pub fn read_tar_bz2_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<T
 /// validated by the decoder. Unsupported checks/filters become
 /// `unsupported-feature`.
 pub fn read_tar_xz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
-    read_entries_from_source(XzSource::new(reader, limits), limits)
+    read_entries_from_source(XzSource::new(reader, limits), &CancelToken::new(), limits)
 }
 
 /// Tests a raw tar stream without writing output.
@@ -2402,7 +2406,7 @@ pub fn read_tar_xz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<Ta
 /// `TarTestSummary::bytes` counts declared regular-file payload bytes that the
 /// parser actually skipped/validated; it is not a content checksum.
 pub fn test_tar<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(PlainSource::new(reader), limits)
+    test_from_source(PlainSource::new(reader), &CancelToken::new(), limits)
 }
 
 /// Tests a tar.gz stream without writing output.
@@ -2410,7 +2414,7 @@ pub fn test_tar<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, R
 /// In addition to the raw-tar structural checks, the gzip wrapper validates
 /// each member's CRC32/ISIZE and rejects non-zero trailing data.
 pub fn test_tar_gz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(GzipSource::new(reader), limits)
+    test_from_source(GzipSource::new(reader), &CancelToken::new(), limits)
 }
 
 /// Tests a tar.bz2 stream without writing output.
@@ -2418,7 +2422,7 @@ pub fn test_tar_gz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary
 /// In addition to the tar structural checks, every bzip2 member and its CRCs
 /// must validate through EOF; trailing non-stream data is rejected.
 pub fn test_tar_bz2<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(Bzip2Source::new(reader), limits)
+    test_from_source(Bzip2Source::new(reader), &CancelToken::new(), limits)
 }
 
 /// Tests a tar.xz stream without writing output.
@@ -2428,7 +2432,7 @@ pub fn test_tar_bz2<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummar
 /// with the memory cap derived from `limits.max_memory_bytes` before any
 /// dictionary allocation.
 pub fn test_tar_xz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(XzSource::new(reader, limits), limits)
+    test_from_source(XzSource::new(reader, limits), &CancelToken::new(), limits)
 }
 
 /// Extracts a raw tar stream into an existing confined directory.
@@ -2502,11 +2506,13 @@ pub fn extract_tar_xz<R: Read>(
 /// is what advances through padding and validates the stream/gzip trailer.
 fn read_entries_from_source<S: ByteSource>(
     source: S,
+    cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<Vec<TarEntry>, RnError> {
     let mut reader = TarReader::new(source, limits);
     let mut entries = Vec::new();
     while let Some(entry) = reader.next_entry()? {
+        cancel.check()?;
         entries.push(entry);
         reader.skip_data()?;
     }
@@ -2517,11 +2523,16 @@ fn read_entries_from_source<S: ByteSource>(
 ///
 /// Counters use checked addition; actual stream length and padding are checked
 /// by `skip_data`/`next_entry`. No bytes are written to disk.
-fn test_from_source<S: ByteSource>(source: S, limits: &Limits) -> Result<TarTestSummary, RnError> {
+fn test_from_source<S: ByteSource>(
+    source: S,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarTestSummary, RnError> {
     let mut reader = TarReader::new(source, limits);
     let mut files = 0_u64;
     let mut bytes = 0_u64;
     while let Some(entry) = reader.next_entry()? {
+        cancel.check()?;
         if entry.kind == EntryKind::File {
             files += 1;
             bytes = bytes
@@ -2553,6 +2564,7 @@ fn extract_from_source<S: ByteSource>(
     let mut reader = TarReader::new(source, limits);
     let mut files = 0_u64;
     let mut bytes = 0_u64;
+    let mut directory_times: Vec<(SafePath, TarTime)> = Vec::new();
     loop {
         cancel.check()?;
         // Errors while reading the next header after files were committed carry
@@ -2570,6 +2582,9 @@ fn extract_from_source<S: ByteSource>(
                     // creating the directory. Existing directories are accepted.
                     reader.skip_data()?;
                     target.create_dir_all(&entry.path)?;
+                    if let Some(modified) = entry.modified {
+                        directory_times.push((entry.path.clone(), modified));
+                    }
                 }
                 EntryKind::File => {
                     // Exclusive temp file; default no-overwrite policy is enforced
@@ -2619,6 +2634,14 @@ fn extract_from_source<S: ByteSource>(
             return Err(incomplete_extraction(error, files));
         }
     }
+    for (path, modified) in directory_times {
+        let Some(modified) = modified.to_system_time() else {
+            continue;
+        };
+        if let Err(error) = target.set_dir_modified_time(&path, modified) {
+            return Err(incomplete_extraction(error.into(), files));
+        }
+    }
     Ok(TarExtractSummary { files, bytes })
 }
 
@@ -2627,7 +2650,8 @@ fn extract_from_source<S: ByteSource>(
 /// On Unix, mode becomes owner read/write plus the entry's executable bits
 /// (other stored bits are dropped, so setuid/setgid/sticky never appear). On
 /// all platforms, a representable mtime is applied (nanoseconds preserved only
-/// as far as the filesystem supports). Directory mtime is not applied here.
+/// as far as the filesystem supports). Directory mtimes are applied after all
+/// entries have been committed, so child creation cannot overwrite them.
 fn apply_tar_metadata(pending: &PendingFile, entry: &TarEntry) -> Result<(), RnError> {
     #[cfg(unix)]
     {

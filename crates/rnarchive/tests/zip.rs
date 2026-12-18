@@ -242,6 +242,7 @@ fn explicit_legacy_name_encoding_decodes_gbk_and_extracts() {
         &destination,
         false,
         &options,
+        &CancelToken::new(),
         &Limits::default(),
     )
     .expect("extract GBK ZIP");
@@ -560,6 +561,8 @@ fn limits_are_enforced_before_extraction() {
 /// End-to-end stored extraction through the file-level helper preserves bytes,
 /// directory kinds and empty directories.
 fn python_style_stored_extraction_preserves_bytes_and_empty_directories() {
+    use std::time::{Duration, UNIX_EPOCH};
+
     let built = build_zip(&[
         TestEntry::new("a/", Vec::new()),
         TestEntry::new("a/empty/", Vec::new()),
@@ -570,8 +573,14 @@ fn python_style_stored_extraction_preserves_bytes_and_empty_directories() {
     fs::write(&archive_path, built.bytes).expect("write archive");
     let dest = temp.path().join("out");
     fs::create_dir_all(&dest).expect("create dest");
-    let summary =
-        extract_zip_file(&archive_path, &dest, false, &Limits::default()).expect("extract archive");
+    let summary = extract_zip_file(
+        &archive_path,
+        &dest,
+        false,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract archive");
     assert_eq!(summary.files, 1);
     assert_eq!(summary.bytes, 7);
     assert!(dest.join("a").join("empty").is_dir());
@@ -579,6 +588,16 @@ fn python_style_stored_extraction_preserves_bytes_and_empty_directories() {
         fs::read(dest.join("a").join("file.txt")).unwrap(),
         b"payload"
     );
+    let expected = UNIX_EPOCH + Duration::from_secs(315_532_800);
+    for directory in [dest.join("a"), dest.join("a").join("empty")] {
+        assert_eq!(
+            fs::metadata(directory)
+                .expect("stat directory")
+                .modified()
+                .expect("mtime"),
+            expected
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -597,7 +616,14 @@ fn unix_extraction_restores_executable_bits_and_timestamp() {
     fs::write(&archive_path, built.bytes).expect("write archive");
     let dest = temp.path().join("out");
     fs::create_dir_all(&dest).expect("create dest");
-    extract_zip_file(&archive_path, &dest, false, &Limits::default()).expect("extract");
+    extract_zip_file(
+        &archive_path,
+        &dest,
+        false,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract");
 
     let metadata = fs::metadata(dest.join("run.sh")).expect("stat extracted file");
     let mode = metadata.permissions().mode();

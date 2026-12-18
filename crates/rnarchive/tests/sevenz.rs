@@ -13,6 +13,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rnarchive::archive::sevenz::SevenZArchive;
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits};
@@ -121,6 +122,13 @@ fn solid_and_bcj2_fixtures_test_and_extract() {
     let temp = TempDir::new();
     let target = TargetDir::open(temp.path()).expect("open destination");
     let mut archive = open_all(BCJ2).expect("open BCJ2 fixture");
+    let expected_directory_mtime = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name() == "sub")
+        .and_then(|entry| entry.modified())
+        .and_then(|time| time.to_system_time())
+        .expect("fixture directory mtime");
     let extracted = archive
         .extract(&target, false, &CancelToken::new())
         .expect("extract BCJ2 fixture");
@@ -133,6 +141,20 @@ fn solid_and_bcj2_fixtures_test_and_extract() {
     );
     assert_eq!(fs::read(temp.path().join("sub/empty.txt")).unwrap(), b"");
     assert!(temp.path().join("sub").is_dir());
+    let actual_directory_mtime = fs::metadata(temp.path().join("sub"))
+        .expect("stat directory")
+        .modified()
+        .expect("directory mtime");
+    let difference = if actual_directory_mtime >= expected_directory_mtime {
+        actual_directory_mtime.duration_since(expected_directory_mtime)
+    } else {
+        expected_directory_mtime.duration_since(actual_directory_mtime)
+    }
+    .expect("time difference");
+    assert!(
+        difference < Duration::from_secs(2),
+        "7z directory mtime difference: {difference:?}"
+    );
 }
 
 #[test]

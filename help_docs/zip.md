@@ -29,7 +29,7 @@ The archive format is detected from content, not from the filename. For `create`
 - The destination directory must already exist. Default behavior never replaces an existing regular file or directory conflict; use `--overwrite` only when you mean it.
 - ZIP entry names are validated before any output is committed. Absolute paths, `..`, backslash-separated names, NUL/control/Windows-reserved names, duplicate entry paths, symbolic-link entries, and special-file entries are rejected.
 - Every regular file is decompressed into an exclusive temporary file, checked against the declared size and CRC-32, then committed atomically. A checksum, size, truncation, cancellation, or write failure removes that temporary file and does not publish the destination.
-- Extracted files receive safe permissions (owner read/write plus stored executable bits on Unix) and their stored modification time. Directory modification times and group/world permission bits are not restored yet.
+- Extracted files receive safe permissions (owner read/write plus stored executable bits on Unix) and their stored modification time. Directory modification times are restored after all entries are extracted; directory group/world permission bits are not restored yet.
 - Integrity is not authenticity: CRC-32 detects accidental corruption and some malformed data, not deliberate tampering. ZIP signing and encryption are not supported.
 
 ## Legacy filename encodings

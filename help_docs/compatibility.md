@@ -1,0 +1,60 @@
+# Format and Metadata Compatibility Matrix
+
+RNarchive v0.1.0 is an early preview for the four x86 targets. The followings
+tables summarize the implemented CLI surface; format-specific details remain in
+the linked guides.
+
+## Commands by format
+
+| Format | create | extract | list | info | test | Creation defaults and boundaries |
+| --- | --- | --- | --- | --- | --- | --- |
+| ZIP | yes | yes | yes | yes | yes | Store/Deflate, default level 6, ZIP64; optional read-only legacy name encoding. See [ZIP usage](zip.md). |
+| 7z | yes | yes | yes | yes | yes | Non-solid LZMA2 level 6, fixed 16 MiB dictionary; level 0 is COPY; no filters or header encryption. See [7z usage](sevenz.md). |
+| tar | yes | yes | yes | yes | yes | No compression level; ustar with a bounded PAX subset and GNU long names. See [tar and gzip usage](tar-gzip.md). |
+| tar.gz | yes | yes | yes | yes | yes | gzip level 6 default, fixed header fields. |
+| tar.bz2 | yes | yes | yes | yes | yes | bzip2 block level 9 default, 0 maps to 1; concatenated streams read. See [tar.bz2 usage](tar-bz2.md). |
+| tar.xz | yes | yes | yes | yes | yes | LZMA2 preset 6/CRC64 default; read check types and filter chains as documented. See [tar.xz usage](tar-xz.md). |
+
+Formats are detected from content; creation infers the extension unless `-t` is
+explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
+`unsupported-feature` and has no backend.
+
+## Read methods and rejected features
+
+| Format | Accepted read methods | Explicitly rejected |
+| --- | --- | --- |
+| ZIP | Store, Deflate; ZIP64 | encryption, unsupported methods, links/special entries, unsafe names, unknown extra fields per profile |
+| 7z | COPY, LZMA, LZMA2; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only | AES/header encryption, Swap/BZip2/PPMd/Deflate and other unlisted methods, links/special attributes, unsafe/duplicate paths |
+| tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, links/special entries, sparse tar, unknown methods/filters, unsafe paths |
+
+Non-encrypted solid 7z archives and filter chains are read; solid creation and
+filter-based 7z creation are not implemented. Multi-volume and SFX/self-extracting
+layouts are not supported; SFX content is rejected rather than unwrapped.
+
+## Metadata behavior
+
+| Metadata | Creation | Extraction |
+| --- | --- | --- |
+| Regular-file mtime | retained, with format precision; `--reproducible` fixes timestamps for ZIP/7z/tar-family creation | restored where representable |
+| Regular-file executable bits | stored as the profile's safe mode | restored as owner read/write plus stored executable bits on Unix |
+| Directory mtime | retained where the format supports it | restored after all entries are extracted |
+| Directory/group/other permissions | not retained beyond the safe create mode | not restored; adapters use the safe permission policy |
+| Ownership, ACLs, extended attributes, setuid/setgid/sticky | stripped | not restored |
+
+7z hard-link metadata is not exposed by the selected backend: archive entries
+cannot be distinguished as hard links and are materialized as independent
+regular files (host hard links are never created). Source hard links detectable
+on Unix or Windows are rejected at collection time.
+
+Whole-archive `fsync`/transactional rollback is not promised. A failure after
+some files committed leaves those files in place and reports an incomplete
+extraction; use a fresh destination when extracting as a backup.
+
+## Cancellation and failure
+
+The CLI installs a Ctrl+C handler and maps it to a cooperative cancellation
+token. Long-running archive operations stop at safe boundaries (between entries
+or stream chunks) and report `interrupted`; uncommitted temporary files are
+cleaned up, while files already committed remain and are reported as an
+incomplete extraction. A forced process termination can still bypass cleanup and
+may leave a temporary file or partial destination tree.

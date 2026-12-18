@@ -12,6 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use rnarchive_io::{IoError, IoErrorKind, SafePath, TargetDir};
 
@@ -318,4 +319,40 @@ fn unix_raw_byte_names_round_trip_through_destination() {
         fs::read(root.path().join(&raw_name)).expect("read raw file"),
         b"raw"
     );
+}
+
+#[test]
+/// Existing destination directories can receive a deferred modification time
+/// through a no-follow directory handle; missing directories are not created.
+fn directory_modified_time_is_set_without_creating_paths() {
+    let root = TempDir::new();
+    let target = TargetDir::open(root.path()).expect("open target root");
+    let directory = safe("nested/dir");
+    target
+        .create_dir_all(&directory)
+        .expect("create nested destination directory");
+    let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    target
+        .set_dir_modified_time(&directory, expected)
+        .expect("set directory mtime");
+    let actual = fs::metadata(root.path().join("nested").join("dir"))
+        .expect("stat directory")
+        .modified()
+        .expect("read directory mtime");
+    let difference = if actual >= expected {
+        actual.duration_since(expected)
+    } else {
+        expected.duration_since(actual)
+    }
+    .expect("time difference");
+    assert!(
+        difference < Duration::from_secs(2),
+        "mtime difference: {difference:?}"
+    );
+
+    let missing = target
+        .set_dir_modified_time(&safe("missing/dir"), expected)
+        .expect_err("missing directory must not be created");
+    let _ = missing;
+    assert!(!root.path().join("missing").exists());
 }

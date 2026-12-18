@@ -657,6 +657,42 @@ fn unix_extraction_restores_executable_bits_and_mtime() {
 }
 
 #[test]
+/// Directory mtime is restored after child entries, so creating a child file
+/// cannot overwrite the archived directory timestamp.
+fn directory_mtime_is_restored_after_children() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let mut directory = Entry::dir("dir");
+    directory.mtime = 1_600_000_000;
+    let mut child = Entry::new("dir/file.txt", b"child");
+    child.mtime = 1_700_000_000;
+    let temp = TempDir::new();
+    let target = TargetDir::open(temp.path()).expect("open destination");
+    extract_tar(
+        Cursor::new(build_tar(&[directory, child])),
+        &target,
+        false,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract");
+    assert_eq!(
+        fs::metadata(temp.path().join("dir"))
+            .expect("stat directory")
+            .modified()
+            .expect("directory mtime"),
+        UNIX_EPOCH + Duration::from_secs(1_600_000_000)
+    );
+    assert_eq!(
+        fs::metadata(temp.path().join("dir").join("file.txt"))
+            .expect("stat child")
+            .modified()
+            .expect("child mtime"),
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    );
+}
+
+#[test]
 /// Bzip2 concatenated streams decode as one tar stream; corrupt, truncated
 /// and trailing-byte inputs fail with the stable corruption code.
 fn bzip2_multistream_crc_truncation_and_trailing_rules() {
