@@ -7,15 +7,15 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
-use cap_std::ambient_authority;
-use cap_std::fs::{Dir, Metadata, OpenOptions};
-use rnarchive::{ErrorCode, RnError};
-
+use crate::IoError;
+use crate::IoErrorKind;
 use crate::io_error;
 use crate::path::SafePath;
 use crate::pending::PendingFile;
 use crate::policy_error;
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, Metadata, OpenOptions};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_ATTEMPTS: u32 = 64;
@@ -32,7 +32,7 @@ pub struct TargetDir {
 
 impl TargetDir {
     /// Opens an existing directory as the confined destination root.
-    pub fn open(root: impl AsRef<Path>) -> Result<Self, RnError> {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, IoError> {
         let dir = Dir::open_ambient_dir(root.as_ref(), ambient_authority())
             .map_err(|error| io_error("failed to open destination root", error))?;
         Ok(Self { root: dir })
@@ -42,7 +42,7 @@ impl TargetDir {
     ///
     /// Existing directories are accepted. A symlink/reparse point, file, or
     /// other non-directory in any component is rejected.
-    pub fn create_dir_all(&self, path: &SafePath) -> Result<(), RnError> {
+    pub fn create_dir_all(&self, path: &SafePath) -> Result<(), IoError> {
         let mut current = self
             .root
             .try_clone()
@@ -60,7 +60,7 @@ impl TargetDir {
     /// points and non-regular destinations are rejected even when `overwrite`
     /// is true. The returned [`PendingFile`] must be committed explicitly;
     /// dropping it without committing removes the temporary file.
-    pub fn create_file(&self, path: &SafePath, overwrite: bool) -> Result<PendingFile, RnError> {
+    pub fn create_file(&self, path: &SafePath, overwrite: bool) -> Result<PendingFile, IoError> {
         let components = path.raw_components();
         let (file_name, parent_components) = components
             .split_last()
@@ -101,14 +101,14 @@ impl TargetDir {
             }
         }
 
-        Err(RnError::new(
-            ErrorCode::IoError,
+        Err(IoError::new(
+            IoErrorKind::Io,
             "failed to allocate a unique temporary file name",
         ))
     }
 }
 
-fn open_exclusive_temp(parent: &Dir, name: &OsStr) -> io::Result<cap_std::fs::File> {
+fn open_exclusive_temp(parent: &Dir, name: &OsStr) -> io::Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -116,10 +116,12 @@ fn open_exclusive_temp(parent: &Dir, name: &OsStr) -> io::Result<cap_std::fs::Fi
         use cap_std::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    parent.open_with(name, &options)
+    parent
+        .open_with(name, &options)
+        .map(cap_std::fs::File::into_std)
 }
 
-fn open_or_create_child_dir(parent: &Dir, name: &OsStr) -> Result<Dir, RnError> {
+fn open_or_create_child_dir(parent: &Dir, name: &OsStr) -> Result<Dir, IoError> {
     match parent.symlink_metadata(name) {
         Ok(metadata) => {
             check_existing_dir(&metadata)?;
@@ -149,7 +151,7 @@ fn open_or_create_child_dir(parent: &Dir, name: &OsStr) -> Result<Dir, RnError> 
         .map_err(|error| io_error("failed to open destination directory", error))
 }
 
-fn check_existing_dir(metadata: &Metadata) -> Result<(), RnError> {
+fn check_existing_dir(metadata: &Metadata) -> Result<(), IoError> {
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
         return Err(policy_error(
@@ -157,8 +159,8 @@ fn check_existing_dir(metadata: &Metadata) -> Result<(), RnError> {
         ));
     }
     if !file_type.is_dir() {
-        return Err(RnError::new(
-            ErrorCode::AlreadyExists,
+        return Err(IoError::new(
+            IoErrorKind::AlreadyExists,
             "a destination path component exists but is not a directory",
         ));
     }
@@ -175,7 +177,7 @@ fn open_dir_no_follow(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
     Dir::reopen_dir(&file)
 }
 
-fn check_file_destination(parent: &Dir, name: &OsStr, overwrite: bool) -> Result<(), RnError> {
+fn check_file_destination(parent: &Dir, name: &OsStr, overwrite: bool) -> Result<(), IoError> {
     match parent.symlink_metadata(name) {
         Ok(metadata) => {
             let file_type = metadata.file_type();
@@ -185,8 +187,8 @@ fn check_file_destination(parent: &Dir, name: &OsStr, overwrite: bool) -> Result
                 ));
             }
             if file_type.is_dir() {
-                return Err(RnError::new(
-                    ErrorCode::AlreadyExists,
+                return Err(IoError::new(
+                    IoErrorKind::AlreadyExists,
                     "destination file path already exists as a directory",
                 ));
             }
@@ -196,8 +198,8 @@ fn check_file_destination(parent: &Dir, name: &OsStr, overwrite: bool) -> Result
                 ));
             }
             if !overwrite {
-                return Err(RnError::new(
-                    ErrorCode::AlreadyExists,
+                return Err(IoError::new(
+                    IoErrorKind::AlreadyExists,
                     "destination file already exists",
                 ));
             }

@@ -6,8 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use rnarchive::RnError;
-
+use crate::IoError;
 use crate::policy_error;
 
 /// A validated relative path that is safe to place under a destination root.
@@ -23,7 +22,7 @@ pub struct SafePath {
 
 impl SafePath {
     /// Validates and normalizes an archive-provided relative path for this host.
-    pub fn parse(path: impl AsRef<Path>) -> Result<Self, RnError> {
+    pub fn parse(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let mut components = Vec::new();
         for component in path.as_ref().components() {
             match component {
@@ -90,7 +89,7 @@ impl AsRef<Path> for SafePath {
 }
 
 #[cfg(unix)]
-fn validate_platform_component(component: &OsStr) -> Result<(), RnError> {
+fn validate_platform_component(component: &OsStr) -> Result<(), IoError> {
     use std::os::unix::ffi::OsStrExt;
     if component.as_bytes().contains(&0) {
         Err(policy_error("NUL bytes are not allowed in entry paths"))
@@ -100,12 +99,12 @@ fn validate_platform_component(component: &OsStr) -> Result<(), RnError> {
 }
 
 #[cfg(windows)]
-fn validate_platform_component(component: &OsStr) -> Result<(), RnError> {
+fn validate_platform_component(component: &OsStr) -> Result<(), IoError> {
     validate_windows_component(component)
 }
 
 #[cfg(any(windows, test))]
-fn validate_windows_component(component: &OsStr) -> Result<(), RnError> {
+fn validate_windows_component(component: &OsStr) -> Result<(), IoError> {
     let Some(text) = component.to_str() else {
         return Err(policy_error(
             "Windows path components must be valid Unicode",
@@ -200,7 +199,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let invalid = std::ffi::OsString::from_vec(b"a/b\0c".to_vec());
         let error = SafePath::parse(invalid).expect_err("NUL must be rejected");
-        assert_eq!(error.code(), rnarchive::ErrorCode::PolicyDenied);
+        assert_eq!(error.kind(), crate::IoErrorKind::PolicyDenied);
     }
 
     #[cfg(unix)]

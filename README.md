@@ -6,23 +6,26 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 32-bit and 64-bit x86 systems on Windows and Linux, uses NASM for selected x86 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early foundation.** There is no usable archive functionality yet. The binary currently provides only the CLI grammar (`--help`, `--version`, and argument validation); archive subcommands return an `unsupported-feature` error. Do not use this repository to process important archives.
+> **Status: early preview.** ZIP Store/Deflate support is now available through the CLI on Windows and Linux x86. Other planned formats (7z, tar, RAR) still return `unsupported-feature`. This is pre-release software; do not rely on it as a backup tool yet.
 
-## Planned v0.1.0 scope
+## Current and planned v0.1.0 scope
 
-The following capabilities are planned, not implemented:
+**Available now (early ZIP slice):**
 
-- create, extract, list, inspect, and test ZIP, 7z, tar, tar.gz, tar.bz2, and tar.xz archives within a documented compatibility profile;
+- create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names, CRC-32 verification, and safe file commits. See [ZIP usage](help_docs/zip.md) for the exact limits.
+
+**Planned, not yet implemented:**
+
+- 7z, tar, tar.gz, tar.bz2, and tar.xz support within a documented compatibility profile;
 - read and extract RAR4/RAR5 single-volume, unencrypted archives through a separately installed official UnRAR process (never bundled or linked);
-- safe-by-default extraction and creation: no silent overwrite, rejected path escapes and links, bounded memory, and per-file atomic commits;
 - a reusable synchronous core library with a thin CLI, and a clear extension path for additional compression algorithms.
 
 Encryption, split/multi-volume archives, in-place archive modification, and RAR creation are outside the v0.1.0 scope.
 
 ## Repository layout
 
-- `crates/rnarchive` — reusable core library and planned archive/codec orchestration;
-- `crates/rnarchive-io` — planned platform boundary for safe destination writes;
+- `crates/rnarchive` — reusable core library with ZIP format handling and archive orchestration;
+- `crates/rnarchive-io` — confined platform boundary for path validation and safe destination writes;
 - `crates/rnarchive-kernels` — Rust reference kernels and future x86 NASM backends;
 - `crates/rnarchive-cli` — thin CLI producing the `rnarchive` binary;
 - `help_docs/` — public documentation index and guides;
@@ -37,7 +40,18 @@ cargo test --workspace --locked
 cargo run -p rnarchive-cli --locked -- --version
 ```
 
-The version command currently prints `rnarchive 0.1.0`. The dependency policy is in `deny.toml`. A Debian 12.10 development image is defined in `docker/debian-12.10.Dockerfile`.
+Example ZIP session (the destination directory must already exist):
+
+```sh
+cd path/to/work
+rnarchive create -o ../bundle.zip ./directory
+rnarchive list ../bundle.zip
+rnarchive test ../bundle.zip
+mkdir ../extracted
+rnarchive extract -C ../extracted ../bundle.zip
+```
+
+The version command prints `rnarchive 0.1.0`. The dependency policy is in `deny.toml`. A Debian 12.10 development image is defined in `docker/debian-12.10.Dockerfile`.
 
 ## Documentation
 
@@ -57,7 +71,7 @@ RNarchive is built with and learns from the following open-source projects. They
 
 - [Rust](https://www.rust-lang.org/) — implementation language and toolchain;
 - [NASM](https://www.nasm.us/) — x86/x86-64 assembler for planned optimized kernels;
-- the Rust compression ecosystem planned for v0.1.0, including `zip`, `tar`, `flate2`/`zlib-rs`, `bzip2`/`libbz2-rs-sys`, `lzma-rust2`, `sevenz-rust2`, and `clap`;
+- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), and `clap`; future codec candidates are recorded in the project design notes;
 - the developers of the ZIP, 7z, tar, gzip, bzip2, xz, and RAR ecosystems whose formats and reference tools make interoperability testing possible.
 
 Official UnRAR, when chosen by a user, is a separate program installed and licensed independently. It is not part of this repository or its releases.

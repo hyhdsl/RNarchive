@@ -4,12 +4,13 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, Write};
-
-use cap_std::fs::{Dir, File};
-use rnarchive::{ErrorCode, RnError};
+use std::fs::{File, FileTimes, Permissions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::time::SystemTime;
 
 use crate::io_error;
+use crate::{IoError, IoErrorKind};
+use cap_std::fs::Dir;
 
 /// A temporary file that becomes visible at its destination only on commit.
 ///
@@ -58,10 +59,11 @@ impl PendingFile {
     /// Returns `already-exists` if a no-overwrite destination raced into
     /// existence, or `io-error` for a failed flush/link/rename. On error the
     /// temporary file is cleaned up by `Drop`.
-    pub fn commit(mut self) -> Result<(), RnError> {
-        let mut file = self.file.take().ok_or_else(|| {
-            RnError::new(ErrorCode::InternalError, "temporary file is unavailable")
-        })?;
+    pub fn commit(mut self) -> Result<(), IoError> {
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| IoError::new(IoErrorKind::Io, "temporary file is unavailable"))?;
         file.flush()
             .map_err(|error| io_error("failed to flush temporary file", error))?;
         drop(file);
@@ -84,11 +86,42 @@ impl PendingFile {
     }
 
     /// Removes the temporary file without publishing the destination.
-    pub fn abort(mut self) -> Result<(), RnError> {
+    pub fn abort(mut self) -> Result<(), IoError> {
         self.file.take();
         let result = self.parent.remove_file(&self.temp_name);
         self.finished = true;
         result.map_err(|error| io_error("failed to remove temporary file", error))
+    }
+
+    /// Applies permissions to the temporary file before it is published.
+    ///
+    /// The permissions stay attached to the file across the hard-link or
+    /// rename commit. Callers must not include setuid/setgid bits.
+    pub fn set_permissions(&self, permissions: Permissions) -> Result<(), IoError> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| IoError::new(IoErrorKind::Io, "temporary file is closed"))?
+            .set_permissions(permissions)
+            .map_err(|error| io_error("failed to set temporary file permissions", error))
+    }
+
+    /// Sets the modification time of the temporary file before publication.
+    pub fn set_modified_time(&self, modified: SystemTime) -> Result<(), IoError> {
+        let times = FileTimes::new().set_modified(modified);
+        self.file
+            .as_ref()
+            .ok_or_else(|| IoError::new(IoErrorKind::Io, "temporary file is closed"))?
+            .set_times(times)
+            .map_err(|error| io_error("failed to set temporary file time", error))
+    }
+
+    /// Truncates the temporary file while it is still uncommitted.
+    pub fn truncate(&mut self, length: u64) -> Result<(), IoError> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| IoError::new(IoErrorKind::Io, "temporary file is closed"))?
+            .set_len(length)
+            .map_err(|error| io_error("failed to truncate temporary file", error))
     }
 }
 
@@ -105,6 +138,15 @@ impl Write for PendingFile {
             .as_mut()
             .ok_or_else(|| io::Error::other("temporary file is closed"))?
             .flush()
+    }
+}
+
+impl Seek for PendingFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("temporary file is closed"))?
+            .seek(position)
     }
 }
 

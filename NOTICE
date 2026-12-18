@@ -4,13 +4,22 @@ Copyright (C) 2026 RNarchive contributors
 RNarchive is licensed under the GNU General Public License, version 3 or
 any later version (GPL-3.0-or-later). The full license text is in LICENSE.
 
-Third-party components
-======================
+Third-party Rust dependencies
+=============================
 
-This bootstrap repository does not bundle third-party source code or binary
-components. Third-party Rust dependencies, test assets, and any other
-distributed components will be recorded here with their copyright and license
-information when they are added.
+The project uses open-source Rust crates recorded in Cargo.toml and Cargo.lock,
+including cap-std, cap-fs-ext, flate2, zlib-rs, clap, and their transitive
+dependencies. Each crate remains under its own copyright and license; see the
+crate metadata and license files distributed with those packages.
+
+Direct dependencies currently use permissive licenses compatible with
+GPL-3.0-or-later, including MIT, Apache-2.0, Zlib, Unicode-3.0, and
+Apache-2.0 WITH LLVM-exception. The cargo-deny allowlist in deny.toml records
+the reviewed license identifiers.
+
+The project repository does not vendor third-party source code. Binary release
+packaging must include all notices and license texts required by the included
+dependencies.
 
 The Rust toolchain and NASM assembler used to build the project are separate
 development tools and are not distributed in this repository.

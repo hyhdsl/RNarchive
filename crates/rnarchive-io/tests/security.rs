@@ -6,8 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rnarchive::{CancelToken, ErrorCode, RnError};
-use rnarchive_io::{SafePath, TargetDir};
+use rnarchive_io::{IoError, IoErrorKind, SafePath, TargetDir};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -87,7 +86,7 @@ fn existing_destination_requires_explicit_overwrite() {
         Ok(_) => panic!("existing destination must be rejected"),
         Err(error) => error,
     };
-    assert_eq!(error.code(), ErrorCode::AlreadyExists);
+    assert_eq!(error.kind(), IoErrorKind::AlreadyExists);
     assert_eq!(
         fs::read(root.path().join("existing.txt")).expect("read original"),
         b"original"
@@ -131,37 +130,22 @@ fn dropped_and_aborted_writes_never_publish_destination() {
 }
 
 #[test]
-fn cancelled_or_failed_verification_does_not_commit() {
+fn failed_verification_does_not_commit() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
-    let token = CancelToken::new();
     let mut pending = target
-        .create_file(&safe("cancelled.bin"), false)
-        .expect("create pending file");
-    pending.write_all(b"payload").expect("write payload");
-    token.cancel();
-    if let Err(error) = token.check() {
-        assert_eq!(error.code(), ErrorCode::Interrupted);
-        pending.abort().expect("abort after cancellation");
-    }
-    assert!(!root.path().join("cancelled.bin").exists());
-    assert!(temp_names(root.path()).is_empty());
-
-    let mut pending = target
-        .create_file(&safe("corrupt.bin"), false)
+        .create_file(&safe("unverified.bin"), false)
         .expect("create pending file");
     pending
         .write_all(b"damaged payload")
         .expect("write payload");
-    let verification: Result<(), RnError> = Err(RnError::new(
-        ErrorCode::ChecksumMismatch,
-        "test checksum mismatch",
-    ));
+    let verification: Result<(), IoError> =
+        Err(IoError::new(IoErrorKind::Io, "test verification failed"));
     if let Err(error) = verification {
-        assert_eq!(error.code(), ErrorCode::ChecksumMismatch);
+        assert_eq!(error.kind(), IoErrorKind::Io);
         pending.abort().expect("abort after failed verification");
     }
-    assert!(!root.path().join("corrupt.bin").exists());
+    assert!(!root.path().join("unverified.bin").exists());
     assert!(temp_names(root.path()).is_empty());
 }
 
@@ -179,7 +163,7 @@ fn racing_no_overwrite_commit_never_replaces_the_winner() {
     second.write_all(b"loser").expect("write second payload");
     first.commit().expect("first commit should succeed");
     let error = second.commit().expect_err("second commit must fail");
-    assert_eq!(error.code(), ErrorCode::AlreadyExists);
+    assert_eq!(error.kind(), IoErrorKind::AlreadyExists);
     assert_eq!(
         fs::read(root.path().join("race.txt")).expect("read winner"),
         b"winner"
@@ -195,7 +179,7 @@ fn file_and_directory_conflicts_are_rejected() {
     let error = target
         .create_dir_all(&safe("blocking/child"))
         .expect_err("a file cannot be used as a parent directory");
-    assert_eq!(error.code(), ErrorCode::AlreadyExists);
+    assert_eq!(error.kind(), IoErrorKind::AlreadyExists);
     assert!(!root.path().join("blocking/child").exists());
 
     fs::create_dir(root.path().join("occupied")).expect("seed directory");
@@ -203,7 +187,7 @@ fn file_and_directory_conflicts_are_rejected() {
         Ok(_) => panic!("a directory cannot be replaced by a file"),
         Err(error) => error,
     };
-    assert_eq!(error.code(), ErrorCode::AlreadyExists);
+    assert_eq!(error.kind(), IoErrorKind::AlreadyExists);
     assert!(root.path().join("occupied").is_dir());
     assert!(temp_names(root.path()).is_empty());
 }
@@ -235,13 +219,13 @@ fn symlink_path_components_and_destinations_are_rejected() {
     let error = target
         .create_file(&safe("link/escaped.txt"), false)
         .expect_err("symlinked parent must be rejected");
-    assert_eq!(error.code(), ErrorCode::PolicyDenied);
+    assert_eq!(error.kind(), IoErrorKind::PolicyDenied);
     assert!(!outside.path().join("escaped.txt").exists());
 
     let error = target
         .create_dir_all(&safe("link/inner"))
         .expect_err("symlinked parent directory must be rejected");
-    assert_eq!(error.code(), ErrorCode::PolicyDenied);
+    assert_eq!(error.kind(), IoErrorKind::PolicyDenied);
     assert!(!outside.path().join("target/inner").exists());
 
     if create_file_link(
@@ -254,7 +238,7 @@ fn symlink_path_components_and_destinations_are_rejected() {
             Ok(_) => panic!("symlink destination must be rejected even with overwrite"),
             Err(error) => error,
         };
-        assert_eq!(error.code(), ErrorCode::PolicyDenied);
+        assert_eq!(error.kind(), IoErrorKind::PolicyDenied);
         assert_eq!(
             fs::read(outside.path().join("secret.txt")).expect("read outside file"),
             b"do not touch"
