@@ -12,7 +12,7 @@ RNarchive is an in-progress Rust project for creating, extracting, and inspectin
 
 **Available now (early ZIP and tar-family slices):**
 
-- create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names, CRC-32 verification, and safe file commits. See [ZIP usage](help_docs/zip.md) for the exact limits.
+- create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names (and an explicit legacy-name encoding option for unmarked ZIPs), CRC-32 verification, and safe file commits. See [ZIP usage](help_docs/zip.md) for the exact limits.
 - create, extract, list, inspect, and test raw tar and tar.gz archives using ustar, a bounded PAX subset, and GNU long names; gzip defaults to level 6 with fixed headers. See [tar and gzip usage](help_docs/tar-gzip.md) for the exact limits.
 - create, extract, list, inspect, and test tar.bz2 and tar.xz archives. bzip2 defaults to block level 9 and supports concatenated streams; XZ defaults to LZMA2 preset 6 with CRC64. See [tar.bz2 usage](help_docs/tar-bz2.md) and [tar.xz usage](help_docs/tar-xz.md) for levels, checks, filters and memory limits.
 
@@ -88,7 +88,7 @@ RNarchive is built with and learns from the following open-source projects. They
 
 - [Rust](https://www.rust-lang.org/) — implementation language and toolchain;
 - [NASM](https://www.nasm.us/) — x86/x86-64 assembler for planned optimized kernels;
-- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), `bzip2` (with `libbz2-rs-sys`), `lzma-rust2` (with `sha2`), and `clap`; future codec candidates are recorded in the project design notes;
+- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), `bzip2` (with `libbz2-rs-sys`), `lzma-rust2` (with `sha2`), `encoding_rs`, and `clap`; future codec candidates are recorded in the project design notes;
 - the developers of the ZIP, 7z, tar, gzip, bzip2, xz, and RAR ecosystems whose formats and reference tools make interoperability testing possible.
 
 RAR support is deferred out of v0.1.0. If RAR is reconsidered in a future version, any official UnRAR would remain a separate program installed and licensed independently; it is not part of this repository or its releases.

@@ -1,15 +1,15 @@
 # ZIP Usage and Limits
 
-RNarchive currently supports ZIP archives only. This is an early preview slice, not a complete archive manager.
+RNarchive supports ZIP archives alongside the tar family. This is an early preview slice, not a complete archive manager.
 
 ## Commands
 
 ```sh
 rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--reproducible] [--overwrite] <inputs...>
-rnarchive extract [-C destination] [--overwrite] <archive.zip>
-rnarchive list <archive.zip>
-rnarchive info <archive.zip>
-rnarchive test <archive.zip>
+rnarchive extract [-C destination] [--overwrite] [--zip-name-encoding <encoding>] <archive.zip>
+rnarchive list [--zip-name-encoding <encoding>] <archive.zip>
+rnarchive info [--zip-name-encoding <encoding>] <archive.zip>
+rnarchive test [--zip-name-encoding <encoding>] <archive.zip>
 ```
 
 The archive format is detected from content, not from the filename. For `create`, the format is taken from `--format`, or inferred from `.zip` when omitted. Input paths must be relative to the current directory and must not contain `..`. The output parent directory must exist, and the output archive must not be inside an input directory or overwrite an input file.
@@ -32,10 +32,52 @@ The archive format is detected from content, not from the filename. For `create`
 - Extracted files receive safe permissions (owner read/write plus stored executable bits on Unix) and their stored modification time. Directory modification times and group/world permission bits are not restored yet.
 - Integrity is not authenticity: CRC-32 detects accidental corruption and some malformed data, not deliberate tampering. ZIP signing and encryption are not supported.
 
+## Legacy filename encodings
+
+ZIP names with the UTF-8 flag (general-purpose bit 11) are always decoded as
+strict UTF-8. For names **without** that flag, the default remains the fixed
+CP437 table. If an archive was produced by an older tool using another legacy
+encoding, pass an explicit override:
+
+```sh
+rnarchive list --zip-name-encoding gbk legacy.zip
+rnarchive extract --zip-name-encoding gb18030 legacy.zip
+```
+
+Accepted encodings are:
+
+```text
+cp437
+utf-8
+gb18030
+gbk
+big5
+shift_jis
+euc-kr
+windows-1252
+```
+
+- The option is read-only and valid only for ZIP commands (`list`, `info`,
+  `test`, `extract`); using it on a tar-family archive or with an unknown
+  encoding is a usage error. Unsupported formats (7z/RAR) still report
+  `unsupported-feature` before the option is considered.
+- It affects only the interpretation of entry names. File contents are
+  decompressed as raw bytes and are never transcoded.
+- `utf-8` is useful for an unmarked ZIP that actually contains UTF-8 names;
+  decoding is strict, so malformed bytes fail with `corrupt-data` rather than
+  being replaced or guessed.
+- The option never overrides a set UTF-8 flag. A ZIP Unicode Path extra field
+  without the UTF-8 flag is still rejected as unsupported.
+- After decoding, the usual path-safety rules apply again: absolute paths,
+  `..`, backslashes, NUL/control characters, Windows-reserved names, duplicate
+  normalized paths and limits are checked on the decoded names.
+- No automatic encoding detection is performed. The tar name-encoding option
+  is not part of this ZIP-only feature yet.
+
 ## Accepted and rejected ZIP features
 
 - Accepted methods: Store (0) and Deflate (8), including streamed Deflate written with data descriptors.
-- Accepted features: ZIP64, UTF-8 names, legacy CP437 names without the UTF-8 flag, regular files, directories, arbitrary comments.
+- Accepted features: ZIP64, UTF-8 names, legacy CP437 names without the UTF-8 flag (or an explicit whitelisted legacy encoding), regular files, directories, arbitrary comments.
 - Rejected with an explicit error: encryption/strong-encryption flags and extra fields, multi-disk archives, SFX/prefixed archives (non-zero ZIP start offset), Deflate64 and all other methods, unknown security/patching flags, local/central-header conflicts, overlapping or out-of-range data, link/special entries, and duplicate or unsafe entry paths.
 - Not supported in this slice: splitting archives, modifying existing archives in place, streaming an archive from standard input or to standard output, and formats other than ZIP.
 

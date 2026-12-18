@@ -19,7 +19,10 @@ use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarEntry, TarStreamFormat, create_tar_file, extract_tar_file,
     list_tar_file, test_tar_file,
 };
-use rnarchive::archive::zip::{ZipArchive, ZipCreateOptions, create_zip_file, extract_zip_file};
+use rnarchive::archive::zip::{
+    ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file,
+    extract_zip_file_with_options,
+};
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 use crate::cli::{Command, CreateArgs, ExtractArgs, Format, ReadArgs};
@@ -196,12 +199,23 @@ fn create(args: CreateArgs) -> Result<(), RnError> {
 /// opens it as a capability root. `--overwrite` is passed through so the
 /// adapters can keep the default no-replace policy. `--unrar` is currently
 /// unused because RAR is deferred out of v0.1.0 and has no backend.
+/// `--zip-name-encoding` is passed to the ZIP reader and rejected for
+/// non-ZIP inputs.
 fn extract(args: ExtractArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
+    validate_zip_name_encoding(format, args.zip_name_encoding)?;
     match format {
         ReadFormat::Zip => {
-            extract_zip_file(&args.archive, &args.directory, args.overwrite, &limits)?;
+            extract_zip_file_with_options(
+                &args.archive,
+                &args.directory,
+                args.overwrite,
+                &ZipReadOptions {
+                    name_encoding: args.zip_name_encoding,
+                },
+                &limits,
+            )?;
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             extract_tar_file(
@@ -227,9 +241,10 @@ fn extract(args: ExtractArgs) -> Result<(), RnError> {
 fn list(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
+    validate_zip_name_encoding(format, args.zip_name_encoding)?;
     match format {
         ReadFormat::Zip => {
-            let archive = open_zip(&args.archive)?;
+            let archive = open_zip(&args.archive, args.zip_name_encoding)?;
             print_list_header();
             for entry in archive.entries() {
                 let modified = entry
@@ -268,9 +283,10 @@ fn list(args: ReadArgs) -> Result<(), RnError> {
 fn info(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
+    validate_zip_name_encoding(format, args.zip_name_encoding)?;
     match format {
         ReadFormat::Zip => {
-            let archive = open_zip(&args.archive)?;
+            let archive = open_zip(&args.archive, args.zip_name_encoding)?;
             let info = archive.info();
             println!("Format: ZIP");
             println!("Entries: {}", info.entries);
@@ -319,9 +335,10 @@ fn info(args: ReadArgs) -> Result<(), RnError> {
 fn test(args: ReadArgs) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
+    validate_zip_name_encoding(format, args.zip_name_encoding)?;
     match format {
         ReadFormat::Zip => {
-            let mut archive = open_zip(&args.archive)?;
+            let mut archive = open_zip(&args.archive, args.zip_name_encoding)?;
             let cancel = CancelToken::new();
             let summary = archive.test(&cancel)?;
             println!(
@@ -379,19 +396,39 @@ fn print_tar_list_row(entry: &TarEntry) {
     print_list_row(entry.size(), &modified, entry.kind(), &entry.display_name());
 }
 
+/// Rejects `--zip-name-encoding` when the detected archive is not ZIP.
+///
+/// The option is ZIP-specific by ADR-0005; silently ignoring it for tar/7z
+/// would make the user believe an encoding was applied when it was not.
+fn validate_zip_name_encoding(
+    format: ReadFormat,
+    name_encoding: Option<ZipNameEncoding>,
+) -> Result<(), RnError> {
+    if name_encoding.is_some() && !matches!(format, ReadFormat::Zip) {
+        return Err(RnError::usage(
+            "--zip-name-encoding is only valid for ZIP archives",
+        ));
+    }
+    Ok(())
+}
+
 /// Opens a file as a ZIP archive with the default v0.1.0 limits.
 ///
 /// Called only after [`detect_read_format`] has selected ZIP. File-open
 /// failures are reported as `io-error` with the path; malformed structures are
-/// classified by `ZipArchive::open` itself.
-fn open_zip(path: &Path) -> Result<ZipArchive<File>, RnError> {
+/// classified by `ZipArchive::open_with_options` itself. The optional name
+/// encoding is passed through; `None` keeps CP437 fallback.
+fn open_zip(
+    path: &Path,
+    name_encoding: Option<ZipNameEncoding>,
+) -> Result<ZipArchive<File>, RnError> {
     let file = File::open(path).map_err(|error| {
         RnError::new(
             ErrorCode::IoError,
             format!("failed to open archive '{}': {error}", path.display()),
         )
     })?;
-    ZipArchive::open(file, &Limits::default())
+    ZipArchive::open_with_options(file, &ZipReadOptions { name_encoding }, &Limits::default())
 }
 
 /// Classifies an archive by its first eight bytes.

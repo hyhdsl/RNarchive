@@ -12,7 +12,9 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rnarchive::archive::zip::{ZipArchive, extract_zip_file};
+use rnarchive::archive::zip::{
+    ZipArchive, ZipNameEncoding, ZipReadOptions, extract_zip_file, extract_zip_file_with_options,
+};
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits};
 use rnarchive_io::TargetDir;
 use rnarchive_kernels::crc32;
@@ -207,6 +209,71 @@ fn cp437_names_decode_when_utf8_flag_is_absent() {
     let built = build_zip(&[entry]);
     let archive = open(built.bytes).expect("CP437 ZIP");
     assert_eq!(archive.entries()[0].display_name(), "é.txt");
+}
+
+#[test]
+/// An explicit legacy encoding decodes unmarked GBK names, while the default
+/// remains CP437 and extraction uses the decoded safe path.
+fn explicit_legacy_name_encoding_decodes_gbk_and_extracts() {
+    // "中文.txt" in GBK/GB18030 bytes, without ZIP flag bit 11.
+    let gbk_name = vec![0xD6, 0xD0, 0xCE, 0xC4, b'.', b't', b'x', b't'];
+    let built = build_zip(&[TestEntry::new(gbk_name, b"legacy payload".to_vec())]);
+
+    let default = open(built.bytes.clone()).expect("default CP437 ZIP");
+    assert_ne!(default.entries()[0].display_name(), "中文.txt");
+    let options = ZipReadOptions {
+        name_encoding: Some(ZipNameEncoding::Gbk),
+    };
+    let archive = ZipArchive::open_with_options(built.cursor(), &options, &Limits::default())
+        .expect("GBK ZIP");
+    assert_eq!(archive.entries()[0].display_name(), "中文.txt");
+    assert_eq!(
+        archive.entries()[0].safe_path().as_path(),
+        Path::new("中文.txt")
+    );
+
+    let temp = TempDir::new();
+    let archive_path = temp.path().join("legacy.zip");
+    fs::write(&archive_path, &built.bytes).expect("write legacy ZIP");
+    let destination = temp.path().join("out");
+    fs::create_dir_all(&destination).expect("create destination");
+    extract_zip_file_with_options(
+        &archive_path,
+        &destination,
+        false,
+        &options,
+        &Limits::default(),
+    )
+    .expect("extract GBK ZIP");
+    assert_eq!(
+        fs::read(destination.join("中文.txt")).expect("read extracted file"),
+        b"legacy payload"
+    );
+}
+
+#[test]
+/// The explicit encoding never overrides the ZIP UTF-8 flag and malformed
+/// legacy bytes fail strictly instead of becoming replacement characters.
+fn explicit_name_encoding_respects_utf8_flag_and_rejects_malformed_bytes() {
+    let mut utf8_entry = TestEntry::new("中文.txt".as_bytes().to_vec(), b"utf8".to_vec());
+    utf8_entry.flags = 0x0800;
+    let utf8_built = build_zip(&[utf8_entry]);
+    let options = ZipReadOptions {
+        name_encoding: Some(ZipNameEncoding::Gbk),
+    };
+    let archive = ZipArchive::open_with_options(utf8_built.cursor(), &options, &Limits::default())
+        .expect("UTF-8 flag must win");
+    assert_eq!(archive.entries()[0].display_name(), "中文.txt");
+
+    let malformed = TestEntry::new(vec![0xFF, b'.', b't', b'x', b't'], b"bad".to_vec());
+    let malformed_built = build_zip(&[malformed]);
+    let options = ZipReadOptions {
+        name_encoding: Some(ZipNameEncoding::Utf8),
+    };
+    let error =
+        ZipArchive::open_with_options(malformed_built.cursor(), &options, &Limits::default())
+            .expect_err("invalid UTF-8 under explicit encoding");
+    assert_eq!(error.code(), ErrorCode::CorruptData);
 }
 
 #[test]

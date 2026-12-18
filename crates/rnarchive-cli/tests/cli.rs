@@ -71,6 +71,64 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Writes a little-endian 16-bit value into a minimal ZIP fixture buffer.
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Writes a little-endian 32-bit value into a minimal ZIP fixture buffer.
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Writes a Store ZIP with one empty file and an unmarked raw name.
+///
+/// Used to exercise legacy-name decoding without relying on a product writer
+/// (which only emits UTF-8 names) or on external tools in CI.
+fn write_legacy_zip(path: &Path, name: &[u8]) {
+    let mut bytes = Vec::new();
+    let mut local = [0_u8; 30];
+    put_u32(&mut local, 0, 0x0403_4b50);
+    put_u16(&mut local, 4, 20);
+    put_u16(&mut local, 6, 0);
+    put_u16(&mut local, 8, 0);
+    put_u16(&mut local, 12, 0x21);
+    put_u32(&mut local, 14, 0);
+    put_u32(&mut local, 18, 0);
+    put_u32(&mut local, 22, 0);
+    put_u16(&mut local, 26, name.len() as u16);
+    bytes.extend_from_slice(&local);
+    bytes.extend_from_slice(name);
+    let cd_offset = bytes.len() as u32;
+
+    let mut central = [0_u8; 46];
+    put_u32(&mut central, 0, 0x0201_4b50);
+    put_u16(&mut central, 4, 0x0314);
+    put_u16(&mut central, 6, 20);
+    put_u16(&mut central, 8, 0);
+    put_u16(&mut central, 10, 0);
+    put_u16(&mut central, 12, 0);
+    put_u16(&mut central, 14, 0x21);
+    put_u32(&mut central, 16, 0);
+    put_u32(&mut central, 20, 0);
+    put_u32(&mut central, 24, 0);
+    put_u16(&mut central, 28, name.len() as u16);
+    put_u32(&mut central, 38, 0o100644 << 16);
+    put_u32(&mut central, 42, 0);
+    bytes.extend_from_slice(&central);
+    bytes.extend_from_slice(name);
+    let cd_size = bytes.len() as u32 - cd_offset;
+
+    let mut eocd = [0_u8; 22];
+    put_u32(&mut eocd, 0, 0x0605_4b50);
+    put_u16(&mut eocd, 8, 1);
+    put_u16(&mut eocd, 10, 1);
+    put_u32(&mut eocd, 12, cd_size);
+    put_u32(&mut eocd, 16, cd_offset);
+    bytes.extend_from_slice(&eocd);
+    fs::write(path, bytes).expect("write legacy ZIP fixture");
+}
+
 #[test]
 /// `--help`/`--version` are non-error stdout output and exit zero.
 fn version_and_help_succeed_on_stdout() {
@@ -135,6 +193,73 @@ fn unsupported_formats_and_non_zip_files_fail_cleanly() {
     let listed = run(&["list", &plain_text]);
     assert_eq!(listed.status.code(), Some(1));
     assert!(text(&listed.stderr).contains("[invalid-format]"));
+}
+
+#[test]
+/// `--zip-name-encoding` is read-only, ZIP-specific, strict, and defaults to
+/// CP437; legacy GBK names decode and extract only when explicitly selected.
+fn zip_name_encoding_decodes_legacy_names_and_rejects_misuse() {
+    let temp = TempDir::new();
+    let archive = temp.path().join("legacy.zip");
+    // "中文.txt" encoded as GBK bytes without the ZIP UTF-8 flag.
+    write_legacy_zip(&archive, &[0xD6, 0xD0, 0xCE, 0xC4, b'.', b't', b'x', b't']);
+    let archive_text = archive.to_string_lossy().into_owned();
+
+    let default_list = run(&["list", &archive_text]);
+    assert!(default_list.status.success());
+    assert!(!text(&default_list.stdout).contains("中文.txt"));
+
+    let decoded_list = run(&["list", "--zip-name-encoding", "gbk", &archive_text]);
+    assert!(
+        decoded_list.status.success(),
+        "{}",
+        text(&decoded_list.stderr)
+    );
+    assert!(text(&decoded_list.stdout).contains("中文.txt"));
+
+    let tested = run(&["test", "--zip-name-encoding", "gb18030", &archive_text]);
+    assert!(tested.status.success(), "{}", text(&tested.stderr));
+    let inspected = run(&["info", "--zip-name-encoding", "gbk", &archive_text]);
+    assert!(inspected.status.success(), "{}", text(&inspected.stderr));
+
+    let strict = run(&["list", "--zip-name-encoding", "utf-8", &archive_text]);
+    assert_eq!(strict.status.code(), Some(1));
+    assert!(text(&strict.stderr).contains("[corrupt-data]"));
+
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create destination");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run(&[
+        "extract",
+        "--zip-name-encoding",
+        "gbk",
+        "-C",
+        &out_text,
+        &archive_text,
+    ]);
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    assert!(out.join("中文.txt").exists());
+
+    let unknown = run(&[
+        "list",
+        "--zip-name-encoding",
+        "not-an-encoding",
+        &archive_text,
+    ]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(text(&unknown.stderr).contains("[usage-error]"));
+
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create input directory");
+    fs::write(input.join("a.txt"), b"tar").expect("write tar input");
+    let created = run_in(&work, &["create", "-o", "../plain.tar", "data"]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let tar_path = temp.path().join("plain.tar");
+    let tar_text = tar_path.to_string_lossy().into_owned();
+    let wrong_format = run(&["list", "--zip-name-encoding", "gbk", &tar_text]);
+    assert_eq!(wrong_format.status.code(), Some(2));
+    assert!(text(&wrong_format.stderr).contains("[usage-error]"));
 }
 
 #[test]

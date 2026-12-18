@@ -6,11 +6,12 @@
 //! are part of the CLI contract (for example level range `0..=9` and the
 //! required output/inputs); command execution, format inference and error
 //! classification live in `commands.rs`. Keeping the grammar separate makes
-//! `--help` text reviewable without pulling in archive/codec dependencies.
+//! `--help` text reviewable without pulling in archive execution logic.
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rnarchive::archive::zip::ZipNameEncoding;
 
 /// RNarchive command-line interface.
 #[derive(Debug, Parser)]
@@ -102,6 +103,14 @@ pub struct ExtractArgs {
     /// Replace existing destination files.
     #[arg(long)]
     pub overwrite: bool,
+    /// Explicit encoding for ZIP entry names that lack the UTF-8 flag.
+    ///
+    /// Read-only and valid only for ZIP input: unmarked names use this
+    /// encoding instead of the default CP437 fallback. Names with the UTF-8
+    /// flag remain strict UTF-8. Values: cp437, utf-8, gb18030, gbk, big5,
+    /// shift_jis, euc-kr, windows-1252.
+    #[arg(long = "zip-name-encoding", value_name = "ENCODING")]
+    pub zip_name_encoding: Option<ZipNameEncoding>,
     /// Path to the external official UnRAR executable for RAR archives.
     ///
     /// The option is part of the accepted grammar now; the RAR backend is not
@@ -127,6 +136,14 @@ pub struct ReadArgs {
     /// the implemented formats.
     #[arg(long, value_name = "PATH")]
     pub unrar: Option<PathBuf>,
+    /// Explicit encoding for ZIP entry names that lack the UTF-8 flag.
+    ///
+    /// Read-only and valid only for ZIP input: unmarked names use this
+    /// encoding instead of the default CP437 fallback. Names with the UTF-8
+    /// flag remain strict UTF-8. Values: cp437, utf-8, gb18030, gbk, big5,
+    /// shift_jis, euc-kr, windows-1252.
+    #[arg(long = "zip-name-encoding", value_name = "ENCODING")]
+    pub zip_name_encoding: Option<ZipNameEncoding>,
     /// Archive to inspect.
     #[arg(value_name = "ARCHIVE")]
     pub archive: PathBuf,
