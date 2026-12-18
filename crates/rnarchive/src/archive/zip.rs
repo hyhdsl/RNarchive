@@ -2332,7 +2332,7 @@ fn read_exact_at<R: Read + Seek>(
 /// Allocates a bounded buffer and reads `length` bytes at absolute `offset`.
 ///
 /// Length came from a 16/32-bit field validated by callers; conversion to
-/// `usize` may still fail on 32-bit targets, which is reported as corrupt data.
+/// `usize` is checked and an unrepresentable length is reported as corrupt data.
 fn read_vec_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
