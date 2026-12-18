@@ -11,7 +11,7 @@
 //! - the small file/directory entry model in [`entry`];
 //! - backend capability advertisement, cooperative progress and cancellation;
 //! - resource limits shared by all adapters in [`limit`];
-//! - format adapters in [`archive`], currently ZIP, tar and tar.gz.
+//! - format adapters in [`archive`]: ZIP, 7z, tar, tar.gz, tar.bz2 and tar.xz.
 //!
 //! # Architecture boundary
 //!

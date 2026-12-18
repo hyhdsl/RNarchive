@@ -9,6 +9,7 @@
 //!   enforces the output-location rules used by every creator;
 //! - [`zip`] implements the ZIP reader/writer profile;
 //! - [`tar`] implements raw tar and the gzip/bzip2/XZ-wrapped tar profiles.
+//! - [`sevenz`] implements the 7z whitelist format profile.
 //!
 //! Format adapters must not bypass `rnarchive-io` for destination writes, and
 //! must not trust sizes, names or checksums before validating them. New formats
@@ -17,6 +18,8 @@
 
 /// Legacy code page 437 filename decoding used by ZIP.
 mod cp437;
+/// 7z whitelist container and codec handling.
+pub mod sevenz;
 /// Input collection and output-path containment checks shared by creators.
 pub mod source;
 /// Raw tar and gzip/bzip2/XZ-wrapped tar support.
@@ -24,6 +27,11 @@ pub mod tar;
 /// ZIP container, Store/Deflate support and ZIP64 handling.
 pub mod zip;
 
+pub use sevenz::{
+    SevenZArchive, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry, SevenZExtractSummary,
+    SevenZInfo, SevenZTestSummary, create_sevenz_file, extract_sevenz_file, list_sevenz_file,
+    test_sevenz_file,
+};
 pub use source::{
     SourceEntry, TarSourceEntry, collect_sources, collect_tar_sources, validate_output_path,
 };

@@ -4,7 +4,7 @@
 //!
 //! # Why this is shared
 //!
-//! ZIP and tar have different name encodings, but they must agree on the
+//! ZIP, 7z and tar have different name encodings, but they must agree on the
 //! security-relevant parts of creation: which inputs are accepted, how the
 //! traversal is ordered, how links/special files are refused, how limits are
 //! charged, and where the output archive may be placed. This module therefore
@@ -142,7 +142,7 @@ struct RawSourceEntry {
 /// checks, link rejection, snapshot capture and limit charging are shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NamePolicy {
-    /// ZIP names must be valid UTF-8 and use `/` separators; backslash and
+    /// ZIP/7z names must be valid UTF-8 and use `/` separators; backslash and
     /// Unicode control characters are rejected on every host so the resulting
     /// archive has one unambiguous name interpretation.
     ZipUtf8,
@@ -152,7 +152,8 @@ enum NamePolicy {
     TarRaw,
 }
 
-/// Collects regular files and directories from relative input paths for ZIP.
+/// Collects regular files and directories from relative input paths for ZIP/7z
+/// (Unicode archive names).
 ///
 /// Inputs must be relative to the current directory and must not contain
 /// parent-directory components. Hidden files and empty directories are
@@ -172,7 +173,7 @@ pub fn collect_sources(inputs: &[PathBuf], limits: &Limits) -> Result<Vec<Source
             let stored_path = String::from_utf8(entry.stored_path).map_err(|_| {
                 RnError::new(
                     ErrorCode::PolicyDenied,
-                    "ZIP entry names must be valid UTF-8",
+                    "archive entry names must be valid UTF-8",
                 )
             })?;
             Ok(SourceEntry {
@@ -214,7 +215,7 @@ pub fn collect_tar_sources(
 /// Collects inputs once using the shared traversal and policy hooks for `policy`.
 ///
 /// This is the single recursive implementation behind both public collectors;
-/// keeping the policy as a parameter ensures ZIP and tar cannot drift on link
+/// keeping the policy as a parameter ensures ZIP/7z and tar cannot drift on link
 /// rejection, hidden/empty-directory handling or limit accounting.
 fn collect_raw(
     inputs: &[PathBuf],

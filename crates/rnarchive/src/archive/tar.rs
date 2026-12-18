@@ -666,7 +666,9 @@ fn map_bzip2_error(error: io::Error) -> RnError {
     }
 }
 
-/// XZ stream source backed by `lzma-rust2` (pure Rust, unsafe optimisations off).
+/// XZ stream source backed by `lzma-rust2` (pure Rust; per ADR-0006 the
+/// `optimization` feature is enabled by the sevenz-rust2 dependency's unified
+/// Cargo features, so this is no longer an unsafe-optimization-free build).
 ///
 /// The reader allows concatenated XZ streams and XZ stream padding (zero bytes
 /// in multiples of four) while rejecting non-zero trailing data or invalid

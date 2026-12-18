@@ -1,6 +1,6 @@
 # ZIP Usage and Limits
 
-RNarchive supports ZIP archives alongside the tar family. This is an early preview slice, not a complete archive manager.
+RNarchive supports ZIP archives alongside 7z and the tar family. This is an early preview slice, not a complete archive manager.
 
 ## Commands
 
@@ -58,9 +58,9 @@ windows-1252
 ```
 
 - The option is read-only and valid only for ZIP commands (`list`, `info`,
-  `test`, `extract`); using it on a tar-family archive or with an unknown
-  encoding is a usage error. Unsupported formats (7z/RAR) still report
-  `unsupported-feature` before the option is considered.
+  `test`, `extract`); using it on a 7z or tar-family archive or with an unknown
+  encoding is a usage error. RAR still reports `unsupported-feature` before the
+  option is considered.
 - It affects only the interpretation of entry names. File contents are
   decompressed as raw bytes and are never transcoded.
 - `utf-8` is useful for an unmarked ZIP that actually contains UTF-8 names;
