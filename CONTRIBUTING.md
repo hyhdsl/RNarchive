@@ -21,6 +21,10 @@ Thank you for considering a contribution. RNarchive is an early-stage project, s
    cargo test --workspace --locked
    ```
 
+   CI also runs a pinned Gitleaks secret scan over git history. Do not commit
+   credentials or tokens; if a deliberate test placeholder is needed, annotate
+   only that line with `gitleaks:allow` and explain it in the pull request.
+
 5. Make commits with a sign-off certifying the [Developer Certificate of Origin 1.1](https://developercertificate.org/):
 
    ```sh
