@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Stable error classification and exit semantics.
+//!
+//! Two layers are intentionally separate:
+//!
+//! - [`ErrorCode`] is the machine-readable contract. Its [`ErrorCode::as_str`]
+//!   values and [`ErrorCode::exit_code`] mapping are stable for scripts.
+//! - [`RnError::message`] is an English human diagnostic. Wording may improve
+//!   between releases and must not be parsed.
+//!
+//! Format adapters choose the most specific class available. I/O failures that
+//! are not conflicts stay `io-error`; malformed archive data must not be
+//! reported as a generic I/O error, and resource exhaustion is always
+//! `limit-exceeded`. [`RnError::usage`] is the only constructor that maps to
+//! exit code 2; all other errors map to exit code 1.
 
 use std::fmt;
 
@@ -75,6 +88,7 @@ impl ErrorCode {
 }
 
 impl fmt::Display for ErrorCode {
+    /// Displays the stable lowercase identifier (without brackets).
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -118,6 +132,7 @@ impl RnError {
 }
 
 impl fmt::Display for RnError {
+    /// Displays the canonical `[code] message` diagnostic envelope.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "[{}] {}", self.code.as_str(), self.message)
     }
@@ -126,7 +141,12 @@ impl fmt::Display for RnError {
 impl std::error::Error for RnError {}
 
 impl From<std::io::Error> for RnError {
+    /// Preserves `AlreadyExists` for overwrite classification; other OS/io
+    /// failures become `IoError` with the original message.
     fn from(error: std::io::Error) -> Self {
+        // `std::io::Error` only exposes a small portable kind set. Preserve the
+        // one classification that affects overwrite policy; every other OS
+        // failure remains an ordinary I/O error and keeps the OS message.
         let code = match error.kind() {
             std::io::ErrorKind::AlreadyExists => ErrorCode::AlreadyExists,
             _ => ErrorCode::IoError,
@@ -136,7 +156,11 @@ impl From<std::io::Error> for RnError {
 }
 
 impl From<rnarchive_io::IoError> for RnError {
+    /// Translates the platform layer's three error classes into public codes.
     fn from(error: rnarchive_io::IoError) -> Self {
+        // The I/O crate cannot depend on core (that would create a cycle), so
+        // it carries its own small error enum. This is the single translation
+        // point between the platform-layer classes and the public error codes.
         let code = match error.kind() {
             rnarchive_io::IoErrorKind::Io => ErrorCode::IoError,
             rnarchive_io::IoErrorKind::AlreadyExists => ErrorCode::AlreadyExists,
@@ -151,6 +175,7 @@ mod tests {
     use super::{ErrorCode, RnError};
 
     #[test]
+    /// Every enum variant has a distinct stable identifier.
     fn every_error_has_a_unique_identifier() {
         let codes = [
             ErrorCode::UsageError,
@@ -175,6 +200,7 @@ mod tests {
     }
 
     #[test]
+    /// Only usage errors use exit code 2; all runtime classes use 1.
     fn usage_errors_exit_with_two_and_other_errors_with_one() {
         assert_eq!(ErrorCode::UsageError.exit_code(), 2);
         for code in [
@@ -197,6 +223,7 @@ mod tests {
     }
 
     #[test]
+    /// Display uses the documented `[code] message` shape and exit code.
     fn display_contains_stable_code_and_message() {
         let error = RnError::new(ErrorCode::PolicyDenied, "destination is outside root");
         assert_eq!(
@@ -207,6 +234,7 @@ mod tests {
     }
 
     #[test]
+    /// The std::io conversion preserves AlreadyExists and maps other kinds to IoError.
     fn io_errors_keep_conflict_classification() {
         let error: RnError =
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists").into();

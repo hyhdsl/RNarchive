@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! ZIP legacy filename decoding using code page 437.
+//!
+//! The ZIP format historically stores names in the creator's OEM code page when
+//! general-purpose bit 11 (UTF-8) is clear. The v0.1.0 profile accepts the
+//! common CP437 interpretation: bytes `0x00..=0x7f` map one-to-one to ASCII,
+//! while `0x80..=0xff` map through the table below. This is intentionally a
+//! deterministic, total mapping; there is no lossy replacement character.
+//! After decoding, the format adapter still applies its own path and NUL
+//! validation before constructing a safe destination path.
 
+/// Unicode scalar values for CP437 bytes `0x80..=0xff`, in byte order.
+///
+/// The high half is what distinguishes CP437 from ASCII. Keeping the table as
+/// scalar values avoids a runtime encoding dependency and lets the decoder
+/// preserve characters such as `é` and box-drawing glyphs for names and
+/// listings.
 const HIGH: [char; 128] = [
     '\u{00C7}', '\u{00FC}', '\u{00E9}', '\u{00E2}', '\u{00E4}', '\u{00E0}', '\u{00E5}', '\u{00E7}',
     '\u{00EA}', '\u{00EB}', '\u{00E8}', '\u{00EF}', '\u{00EE}', '\u{00EC}', '\u{00C4}', '\u{00C5}',
@@ -22,6 +36,11 @@ const HIGH: [char; 128] = [
 ];
 
 /// Decodes legacy ZIP filename bytes with the common CP437 high half.
+///
+/// ASCII bytes are copied directly; high bytes are looked up in [`HIGH`]. The
+/// function never fails because every byte maps to one Unicode scalar value.
+/// Callers remain responsible for rejecting NUL/path-separator/unsafe names
+/// after decoding.
 pub fn decode(bytes: &[u8]) -> String {
     let mut decoded = String::with_capacity(bytes.len());
     for &byte in bytes {
@@ -39,6 +58,7 @@ mod tests {
     use super::decode;
 
     #[test]
+    /// ASCII stays identical and high bytes use the CP437 scalar-value table.
     fn ascii_is_unchanged_and_high_bytes_map_to_cp437() {
         assert_eq!(decode(b"plain.txt"), "plain.txt");
         assert_eq!(decode(&[0x80, 0x82, 0xA0, 0xE1]), "Çéáß");

@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//! Destination-write security regressions for `rnarchive-io`.
+//!
+//! Each test gets an isolated temporary root and uses the same public
+//! `SafePath`/`TargetDir`/`PendingFile` API as archive adapters. Tests cover
+//! commit/cleanup, overwrite races, conflicts, no-follow directory traversal,
+//! link rejection and (on Unix) raw-byte names.
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -8,13 +15,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rnarchive_io::{IoError, IoErrorKind, SafePath, TargetDir};
 
+/// Serializes temporary directory names within this test process.
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Per-test unique temporary destination root.
 struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
+    /// Creates a fresh directory under the OS temp directory.
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "rnarchive-io-test-{}-{}",
@@ -25,21 +35,25 @@ impl TempDir {
         Self { path }
     }
 
+    /// Returns the temporary root path.
     fn path(&self) -> &Path {
         &self.path
     }
 }
 
 impl Drop for TempDir {
+    /// Best-effort recursive cleanup after each test.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
+/// Builds a SafePath from a known-safe test string.
 fn safe(path: &str) -> SafePath {
     SafePath::parse(path).expect("test path should be safe")
 }
 
+/// Recursively collects any leftover `.rnarchive-*` temporary names.
 fn temp_names(root: &Path) -> Vec<OsString> {
     let mut names = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -60,6 +74,7 @@ fn temp_names(root: &Path) -> Vec<OsString> {
 }
 
 #[test]
+/// Nested files commit through the temporary layer and leave no temp names.
 fn nested_file_commits_cleanly_without_temporary_leftovers() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
@@ -77,6 +92,8 @@ fn nested_file_commits_cleanly_without_temporary_leftovers() {
 }
 
 #[test]
+/// Existing regular files require explicit overwrite; the old content survives
+/// a rejected no-overwrite attempt.
 fn existing_destination_requires_explicit_overwrite() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
@@ -106,6 +123,8 @@ fn existing_destination_requires_explicit_overwrite() {
 }
 
 #[test]
+/// Dropping or explicitly aborting an uncommitted file removes the temp file
+/// and never publishes the destination.
 fn dropped_and_aborted_writes_never_publish_destination() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
@@ -130,6 +149,8 @@ fn dropped_and_aborted_writes_never_publish_destination() {
 }
 
 #[test]
+/// Aborting after a simulated verification failure leaves no published file or
+/// temporary name (checksum verification itself is adapter-level).
 fn failed_verification_does_not_commit() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
@@ -150,6 +171,8 @@ fn failed_verification_does_not_commit() {
 }
 
 #[test]
+/// A racing destination creator wins: no-overwrite commit must fail with
+/// `already-exists` and keep the winner's bytes intact.
 fn racing_no_overwrite_commit_never_replaces_the_winner() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
@@ -172,6 +195,8 @@ fn racing_no_overwrite_commit_never_replaces_the_winner() {
 }
 
 #[test]
+/// A file cannot be used as a directory, and a directory cannot be replaced as
+/// a regular file.
 fn file_and_directory_conflicts_are_rejected() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
@@ -193,6 +218,8 @@ fn file_and_directory_conflicts_are_rejected() {
 }
 
 #[test]
+/// `create_dir_all` accepts existing real directories and reports conflict on
+/// non-directory components.
 fn existing_directories_are_accepted_by_create_dir_all() {
     let root = TempDir::new();
     let target = TargetDir::open(root.path()).expect("open target root");
@@ -206,6 +233,8 @@ fn existing_directories_are_accepted_by_create_dir_all() {
 }
 
 #[test]
+/// Symlink/reparse points in path components or at the destination are rejected
+/// both for directory creation and regular-file creation (including overwrite).
 fn symlink_path_components_and_destinations_are_rejected() {
     let root = TempDir::new();
     let outside = TempDir::new();
@@ -248,27 +277,33 @@ fn symlink_path_components_and_destinations_are_rejected() {
 }
 
 #[cfg(unix)]
+/// Creates a directory symlink on Unix for the traversal-rejection test.
 fn create_dir_link(original: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(original, link)
 }
 
 #[cfg(windows)]
+/// Creates a directory symlink/reparse point on Windows for the same test.
 fn create_dir_link(original: &Path, link: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_dir(original, link)
 }
 
 #[cfg(unix)]
+/// Creates a file symlink on Unix for the destination-rejection test.
 fn create_file_link(original: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(original, link)
 }
 
 #[cfg(windows)]
+/// Creates a file symlink/reparse point on Windows for the same test.
 fn create_file_link(original: &Path, link: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_file(original, link)
 }
 
 #[cfg(unix)]
 #[test]
+/// Raw non-UTF-8 Unix names remain distinct byte-for-byte through a confined
+/// directory/file commit, verifying the platform boundary preserves bytes.
 fn unix_raw_byte_names_round_trip_through_destination() {
     use std::os::unix::ffi::OsStringExt;
 

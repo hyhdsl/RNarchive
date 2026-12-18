@@ -1,10 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Archive format adapters and creation input collection.
+//!
+//! Each adapter owns container parsing and format-specific validation. The
+//! shared pieces here are deliberately small:
+//!
+//! - [`source`] converts relative user inputs into validated entries and
+//!   enforces the output-location rules used by every creator;
+//! - [`zip`] implements the ZIP reader/writer profile;
+//! - [`tar`] implements raw tar and the gzip-wrapped `tar.gz` profile.
+//!
+//! Format adapters must not bypass `rnarchive-io` for destination writes, and
+//! must not trust sizes, names or checksums before validating them. New formats
+//! are added as sibling modules with their own feature gate rather than by
+//! expanding the CLI match arms alone.
 
+/// Legacy code page 437 filename decoding used by ZIP.
 mod cp437;
+/// Input collection and output-path containment checks shared by creators.
 pub mod source;
+/// Raw tar and gzip-wrapped tar support.
 pub mod tar;
+/// ZIP container, Store/Deflate support and ZIP64 handling.
 pub mod zip;
 
 pub use source::{

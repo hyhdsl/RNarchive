@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Per-file temporary output and explicit commit.
+//!
+//! A [`PendingFile`] pairs a standard-library file handle with the parent
+//! capability directory, the temporary name and the final destination name.
+//! Keeping all four together is what makes cleanup reliable: even if the
+//! caller never reaches `commit`, dropping the value closes the handle and
+//! removes only the temporary name in the same directory. Destination
+//! visibility is controlled exclusively by [`PendingFile::commit`].
 
 use std::ffi::OsString;
 use std::fmt;
@@ -20,15 +27,30 @@ use cap_std::fs::Dir;
 /// [`PendingFile::abort`] removes the temporary file and leaves the destination
 /// untouched.
 pub struct PendingFile {
+    /// Confined handle to the directory containing both names.
     parent: Dir,
+    /// Exclusive hidden temporary name in `parent`.
     temp_name: OsString,
+    /// Final leaf name in the same `parent` directory.
     dest_name: OsString,
+    /// Open write handle; `None` after commit/abort or after the handle is closed.
     file: Option<File>,
+    /// Whether commit may replace an existing regular destination.
     overwrite: bool,
+    /// Set once the temporary file has been published or explicitly aborted.
+    /// It prevents `Drop` from touching the destination after a successful commit.
     finished: bool,
 }
 
 impl PendingFile {
+    /// Assembles a pending file from pieces created by `TargetDir`.
+    ///
+    /// Crate-private because it trusts its caller to have created `file`
+    /// exclusively under `parent/temp_name`, chosen `dest_name` in the same
+    /// directory, and checked destination policy. `file` is a standard-library
+    /// handle converted from the capability-opened file so metadata setters
+    /// (`set_permissions`, `set_times`, `set_len`) remain available before
+    /// publication.
     pub(crate) fn new(
         parent: Dir,
         temp_name: OsString,
@@ -53,6 +75,19 @@ impl PendingFile {
     /// `overwrite`, the temporary file is renamed over the checked regular
     /// file. No whole-archive transaction or `fsync`/power-loss durability is
     /// implied.
+    ///
+    /// The no-overwrite path deliberately uses `hard_link` rather than a
+    /// check-then-rename pair: link creation is the atomic conflict check, so
+    /// a destination that appears between creation and commit causes
+    /// `already-exists` instead of being silently replaced. The temporary name
+    /// is the same file (one inode), so metadata applied before commit applies
+    /// to the published destination. On a filesystem without hard-link support
+    /// the commit fails closed rather than falling back to a racy overwrite.
+    ///
+    /// In overwrite mode, the destination policy was checked when the pending
+    /// file was created; the final rename replaces whatever regular file is
+    /// present at that name. Callers needing stronger protection against a
+    /// concurrent replacement must not use overwrite mode.
     ///
     /// # Errors
     ///
@@ -86,6 +121,10 @@ impl PendingFile {
     }
 
     /// Removes the temporary file without publishing the destination.
+    ///
+    /// The open handle is dropped first so Windows can unlink the file. After
+    /// this call `Drop` does nothing. A removal failure is reported as
+    /// `io-error`; the destination was never touched.
     pub fn abort(mut self) -> Result<(), IoError> {
         self.file.take();
         let result = self.parent.remove_file(&self.temp_name);
@@ -96,7 +135,11 @@ impl PendingFile {
     /// Applies permissions to the temporary file before it is published.
     ///
     /// The permissions stay attached to the file across the hard-link or
-    /// rename commit. Callers must not include setuid/setgid bits.
+    /// rename commit. Callers must not include setuid/setgid bits. On Unix the
+    /// caller supplies a safe final mode (for example owner read/write plus
+    /// stored executable bits); on Windows the platform permissions model
+    /// applies. This must be called before `commit`; the handle is closed by
+    /// then.
     pub fn set_permissions(&self, permissions: Permissions) -> Result<(), IoError> {
         self.file
             .as_ref()
@@ -106,6 +149,10 @@ impl PendingFile {
     }
 
     /// Sets the modification time of the temporary file before publication.
+    ///
+    /// Only mtime is set explicitly; the access time is left to the OS. Some
+    /// filesystems or platforms round timestamps, so success means the OS
+    /// accepted the request, not that arbitrary nanosecond precision survived.
     pub fn set_modified_time(&self, modified: SystemTime) -> Result<(), IoError> {
         let times = FileTimes::new().set_modified(modified);
         self.file
@@ -116,6 +163,11 @@ impl PendingFile {
     }
 
     /// Truncates the temporary file while it is still uncommitted.
+    ///
+    /// ZIP creation uses this after deciding that a Deflate stream is not
+    /// smaller than the source: it rewinds to the reserved local-header data
+    /// offset, truncates, and rewrites the payload as Store before patching the
+    /// header. Truncation does not change the current file position.
     pub fn truncate(&mut self, length: u64) -> Result<(), IoError> {
         self.file
             .as_ref()
@@ -126,6 +178,8 @@ impl PendingFile {
 }
 
 impl Write for PendingFile {
+    /// Writes through the still-open temporary handle; callers must not use
+    /// this after `commit`/`abort` (the handle is closed).
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.file
             .as_mut()
@@ -133,6 +187,7 @@ impl Write for PendingFile {
             .write(buffer)
     }
 
+    /// Flushes the temporary handle's standard-library buffer (if any).
     fn flush(&mut self) -> io::Result<()> {
         self.file
             .as_mut()
@@ -142,6 +197,8 @@ impl Write for PendingFile {
 }
 
 impl Seek for PendingFile {
+    /// Seeks the temporary handle, used by ZIP's in-place header patching and
+    /// Store fallback. Publishing always remains an explicit separate step.
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.file
             .as_mut()
@@ -151,6 +208,7 @@ impl Seek for PendingFile {
 }
 
 impl fmt::Debug for PendingFile {
+    /// Formats names/policy state without exposing the OS handle or content.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PendingFile")
@@ -163,6 +221,9 @@ impl fmt::Debug for PendingFile {
 }
 
 impl Drop for PendingFile {
+    /// Closes and removes an uncommitted temporary file, ignoring cleanup
+    /// errors because drop cannot report them. Published and explicitly
+    /// aborted values have already set `finished`.
     fn drop(&mut self) {
         if !self.finished {
             // Close the handle before deleting it so Windows can remove the file.

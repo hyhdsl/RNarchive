@@ -1,6 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Filesystem input collection and output-path safety for archive creation.
+//!
+//! # Why this is shared
+//!
+//! ZIP and tar have different name encodings, but they must agree on the
+//! security-relevant parts of creation: which inputs are accepted, how the
+//! traversal is ordered, how links/special files are refused, how limits are
+//! charged, and where the output archive may be placed. This module therefore
+//! collects inputs into a format-neutral raw-byte representation first and
+//! converts only the archive name to each format's policy.
+//!
+//! # Guarantees and limits
+//!
+//! - Inputs are interpreted relative to the process current directory at the
+//!   time of collection; absolute paths and any `..` component are rejected.
+//! - Directory children are sorted by raw name bytes, giving deterministic
+//!   traversals independent of `read_dir` order. Inputs themselves are kept in
+//!   caller order.
+//! - Entries are collected with `symlink_metadata`; a symbolic link at any
+//!   visited path is rejected rather than followed. Special files are rejected.
+//!   Unix regular files with more than one hard link are rejected; Windows
+//!   hard-link detection is not yet available through a stable standard API
+//!   and such files are treated as ordinary regular files.
+//! - Collection is a snapshot, not a lock: another process can still replace a
+//!   source file after it is inspected. The format writers reopen the source,
+//!   compare size/mtime before and after reading, and fail if the file changed.
+//! - This layer never writes. The output path is checked for containment here;
+//!   actual publication always goes through `rnarchive-io`'s temporary-file
+//!   layer. The canonical-path check is advisory with respect to concurrent
+//!   directory renames; the eventual `TargetDir` open provides the write
+//!   confinement.
 
 use std::collections::HashSet;
 use std::fs;
@@ -10,18 +40,31 @@ use std::time::SystemTime;
 use crate::{EntryKind, ErrorCode, Limits, RnError};
 
 /// A validated input for ZIP creation.
+///
+/// The stored path is UTF-8 with `/` separators, matching ZIP's name encoding
+/// profile. Other fields are the snapshot used by the writer to re-check the
+/// source and to restore mtime/executable metadata.
 #[derive(Debug, Clone)]
 pub struct SourceEntry {
+    /// Normalized archive path without a trailing slash; UTF-8 for ZIP.
     pub(crate) stored_path: String,
+    /// Whether this is a regular file or a directory.
     pub(crate) kind: EntryKind,
+    /// Host filesystem path used to reopen/read the source; not an archive name.
     pub(crate) fs_path: PathBuf,
+    /// Snapshot of the source size, zero for directories.
     pub(crate) size: u64,
+    /// Snapshot of the source modification time when the OS provides it.
     pub(crate) modified: Option<SystemTime>,
+    /// Whether any Unix execute bit was set at collection time.
     pub(crate) executable: bool,
 }
 
 impl SourceEntry {
     /// Returns the normalized archive path, without a trailing slash.
+    ///
+    /// This is the allocator-free view used by tests; the writer accesses the
+    /// owned field directly within the crate.
     pub fn stored_path(&self) -> &str {
         &self.stored_path
     }
@@ -31,25 +74,42 @@ impl SourceEntry {
         self.kind
     }
 
-    /// Returns the declared size in bytes (zero for directories).
+    /// Returns the snapshot size in bytes (zero for directories).
+    ///
+    /// The value is not revalidated by this accessor; the writer compares it
+    /// with the reopened source and actual bytes read.
     pub const fn size(&self) -> u64 {
         self.size
     }
 }
 
 /// A validated input for tar creation, retaining raw filename bytes.
+///
+/// On Unix this can carry non-UTF-8 bytes from the host name; on Windows the
+/// bytes are UTF-8. The tar writer decides between raw ustar fields and PAX
+/// `path` (which requires UTF-8 for long names) and rejects an unrepresentable
+/// combination before writing that entry.
 #[derive(Debug, Clone)]
 pub struct TarSourceEntry {
+    /// Normalized archive path bytes without a trailing slash.
     pub(crate) stored_path: Vec<u8>,
+    /// Whether this is a regular file or a directory.
     pub(crate) kind: EntryKind,
+    /// Host filesystem path used to reopen/read the source.
     pub(crate) fs_path: PathBuf,
+    /// Snapshot of the source size, zero for directories.
     pub(crate) size: u64,
+    /// Snapshot of the source modification time when available.
     pub(crate) modified: Option<SystemTime>,
+    /// Whether any Unix execute bit was set at collection time.
     pub(crate) executable: bool,
 }
 
 impl TarSourceEntry {
     /// Returns the normalized archive path bytes, without a trailing slash.
+    ///
+    /// These are archive-facing bytes, not a host path; on Unix they may contain
+    /// non-UTF-8 data.
     pub fn stored_path_bytes(&self) -> &[u8] {
         &self.stored_path
     }
@@ -59,12 +119,13 @@ impl TarSourceEntry {
         self.kind
     }
 
-    /// Returns the declared size in bytes (zero for directories).
+    /// Returns the snapshot size in bytes (zero for directories).
     pub const fn size(&self) -> u64 {
         self.size
     }
 }
 
+/// Format-neutral collected entry before conversion to a public archive name.
 #[derive(Debug, Clone)]
 struct RawSourceEntry {
     stored_path: Vec<u8>,
@@ -75,9 +136,19 @@ struct RawSourceEntry {
     executable: bool,
 }
 
+/// Which archive-name rules the raw collector should enforce for each component.
+///
+/// This affects only name acceptance and conversion; traversal, output-path
+/// checks, link rejection, snapshot capture and limit charging are shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NamePolicy {
+    /// ZIP names must be valid UTF-8 and use `/` separators; backslash and
+    /// Unicode control characters are rejected on every host so the resulting
+    /// archive has one unambiguous name interpretation.
     ZipUtf8,
+    /// tar retains raw host bytes on Unix (excluding NUL, separators and
+    /// ASCII/Unicode controls). On Windows names must be valid UTF-8 and pass
+    /// the host-safe component rules, including backslash rejection.
     TarRaw,
 }
 
@@ -140,6 +211,11 @@ pub fn collect_tar_sources(
     })
 }
 
+/// Collects inputs once using the shared traversal and policy hooks for `policy`.
+///
+/// This is the single recursive implementation behind both public collectors;
+/// keeping the policy as a parameter ensures ZIP and tar cannot drift on link
+/// rejection, hidden/empty-directory handling or limit accounting.
 fn collect_raw(
     inputs: &[PathBuf],
     limits: &Limits,
@@ -177,6 +253,16 @@ fn collect_raw(
 /// The output's parent directory must exist. The output file itself may or may
 /// not exist. Path comparisons use canonicalized input paths and the
 /// canonicalized output parent, with case folding on Windows.
+///
+/// This prevents the output archive from being collected as one of its own
+/// inputs (a self-including archive that grows forever) and prevents an
+/// explicit `--overwrite` from destroying a source file. It compares the
+/// *resolved* target, so `./dir/../dir/out.zip` is recognized as inside `dir`.
+/// The check is intentionally conservative: an input directory always forbids
+/// an output anywhere below it, even if that output would be harmless when the
+/// directory is archived without recursive selection (the profile has no
+/// selective-exclusion option yet). The check is not a lock; the actual write
+/// still uses the capability-layer output path.
 pub fn validate_output_path(output: &Path, inputs: &[PathBuf]) -> Result<(), RnError> {
     let file_name = output.file_name().ok_or_else(|| {
         RnError::new(
@@ -243,6 +329,14 @@ pub fn validate_output_path(output: &Path, inputs: &[PathBuf]) -> Result<(), RnE
     Ok(())
 }
 
+/// Normalizes a relative CLI input path into archive path bytes.
+///
+/// Returns `None` for a path that denotes the current directory itself (empty
+/// input is rejected separately). Parent/root/prefix components are rejected
+/// before any filesystem access, so `foo/../bar` and absolute paths never reach
+/// traversal. `CurDir` components (`.`/leading `./`) are dropped and the
+/// remaining validated components are joined with `/` regardless of host
+/// separator.
 fn normalize_input(input: &Path, policy: NamePolicy) -> Result<Option<Vec<u8>>, RnError> {
     if input.as_os_str().is_empty() {
         return Err(RnError::new(
@@ -280,6 +374,10 @@ fn normalize_input(input: &Path, policy: NamePolicy) -> Result<Option<Vec<u8>>, 
     }
 }
 
+/// Joins validated byte components with `separator` into one pre-sized buffer.
+///
+/// The separator is `/` for archive paths; avoiding String operations is what
+/// lets tar preserve non-UTF-8 Unix names.
 fn join_bytes(parts: &[Vec<u8>], separator: u8) -> Vec<u8> {
     let total = parts.iter().map(Vec::len).sum::<usize>() + parts.len().saturating_sub(1);
     let mut joined = Vec::with_capacity(total);
@@ -292,12 +390,26 @@ fn join_bytes(parts: &[Vec<u8>], separator: u8) -> Vec<u8> {
     joined
 }
 
+/// Converts already-joined archive path bytes back into a relative host path
+/// for the input side of collection.
+///
+/// Only used for CLI inputs that passed `normalize_input`; it does not validate.
+/// The path is built from native components (on Unix this reconstructs raw
+/// bytes; on Windows it uses UTF-8-derived text).
 fn raw_path_to_fs(path: &[u8]) -> PathBuf {
     path.split(|&byte| byte == b'/')
         .map(os_bytes_to_os_str)
         .collect()
 }
 
+/// Converts one host path component into archive-name bytes according to
+/// `policy`.
+///
+/// On Unix, `TarRaw` preserves the raw byte sequence; ZIP always requires valid
+/// UTF-8 because ZIP has a defined Unicode name flag and no raw-name escape in
+/// this profile. On non-Unix targets the OS string must be Unicode, so both
+/// policies produce UTF-8 bytes. Failure is `policy-denied` rather than a lossy
+/// replacement.
 fn os_str_to_bytes(name: &std::ffi::OsStr, policy: NamePolicy) -> Result<Vec<u8>, RnError> {
     #[cfg(unix)]
     if policy == NamePolicy::TarRaw {
@@ -317,17 +429,38 @@ fn os_str_to_bytes(name: &std::ffi::OsStr, policy: NamePolicy) -> Result<Vec<u8>
 }
 
 #[cfg(unix)]
+/// Reconstructs a borrowed Unix `OsStr` from raw bytes without validation.
+///
+/// Callers only pass components that were already checked to be non-empty and
+/// separator-free; `OsStrExt` itself permits any non-NUL bytes.
 fn os_bytes_to_os_str(bytes: &[u8]) -> &std::ffi::OsStr {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::OsStr::from_bytes(bytes)
 }
 
 #[cfg(not(unix))]
+/// Reconstructs a host `OsStr` from UTF-8 bytes for the Windows path builder.
+///
+/// Invalid UTF-8 should have been rejected by the policy before this helper is
+/// reached; returning an empty string on the impossible case keeps this
+/// function total without unsafe or panic on untrusted archive bytes.
 fn os_bytes_to_os_str(bytes: &[u8]) -> &std::ffi::OsStr {
     std::ffi::OsStr::new(std::str::from_utf8(bytes).unwrap_or(""))
 }
 
+/// Enforces format-level component rules before a name becomes an entry.
+///
+/// Shared rejections: empty/`.`/`..`, `/` inside a component, NUL, and ASCII
+/// control bytes. For Unicode-decodable text, Unicode control characters are
+/// also rejected. ZIP (and tar on Windows) additionally reject backslash and
+/// require valid UTF-8; raw tar on Unix retains arbitrary non-control bytes.
+///
+/// Valid UTF-8 containing C1 controls is rejected, while arbitrary non-UTF-8
+/// tar bytes remain acceptable on Unix. Platform-specific reserved names are
+/// checked later by `SafePath` on the destination host, so cross-host policy
+/// differences remain explicit.
 fn validate_component(bytes: &[u8], policy: NamePolicy) -> Result<(), RnError> {
+    // Format-neutral basic checks; `policy`-specific checks follow below.
     let invalid = bytes.is_empty()
         || bytes == b"."
         || bytes == b".."
@@ -342,6 +475,8 @@ fn validate_component(bytes: &[u8], policy: NamePolicy) -> Result<(), RnError> {
             "input name cannot be represented portably in this archive format",
         ));
     }
+    // ZIP always needs a lossless Unicode name; on Windows tar also needs it
+    // because the host filesystem cannot round-trip arbitrary byte names.
     let require_unicode = policy == NamePolicy::ZipUtf8 || cfg!(windows);
     if let Ok(text) = std::str::from_utf8(bytes) {
         let unicode_control = text.chars().any(char::is_control);
@@ -361,6 +496,15 @@ fn validate_component(bytes: &[u8], policy: NamePolicy) -> Result<(), RnError> {
     Ok(())
 }
 
+/// Recursively visits one input path, adding directories before their sorted
+/// children and rejecting links/special files.
+///
+/// `stored` is `None` only for the implicit root when the caller supplied `.`;
+/// that root itself is not emitted as an archive entry. Every visited path uses
+/// `symlink_metadata` (not `metadata`) so a symbolic link is observed rather
+/// than followed. `read_dir` names are sorted by raw bytes for a deterministic
+/// archive regardless of filesystem enumeration order. Metadata is a snapshot
+/// for later writer revalidation.
 fn collect_path(
     fs_path: &Path,
     stored: Option<&[u8]>,
@@ -471,6 +615,15 @@ fn collect_path(
     )
 }
 
+/// Validates one raw entry against limits and duplicate names, then appends it.
+///
+/// All limit checks happen before pushing, so a failed collection never returns a
+/// partial entry list to the caller. Byte counts use the raw archive path with
+/// `/` separators; component count counts separators plus one. The total-size
+/// accumulation is checked for overflow before comparing with the configured
+/// limit. Duplicate detection is by exact raw path (not case-folded) because
+/// archive names are case-sensitive containers; host case collisions remain the
+/// extraction layer's responsibility.
 fn add_entry(
     entry: RawSourceEntry,
     limits: &Limits,
@@ -497,6 +650,11 @@ fn add_entry(
             ),
         ));
     }
+    // The generator recomputes the sum so the limit check covers this candidate
+    // together with all previously accepted entries. This is quadratic in the
+    // number of entries for the initial implementation; it is bounded by the
+    // entry-count limit and can be replaced by a running counter later without
+    // changing this validation order.
     let total = entries
         .iter()
         .try_fold(0_u64, |sum, existing| {
@@ -518,33 +676,54 @@ fn add_entry(
 }
 
 #[cfg(unix)]
+/// Reads whether the source is executable from its permission bits.
+///
+/// Any execute bit for user/group/other is treated as an executable source;
+/// the archive stores only a single boolean, not the original permission mask.
 fn is_executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(not(unix))]
+/// Windows has no Unix execute bit; archive creation stores a non-executable
+/// default for regular files.
 fn is_executable(_metadata: &fs::Metadata) -> bool {
     false
 }
 
 #[cfg(unix)]
+/// Rejects Unix regular files with more than one hard link.
+///
+/// A hard link is indistinguishable from a regular file by content, but the
+/// profile chooses not to archive multiply linked inputs without an explicit
+/// option; this avoids surprising link-count semantics and matches the
+/// documented policy. Directories are never hard-link candidates here.
 fn has_multiple_links(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.nlink() > 1
 }
 
 #[cfg(not(unix))]
+/// Non-Unix targets do not currently expose a portable link count here; files
+/// are treated as ordinary regular files.
 fn has_multiple_links(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
 #[cfg(windows)]
+/// Produces a case-folded comparison key for Windows path containment checks.
+///
+/// Windows resolves names case-insensitively, so output/source comparisons must
+/// treat `Dir/out.zip` and `dir/out.zip` alike. Lowercasing is intentionally
+/// simple here because both paths come from the same host's canonicalization;
+/// it is not used as an archive-name hash.
 fn comparison_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
 #[cfg(not(windows))]
+/// Returns the host-rendered path for exact comparison on Unix.
 fn comparison_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Synchronous progress reporting primitives for current and future frontends.
+//!
+//! Events are delivered directly on the calling thread; there is no queue,
+//! worker thread, or async runtime in this layer. The vocabulary and sink
+//! contract are defined now so future frontends can consume them without
+//! changing format code. The current ZIP/tar adapters and CLI do not yet emit
+//! events through a user-supplied sink, so absence of events is not an
+//! indication of failure.
 
 use std::path::PathBuf;
 
@@ -18,6 +25,12 @@ pub enum Operation {
 }
 
 /// A progress observation emitted by an archive operation.
+///
+/// For one operation the intended order is: one `Started`, then for each
+/// processed entry `EntryStarted` followed by `EntryFinished`, and finally
+/// `Finished`. An operation that fails or is cancelled does not emit a
+/// synthetic `Finished`; consumers should treat the missing final event as an
+/// unsuccessful completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressEvent {
     /// An operation started with optional totals from archive metadata.
@@ -59,17 +72,27 @@ pub enum ProgressEvent {
 /// Receives progress events synchronously on the calling thread.
 ///
 /// Implementations must not panic and should remain cheap; UI layers can queue
-/// or throttle inside their implementation.
+/// or throttle inside their implementation. Because the callback runs on the
+/// operation thread, a slow sink directly slows archive processing and must not
+/// call back into the archive that is emitting the event.
 pub trait ProgressSink {
     /// Handles one progress event.
+    ///
+    /// The event is borrowed for the duration of the call; sinks that need to
+    /// retain it must clone it. `bytes` in `EntryFinished` counts actual
+    /// produced/consumed payload bytes, not a declared metadata size.
     fn report(&mut self, event: &ProgressEvent);
 }
 
 /// A progress sink that intentionally ignores every event.
+///
+/// This is the lightweight default for library callers and tests that do
+/// not need UI feedback.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoProgress;
 
 impl ProgressSink for NoProgress {
+    /// Discards one event; this sink is intentionally stateless.
     fn report(&mut self, _event: &ProgressEvent) {}
 }
 
@@ -79,15 +102,18 @@ mod tests {
     use crate::entry::EntryKind;
     use std::path::PathBuf;
 
+    /// Test sink that records events in a vector for ordering assertions.
     struct Collector(Vec<ProgressEvent>);
 
     impl ProgressSink for Collector {
+        /// Appends a cloned event for order assertions.
         fn report(&mut self, event: &ProgressEvent) {
             self.0.push(event.clone());
         }
     }
 
     #[test]
+    /// A custom sink receives the documented event sequence in order.
     fn custom_sinks_receive_ordered_events() {
         let mut sink = Collector(Vec::new());
         let path = PathBuf::from("dir/file.txt");

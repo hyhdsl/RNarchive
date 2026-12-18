@@ -6,6 +6,37 @@
 //! regular files, directories, and per-entry CRC-32 verification.
 //! Unsupported: encryption, multi-disk archives, prefixed/SFX archives,
 //! Deflate64 and other methods, links and special entries.
+//!
+//! # Reader trust model
+//!
+//! A ZIP archive is parsed in three stages before any extraction write:
+//!
+//! 1. Locate the end-of-central-directory (EOCD) in the final
+//!    `MAX_EOCD_SIZE` bytes and validate its comment length against EOF.
+//!    ZIP64 locator/EOCD records are read only through the sentinel fields.
+//! 2. Walk the complete central directory, decode names, resolve ZIP64 extra
+//!    fields, classify file/directory attributes and enforce limits. All
+//!    offsets and lengths are checked with `checked_add`/filters; the directory
+//!    must lie entirely before the end records and must be consumed exactly.
+//! 3. Seek to each local header and cross-check its flags, method, raw name,
+//!    CRC/sizes (or the permitted placeholder form for data-descriptor
+//!    entries) and data range. Only after this pass are entries exposed.
+//!
+//! Extraction then streams each entry's bounded compressed range through a
+//! decoder and a counting/CRC sink. The sink enforces the declared
+//! uncompressed size; output, size and CRC must all agree before metadata is
+//! applied and `PendingFile::commit` publishes the file. `test` uses the same
+//! path with an `io::sink()`. CRC-32 is an integrity check, not authenticity.
+//!
+//! # Writer model
+//!
+//! The writer is seek-based: it reserves a local header, streams either Store
+//! or raw Deflate, falls back to Store (rewind/truncate) when Deflate did not
+//! shrink the file, patches the local header, and finally writes all central
+//! records plus the EOCD (with ZIP64 records only when needed). No data
+//! descriptor is emitted. Output is always supplied as an uncommitted
+//! `PendingFile`, so a writer error leaves only a temporary file that Drop
+//! removes. Names are UTF-8 only in this profile.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -23,45 +54,90 @@ use crate::archive::cp437;
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
+// Record signatures (little-endian four-byte values at the start of each record).
+/// Local file header signature (`PK\x03\x04`).
 const LFH_SIGNATURE: u32 = 0x0403_4b50;
+/// Central directory file header signature (`PK\x01\x02`).
 const CDH_SIGNATURE: u32 = 0x0201_4b50;
+/// End-of-central-directory signature (`PK\x05\x06`).
 const EOCD_SIGNATURE: u32 = 0x0605_4b50;
+/// ZIP64 end-of-central-directory record signature.
 const ZIP64_EOCD_SIGNATURE: u32 = 0x0606_4b50;
+/// ZIP64 end-of-central-directory locator signature.
 const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
+/// Extra-field header ID carrying ZIP64 uncompressed/compressed sizes and offsets.
 const ZIP64_EXTRA_ID: u16 = 0x0001;
+/// WinZip AES extra-field header ID; always rejected in this profile.
 const AES_EXTRA_ID: u16 = 0x9901;
+/// PKWARE strong-encryption extra-field header ID; always rejected.
 const STRONG_ENCRYPTION_EXTRA_ID: u16 = 0x0017;
+/// Info-ZIP Unicode Path extra field; accepted only when bit 11 is also set.
 const UNICODE_PATH_EXTRA_ID: u16 = 0x7075;
+/// General-purpose flag bit 3: CRC-32 and sizes are in a data descriptor.
 const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+/// General-purpose flag bit 11: filename bytes are UTF-8.
 const FLAG_UTF8: u16 = 0x0800;
+/// Flags accepted by this profile: descriptor + UTF-8 + the two Deflate hint
+/// bits. Encryption (bit 0), patched data, strong encryption and unknown bits
+/// are outside the whitelist and rejected as a group.
 const ALLOWED_FLAGS: u16 = FLAG_DATA_DESCRIPTOR | FLAG_UTF8 | 0x0006;
+/// Compression method 0: stored (uncompressed) bytes.
 const METHOD_STORE: u16 = 0;
+/// Compression method 8: raw Deflate stream.
 const METHOD_DEFLATE: u16 = 8;
+/// 32-bit ZIP field sentinel where a ZIP64 value is required.
 const ZIP64_U32_LIMIT: u64 = u32::MAX as u64;
+/// Maximum bytes that can contain a valid EOCD: fixed record + maximum comment.
 const MAX_EOCD_SIZE: usize = 22 + 65_535;
+/// Streaming buffer size for copying/decompressing entry payloads.
 const COPY_BUFFER_SIZE: usize = 64 * 1024;
+/// ZIP host-system code for Unix (`version made by` high byte).
 const UNIX_HOST: u8 = 3;
+/// Version-made-by value written by this implementation: Unix host, spec 2.0.
 const VERSION_MADE_BY: u16 = 0x0314;
+/// Bit mask selecting the Unix file-type bits in external attributes.
 const FILE_TYPE_MASK: u32 = 0o170000;
+/// Unix `S_IFREG` file type (regular file).
 const FILE_TYPE_REGULAR: u32 = 0o100000;
+/// Unix `S_IFDIR` file type (directory).
 const FILE_TYPE_DIRECTORY: u32 = 0o040000;
+/// Unix `S_IFLNK` file type (symbolic link); rejected as an entry.
 const FILE_TYPE_SYMLINK: u32 = 0o120000;
+/// Mode written for directory entries (regular directory, 0755 permissions).
 const DEFAULT_DIRECTORY_MODE: u32 = 0o040755;
+/// Mode written for non-executable regular files.
 const DEFAULT_FILE_MODE: u32 = 0o100644;
+/// Mode written for executable regular files.
 const EXECUTABLE_FILE_MODE: u32 = 0o100755;
 
 /// Broken-down UTC DOS timestamp stored by a ZIP entry.
+///
+/// ZIP stores local-time-like DOS fields with two-second resolution: the date
+/// packs year-1980/month/day and the time packs hour/minute/second-pair. This
+/// implementation interprets and writes those fields as **UTC** for
+/// deterministic listings and reproducible archives; it does not attempt to
+/// recover a creator's local timezone. Values outside 1980-01-01 through
+/// 2107-12-31 23:59:58 are clamped on creation (or become [`None`] when the
+/// stored fields themselves are invalid on read).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ZipTime {
+    /// Full year in the representable range 1980..=2107.
     year: u16,
+    /// Month in 1..=12.
     month: u8,
+    /// Day of month in 1..=31 for the represented month/year.
     day: u8,
+    /// Hour in 0..=23.
     hour: u8,
+    /// Minute in 0..=59.
     minute: u8,
+    /// Even second in 0..=58 (DOS has two-second granularity).
     second: u8,
 }
 
 impl ZipTime {
+    /// Minimum writable timestamp, used for missing/pre-1980 times, DOS zero
+    /// dates, and `--reproducible` output.
     const MIN: Self = Self {
         year: 1980,
         month: 1,
@@ -70,6 +146,7 @@ impl ZipTime {
         minute: 0,
         second: 0,
     };
+    /// Maximum writable timestamp, used when a source time is after 2107.
     const MAX: Self = Self {
         year: 2107,
         month: 12,
@@ -79,6 +156,13 @@ impl ZipTime {
         second: 58,
     };
 
+    /// Converts an optional host modification time into a writable DOS time.
+    ///
+    /// `reproducible` short-circuits to [`Self::MIN`]. Otherwise a missing time,
+    /// a time before the Unix epoch, or a pre-1980 time maps to the minimum;
+    /// years after 2107 map to the maximum. Seconds are truncated to even
+    /// values because the DOS second field stores pairs. No timezone lookup is
+    /// performed: the `SystemTime` is treated as UTC.
     fn from_system_time(time: Option<SystemTime>, reproducible: bool) -> Self {
         if reproducible {
             return Self::MIN;
@@ -109,6 +193,12 @@ impl ZipTime {
         }
     }
 
+    /// Decodes and validates DOS date/time fields.
+    ///
+    /// Returns `None` for invalid month/day (including leap-day checks), hour,
+    /// minute, or a second-pair value above 29. Invalid fields are treated as
+    /// "no usable mtime" by the reader rather than rejecting a whole archive;
+    /// creation always writes valid fields.
     fn from_dos(date: u16, time: u16) -> Option<Self> {
         let year = 1980 + (date >> 9);
         let month = ((date >> 5) & 0x0F) as u8;
@@ -135,6 +225,10 @@ impl ZipTime {
         })
     }
 
+    /// Packs the validated breakdown into `(date, time)` little-endian fields.
+    ///
+    /// The caller only constructs values through the range-checked paths above,
+    /// so year/mode bit widths are guaranteed to fit without masking surprises.
     fn to_dos(self) -> (u16, u16) {
         let date = ((self.year - 1980) << 9) | (u16::from(self.month) << 5) | u16::from(self.day);
         let time = (u16::from(self.hour) << 11)
@@ -144,6 +238,9 @@ impl ZipTime {
     }
 
     /// Converts this timestamp to a UTC `SystemTime`.
+    ///
+    /// Returns `None` only on arithmetic/`SystemTime` overflow; all values
+    /// constructed by this type are in the 1980..=2107 range and normally fit.
     pub fn to_system_time(self) -> Option<SystemTime> {
         let days = days_from_civil(
             i64::from(self.year),
@@ -160,6 +257,7 @@ impl ZipTime {
 }
 
 impl std::fmt::Display for ZipTime {
+    /// Formats as `YYYY-MM-DD HH:MM:SS` in UTC (no fractional part exists).
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
@@ -179,6 +277,7 @@ pub struct ZipCreateOptions {
 }
 
 impl Default for ZipCreateOptions {
+    /// Profile defaults: Deflate level 6 and source timestamps preserved.
     fn default() -> Self {
         Self {
             level: 6,
@@ -232,26 +331,49 @@ pub struct ZipInfo {
 }
 
 /// A parsed ZIP entry with validated local header information.
+///
+/// Instances are produced only by [`ZipArchive::open`] after both the central
+/// directory and the corresponding local header have passed validation. The
+/// raw name bytes are retained for local-header comparison; `name` is the
+/// decoded UTF-8/CP437 display name; `path` is the host-validated destination.
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
+    /// Decoded archive name exactly as stored (including a directory's trailing `/`).
     name: String,
+    /// Raw filename bytes; local headers must repeat these bytes exactly.
     name_bytes: Vec<u8>,
+    /// Host-validated normalized path used for extraction.
     path: SafePath,
+    /// File/directory classification (links/special types were rejected).
     kind: EntryKind,
+    /// Whitelisted compression method (`STORE` or `DEFLATE`).
     method: u16,
+    /// General-purpose flags accepted by the profile (kept for diagnostics and
+    /// for data-descriptor handling).
     flags: u16,
+    /// CRC-32 declared by the central directory and verified during copy/test.
     crc32: u32,
+    /// Declared compressed payload length.
     compressed_size: u64,
+    /// Declared uncompressed payload length.
     uncompressed_size: u64,
+    /// Offset of the local file header from archive start.
     local_header_offset: u64,
+    /// Computed after local-header validation: start of compressed payload.
     data_offset: u64,
+    /// DOS timestamp when its fields are valid.
     modified: Option<ZipTime>,
+    /// Unix permission/type bits when the archive host is Unix.
     unix_mode: Option<u32>,
+    /// Whether any central-directory field required ZIP64 extras/sentinels.
     uses_zip64: bool,
 }
 
 impl ZipEntry {
-    /// Returns the validated destination path.
+    /// Returns the host-safe destination path derived from the archive name.
+    ///
+    /// This is the path used by `extract`; it has already passed `SafePath`
+    /// (traversal, separators, NUL and Windows alias checks).
     pub fn safe_path(&self) -> &SafePath {
         &self.path
     }
@@ -261,22 +383,25 @@ impl ZipEntry {
         self.kind
     }
 
-    /// Returns the compression method ID.
+    /// Returns the compression method ID (0 Store or 8 Deflate for accepted entries).
     pub const fn method(&self) -> u16 {
         self.method
     }
 
     /// Returns the declared uncompressed size.
+    ///
+    /// The value was checked against limits and is rechecked against actual
+    /// decoded bytes; it is not trusted as an allocation bound by itself.
     pub const fn uncompressed_size(&self) -> u64 {
         self.uncompressed_size
     }
 
-    /// Returns the compressed data size.
+    /// Returns the compressed payload size from the central directory.
     pub const fn compressed_size(&self) -> u64 {
         self.compressed_size
     }
 
-    /// Returns the expected CRC-32.
+    /// Returns the expected CRC-32 from the central directory.
     pub const fn crc32(&self) -> u32 {
         self.crc32
     }
@@ -287,32 +412,61 @@ impl ZipEntry {
     }
 
     /// Returns the Unix mode bits stored by a Unix host, if any.
+    ///
+    /// Extraction uses only the executable bits from this value; setuid/setgid/
+    /// sticky and group/world write bits are never restored.
     pub const fn unix_mode(&self) -> Option<u32> {
         self.unix_mode
     }
 
-    /// Returns whether this entry uses ZIP64 fields.
+    /// Returns whether this entry used ZIP64 extra fields or sentinel values.
     pub const fn uses_zip64(&self) -> bool {
         self.uses_zip64
     }
 
     /// Returns the archive name with control characters escaped for display.
+    ///
+    /// Printable Unicode is retained; control characters become `\u{XXXX}` so a
+    /// crafted filename cannot inject terminal escape sequences into `list`.
     pub fn display_name(&self) -> String {
         escape_display(&self.name)
     }
 }
 
 /// An opened ZIP archive with validated central and local headers.
+///
+/// The struct owns the reader for the lifetime of the parsed entry index. All
+/// metadata is validated in `open`; payload bytes are still untrusted until
+/// `copy_entry` verifies size and CRC. `entries` is kept in central-directory
+/// order and has unique normalized paths.
 #[derive(Debug)]
 pub struct ZipArchive<R> {
+    /// Seekable archive input used for random access to headers/payloads.
     reader: R,
+    /// Validated entry index in central-directory order.
     entries: Vec<ZipEntry>,
+    /// True when the archive used ZIP64 end/locator records.
     zip64: bool,
+    /// Archive comment length from the validated EOCD.
     comment_length: u16,
 }
 
 impl<R: Read + Seek> ZipArchive<R> {
     /// Opens and validates a ZIP archive without writing any output.
+    ///
+    /// The method is deliberately strict and random-access based: the file
+    /// length is measured, the EOCD is found from EOF backwards, central
+    /// records are parsed and bounded, then every local header is checked
+    /// before returning. It rejects prefixed/SFX archives (the first record
+    /// must be a local header, or the archive must be the canonical empty
+    /// EOCD-only form), multi-disk markers, encrypted/patching flags/methods,
+    /// unsupported compression methods, unsafe or duplicate names, links and
+    /// special Unix types, and local/central contradictions. Limits are applied
+    /// to entry count, names/paths, per-entry size and declared total size.
+    ///
+    /// `list`/`info` can use the returned index without touching payload data;
+    /// `test`/`extract` later stream and checksum each payload through the same
+    /// reader. The function itself never writes filesystem output.
     pub fn open(mut reader: R, limits: &Limits) -> Result<Self, RnError> {
         let archive_len = reader
             .seek(SeekFrom::End(0))
@@ -324,6 +478,8 @@ impl<R: Read + Seek> ZipArchive<R> {
         let tail_len = usize::try_from(archive_len.min(MAX_EOCD_SIZE as u64))
             .map_err(|_| invalid_format("archive is too large for this platform"))?;
         let tail_start = archive_len - tail_len as u64;
+        // EOCD can be preceded by a comment of up to 65535 bytes; scan only
+        // that suffix rather than loading an arbitrarily large archive.
         let mut tail = vec![0_u8; tail_len];
         read_exact_at(&mut reader, tail_start, &mut tail, archive_len)?;
         let rel_eocd = find_eocd(&tail)
@@ -345,10 +501,15 @@ impl<R: Read + Seek> ZipArchive<R> {
             || total_entries16 == u16::MAX
             || cd_size32 == u32::MAX
             || cd_offset32 == u32::MAX;
+        // `boundary` is the first byte after the central directory: EOCD, or
+        // ZIP64 EOCD when those records are present. Every data/header range is
+        // required to end at or before this boundary.
         let mut zip64 = false;
         let mut boundary = eocd_offset;
 
         if needs_zip64 {
+            // ZIP64 records sit immediately before the fixed EOCD: locator
+            // (20 bytes) then ZIP64 EOCD record. Validate ranges before reads.
             if eocd_offset < 20 {
                 return Err(corrupt("ZIP64 locator is missing"));
             }
@@ -377,6 +538,8 @@ impl<R: Read + Seek> ZipArchive<R> {
                     "ZIP64 end of central directory signature is invalid",
                 ));
             }
+            // Size covers bytes after the first 12 (signature + size field);
+            // require at least the fixed 44-byte body and bound it by locator.
             let record_size = le_u64(&z64, 4);
             if record_size < 44
                 || z64_offset
@@ -412,6 +575,9 @@ impl<R: Read + Seek> ZipArchive<R> {
             ));
         }
 
+        // Reject archives with a non-ZIP prefix (SFX, embedded ZIP inside an
+        // executable, etc.) before trusting any relative offsets. A canonical
+        // empty archive starts directly with its EOCD, which is also allowed.
         let mut first = [0_u8; 4];
         read_exact_at(&mut reader, 0, &mut first, archive_len)?;
         let first_signature = le_u32(&first, 0);
@@ -434,6 +600,9 @@ impl<R: Read + Seek> ZipArchive<R> {
             });
         }
 
+        // Central directory must be wholly below the end records and the
+        // declared count must be plausible for its byte size (minimum 46 bytes
+        // per fixed header), preventing huge preallocation/loops on lying counts.
         let cd_end = cd_offset
             .checked_add(cd_size)
             .filter(|&end| end <= boundary)
@@ -450,6 +619,9 @@ impl<R: Read + Seek> ZipArchive<R> {
             ));
         }
 
+        // Parse the complete central directory before touching local headers;
+        // this lets us reject cross-entry issues (duplicates/limits) first and
+        // keeps every later seek anchored to validated absolute offsets.
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         let mut total_uncompressed = 0_u64;
@@ -478,6 +650,8 @@ impl<R: Read + Seek> ZipArchive<R> {
             let external_attributes = le_u32(&fixed, 38);
             let local_offset32 = le_u32(&fixed, 42);
 
+            // Variable name/extra/comment lengths are untrusted 16-bit values;
+            // bound the complete record before reading it into vectors.
             let next = pos
                 .checked_add(46)
                 .and_then(|value| value.checked_add(name_len))
@@ -490,6 +664,9 @@ impl<R: Read + Seek> ZipArchive<R> {
                 read_vec_at(&mut reader, pos + 46 + name_len, extra_len, archive_len)?;
             pos = next;
 
+            // Reject encryption/patching/unknown flags before interpreting
+            // names or payload sizes. Method support is checked separately so
+            // `unsupported-method` stays distinguishable from flag rejects.
             if flags & !ALLOWED_FLAGS != 0 {
                 return Err(RnError::new(
                     ErrorCode::UnsupportedFeature,
@@ -504,9 +681,14 @@ impl<R: Read + Seek> ZipArchive<R> {
                     format!("ZIP compression method {method} is not supported"),
                 ));
             }
+            // A name with explicit UTF-8 bit must be valid UTF-8; otherwise the
+            // deterministic CP437 fallback is used. Backslash is rejected for
+            // cross-platform path consistency (ZIP names use `/`).
             let name = decode_name(&name_bytes, flags & FLAG_UTF8 != 0)?;
             validate_entry_name(&name)?;
 
+            // ZIP64 fields are present only for the specific central fields
+            // whose 32-bit slot is the sentinel; parse in specification order.
             let needs_uncompressed = uncompressed32 == u32::MAX;
             let needs_compressed = compressed32 == u32::MAX;
             let needs_offset = local_offset32 == u32::MAX;
@@ -555,6 +737,8 @@ impl<R: Read + Seek> ZipArchive<R> {
 
             let (unix_mode, is_directory) =
                 classify_attributes(version_made_by, external_attributes, name.ends_with('/'))?;
+            // Directory names conventionally end in `/`. Strip only that
+            // marker for path validation; preserve raw name for display.
             let trimmed_name = if name.ends_with('/') {
                 &name[..name.len() - 1]
             } else {
@@ -564,6 +748,9 @@ impl<R: Read + Seek> ZipArchive<R> {
                 return Err(policy_error("ZIP entry name must not be empty"));
             }
             let path = SafePath::parse(Path::new(trimmed_name))?;
+            // Limits are charged on encoded name bytes and normalized path
+            // length/components. `path_len` is a conservative display-length
+            // proxy for the already-validated path.
             let name_len_u64 = name_bytes.len() as u64;
             let path_len = path.as_path().to_string_lossy().len() as u64;
             limits.check_name_bytes(name_len_u64)?;
@@ -578,6 +765,8 @@ impl<R: Read + Seek> ZipArchive<R> {
             if !seen.insert(path.as_path().to_path_buf()) {
                 return Err(policy_error("duplicate ZIP entry path"));
             }
+            // Invalid DOS fields are retained as an unknown time (None), not a
+            // reason to reject an otherwise structurally valid entry.
             let modified = ZipTime::from_dos(dos_date, dos_time);
             entries.push(ZipEntry {
                 name,
@@ -600,9 +789,14 @@ impl<R: Read + Seek> ZipArchive<R> {
                 uses_zip64: needs_uncompressed || needs_compressed || needs_offset || needs_disk,
             });
         }
+        // A count that finished before EOF leaves unparsed central bytes; a
+        // count with extra records would have failed bounds above. Require the
+        // directory to be consumed exactly.
         if pos != cd_end {
             return Err(corrupt("central directory has unconsumed bytes"));
         }
+        // Only now seek to local headers and fill in `data_offset`, validating
+        // that local names/flags/method/sizes agree with the central index.
         for entry in &mut entries {
             validate_local_header(&mut reader, archive_len, entry, cd_offset)?;
         }
@@ -618,11 +812,19 @@ impl<R: Read + Seek> ZipArchive<R> {
     }
 
     /// Returns the validated entries in central-directory order.
+    ///
+    /// This is read-only metadata; payload verification still happens in
+    /// `test`/`extract`.
     pub fn entries(&self) -> &[ZipEntry] {
         &self.entries
     }
 
     /// Returns archive-level summary information.
+    ///
+    /// Totals sum declared sizes of regular files only (directories carry no
+    /// payload). The saturating addition is for display/statistics; strict
+    /// per-entry and cumulative limits were already enforced in `open`. The
+    /// result does not verify payload CRCs.
     pub fn info(&self) -> ZipInfo {
         let mut uncompressed_size = 0_u64;
         let mut compressed_size = 0_u64;
@@ -642,6 +844,12 @@ impl<R: Read + Seek> ZipArchive<R> {
     }
 
     /// Verifies every regular file without writing extracted output.
+    ///
+    /// Each payload is fully decoded into `io::sink()` through the same
+    /// size/CRC path used for extraction, checking cancellation between entries
+    /// and between decompression chunks. Directories have no payload to verify.
+    /// The archive reader is left at an unspecified position; `extract` seeks
+    /// to each entry explicitly, so a test can be followed by extraction.
     pub fn test(&mut self, cancel: &CancelToken) -> Result<TestSummary, RnError> {
         let Self {
             reader, entries, ..
@@ -663,6 +871,15 @@ impl<R: Read + Seek> ZipArchive<R> {
     }
 
     /// Extracts entries into a confined destination directory.
+    ///
+    /// Entries are processed in central-directory order. Directories are
+    /// created with no-follow confinement; regular files go through a fresh
+    /// [`PendingFile`], bounded decode, CRC/size verification, safe metadata,
+    /// and only then `commit`. With `overwrite == false`, an existing file is
+    /// never replaced. A failure after one or more files committed returns an
+    /// `RnError` with the original code but a message explicitly saying the
+    /// extraction is incomplete after N committed files; already committed
+    /// files are not rolled back (there is no whole-archive transaction).
     pub fn extract(
         &mut self,
         target: &TargetDir,
@@ -712,6 +929,22 @@ impl<R: Read + Seek> ZipArchive<R> {
 }
 
 /// Creates a ZIP archive from validated sources into an uncommitted output.
+///
+/// The output is rewound/truncated first and must be a seekable, exclusive
+/// [`PendingFile`] supplied by `TargetDir::create_file`; this function never
+/// publishes it. `level` 0 writes Store for every file; levels 1..=9 try raw
+/// Deflate and fall back to Store when the compressed payload is not smaller.
+/// Files are streamed once into Deflate and, only on fallback, a second time
+/// into Store (with the same source-change verification). Directories are
+/// zero-byte Store entries ending in `/`.
+///
+/// Local headers are reserved with zero CRC/sizes, payload is written, then
+/// `patch_local_header` fills the real values and the central directory is
+/// appended after all entries. A data descriptor is never emitted because the
+/// output is seekable. ZIP64 local/central extras and end records are emitted
+/// only when the relevant values cross 32-bit sentinels or the entry count
+/// reaches 0xFFFF. Any error returns with the temporary file still uncommitted;
+/// the caller's `PendingFile` drop removes it.
 pub fn create_zip(
     output: &mut PendingFile,
     sources: &[SourceEntry],
@@ -724,6 +957,8 @@ pub fn create_zip(
             "ZIP compression level must be between 0 and 9",
         ));
     }
+    // The PendingFile is freshly created, but make the contract explicit:
+    // reusing a scratch file cannot leave a stale prefix or unbounded old tail.
     output.truncate(0)?;
     output.seek(SeekFrom::Start(0))?;
 
@@ -737,11 +972,15 @@ pub fn create_zip(
         let local_offset = output.stream_position()?;
         match source.kind {
             EntryKind::Directory => {
+                // Directory entries have no payload; names get a trailing `/`
+                // both for convention and for consumers that classify by name.
                 let name = format!("{}/", source.stored_path);
                 let name_bytes = name.as_bytes();
                 if name_bytes.len() > usize::from(u16::MAX) {
                     return Err(policy_error("ZIP entry name is too long"));
                 }
+                // Reserve a local header. For normal entries the size fields
+                // stay zero until `patch_local_header` writes the final values.
                 write_local_header(
                     output,
                     20,
@@ -770,7 +1009,12 @@ pub fn create_zip(
                 if name_bytes.len() > usize::from(u16::MAX) {
                     return Err(policy_error("ZIP entry name is too long"));
                 }
+                // ZIP64 decision is based on the source's snapshot size; a
+                // file whose final size crossed the limit during the read is
+                // already rejected as changed.
                 let zip64 = source.size >= ZIP64_U32_LIMIT;
+                // Zero-length files never benefit from Deflate; level 0 is the
+                // explicit Store request. Other files optimistically try Deflate.
                 let initial_method = if options.level == 0 || source.size == 0 {
                     METHOD_STORE
                 } else {
@@ -785,11 +1029,18 @@ pub fn create_zip(
                     name_bytes,
                     zip64,
                 )?;
+                // The header is reserved before data so its offset is known for
+                // central records; data_start is also the rewind point for the
+                // Store fallback below.
                 let data_start = output.stream_position()?;
                 let (method, crc32, written, compressed_size) = if initial_method == METHOD_DEFLATE
                 {
                     let (crc32, written, compressed) =
                         deflate_source(output, source, options.level, data_start, cancel)?;
+                    // Deflate that did not shrink the payload is discarded: rewind
+                    // to the reserved data area, truncate the encoded tail, and
+                    // rewrite the original bytes as Store so the header's method
+                    // can be patched to Store consistently.
                     if compressed >= written {
                         output.seek(SeekFrom::Start(data_start))?;
                         output.truncate(data_start)?;
@@ -803,9 +1054,15 @@ pub fn create_zip(
                     let (crc32, written) = store_source(output, source, cancel)?;
                     (METHOD_STORE, crc32, written, written)
                 };
+                // The store/deflate helpers already compared reopened metadata;
+                // this final equality guards the value used for the header and
+                // central record against any arithmetic/flow mismatch.
                 if written != source.size {
                     return Err(source_changed("source file size changed while archiving"));
                 }
+                // Fill method/CRC/sizes into the placeholder local header in
+                // place; leaving the stream at the end keeps the next local
+                // header contiguous with the payload.
                 patch_local_header(
                     output,
                     &LocalPatch {
@@ -825,6 +1082,8 @@ pub fn create_zip(
                 total_compressed = total_compressed
                     .checked_add(compressed_size)
                     .ok_or_else(|| limit_error("total compressed size overflows"))?;
+                // The collector checked the snapshot total; this re-check covers
+                // actual bytes written (which are required to equal the snapshot).
                 limits.check_total_size(total_uncompressed)?;
                 records.push(CentralRecord {
                     name,
@@ -846,6 +1105,8 @@ pub fn create_zip(
         }
     }
 
+    // Central directory starts after the last file payload. It is the first
+    // byte that local-header data ranges must stay below.
     let cd_offset = output.stream_position()?;
     for record in &records {
         write_central_record(output, record)?;
@@ -853,11 +1114,15 @@ pub fn create_zip(
     let cd_end = output.stream_position()?;
     let cd_size = cd_end - cd_offset;
     let entries = records.len() as u64;
+    // ZIP64 end records are needed when any count/offset/size does not fit in
+    // its 32-bit/16-bit fixed field, or when an entry already used ZIP64.
     let needs_zip64 = entries >= u64::from(u16::MAX)
         || cd_offset >= ZIP64_U32_LIMIT
         || cd_size >= ZIP64_U32_LIMIT
         || records.iter().any(|record| record.zip64);
     if needs_zip64 {
+        // ZIP64 EOCD record (fixed 56 bytes, with record-size field 44) is
+        // followed by its 20-byte locator; EOCD below then uses sentinel fields.
         let z64_offset = output.stream_position()?;
         let mut z64 = [0_u8; 56];
         put_u32(&mut z64, 0, ZIP64_EOCD_SIGNATURE);
@@ -878,6 +1143,8 @@ pub fn create_zip(
         put_u32(&mut locator, 16, 1);
         output.write_all(&locator).map_err(write_failure)?;
     }
+    // Fixed EOCD: disk fields are zero (single disk). In ZIP64 mode this
+    // implementation writes all sentinels and the locator provides full values.
     let mut eocd = [0_u8; 22];
     put_u32(&mut eocd, 0, EOCD_SIGNATURE);
     put_u16(&mut eocd, 4, 0);
@@ -929,6 +1196,13 @@ pub fn create_zip(
 
 /// Collects inputs, opens the confined output parent and atomically creates a
 /// ZIP archive at `output_path`.
+///
+/// This is the CLI-facing convenience composition: validate output/input
+/// containment, collect a deterministic source snapshot, open the output
+/// parent as a [`TargetDir`], reserve the archive name through `create_file`,
+/// run [`create_zip`] on the uncommitted file, and commit only on success. It
+/// creates no parent directories and does not replace an existing archive
+/// unless `overwrite` is true.
 pub fn create_zip_file(
     output_path: &Path,
     inputs: &[PathBuf],
@@ -955,6 +1229,11 @@ pub fn create_zip_file(
 }
 
 /// Opens a ZIP archive and extracts it into an existing confined directory.
+///
+/// A library-side convenience wrapper using fresh default limits and a private
+/// cancellation token. The destination directory must already exist; the
+/// archive is fully validated before `TargetDir` is opened for writes so a
+/// malformed archive cannot even cause destination probing.
 pub fn extract_zip_file(
     archive_path: &Path,
     destination: &Path,
@@ -973,6 +1252,11 @@ pub fn extract_zip_file(
     archive.extract(&target, overwrite, &cancel)
 }
 
+/// Metadata retained while writing until the central directory is emitted.
+///
+/// `name` includes the trailing `/` for directories. Sizes are actual bytes
+/// written, not just source claims; `zip64` records whether the local header
+/// used ZIP64 fields so the central/end records stay consistent with it.
 #[derive(Debug)]
 struct CentralRecord {
     name: String,
@@ -987,6 +1271,10 @@ struct CentralRecord {
     zip64: bool,
 }
 
+/// Values to write back into a reserved local header after payload creation.
+///
+/// `name_len` locates the ZIP64 extra payload after the fixed header and name;
+/// `header_offset` is the local header position; sizes/method/CRC are final.
 struct LocalPatch {
     header_offset: u64,
     name_len: usize,
@@ -997,6 +1285,14 @@ struct LocalPatch {
     uncompressed_size: u64,
 }
 
+/// Streams one source file through raw Deflate while computing CRC-32.
+///
+/// Returns `(crc32, uncompressed_bytes, compressed_bytes)`. The source is
+/// reopened, its metadata is compared with the collection snapshot before and
+/// after reading, bytes are counted with checked arithmetic, and a file that
+/// grows beyond its snapshot is rejected immediately. Cancellation is polled
+/// before every read/chunk. The output cursor is left immediately after the
+/// Deflate stream at `data_start + compressed_bytes`.
 fn deflate_source(
     output: &mut PendingFile,
     source: &SourceEntry,
@@ -1015,6 +1311,9 @@ fn deflate_source(
     let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
     let mut written = 0_u64;
     {
+        // Borrow the PendingFile for the encoder lifetime so `finish()` can
+        // flush the Deflate trailer; the payload offset/size is measured after
+        // the scope ends and the output cursor is visible again.
         let mut encoder = DeflateEncoder::new(&mut *output, Compression::new(u32::from(level)));
         loop {
             cancel.check()?;
@@ -1033,11 +1332,19 @@ fn deflate_source(
         }
         encoder.finish().map_err(write_failure)?;
     }
+    // The original open handle is re-inspected after the read; this catches
+    // in-place truncation/extension or mtime changes between snapshot and EOF.
     verify_source_after_read(source, &file.metadata().map_err(read_failure)?, written)?;
     let end = output.stream_position()?;
     Ok((crc.finalize(), written, end - data_start))
 }
 
+/// Streams one source file as uncompressed bytes while computing CRC-32.
+///
+/// Returns `(crc32, bytes_written)` and leaves the output cursor at the end of
+/// the payload. Like [`deflate_source`], it verifies the reopened file against
+/// the collection snapshot before and after reading and checks cancellation per
+/// chunk. It is used both for level 0 and for Deflate fallback.
 fn store_source(
     output: &mut PendingFile,
     source: &SourceEntry,
@@ -1072,6 +1379,12 @@ fn store_source(
     Ok((crc.finalize(), written))
 }
 
+/// Checks that a reopened source still matches the collection snapshot.
+///
+/// The comparison is intentionally conservative: the reopened path must still
+/// resolve to a regular file with the same length and (when available) the same
+/// modification time. This detects most replacement/truncation races; it is not
+/// an inode-identity lock, which is why the after-read check repeats it.
 fn verify_source_snapshot(
     source: &SourceEntry,
     metadata: &std::fs::Metadata,
@@ -1087,6 +1400,11 @@ fn verify_source_snapshot(
     Ok(())
 }
 
+/// Checks source invariants after the full payload was consumed.
+///
+/// Both the actual byte count and the reopened metadata must agree with the
+/// snapshot. Any disagreement is an `io-error` ("source changed") and causes
+/// the uncommitted archive to be abandoned by the caller.
 fn verify_source_after_read(
     source: &SourceEntry,
     metadata: &std::fs::Metadata,
@@ -1102,6 +1420,13 @@ fn verify_source_after_read(
     Ok(())
 }
 
+/// Writes a local file header placeholder and UTF-8 name (plus optional ZIP64 extra).
+///
+/// CRC-32 and sizes are written as zero (or 0xFFFFFFFF for ZIP64) and later
+/// patched by [`patch_local_header`]. Bit 11 is always set (the writer accepts
+/// only UTF-8 names), and the ZIP64 extra reserves both 64-bit size fields in
+/// uncompressed-then-compressed order. General-purpose flags never include a
+/// data descriptor because the writer later seeks back to patch.
 fn write_local_header(
     output: &mut PendingFile,
     version_needed: u16,
@@ -1136,6 +1461,13 @@ fn write_local_header(
     Ok(())
 }
 
+/// Patches reserved local-header fields with final method, CRC-32, and sizes.
+///
+/// Fixed offsets: method at +8, CRC at +14, compressed size at +18, uncompressed
+/// size at +22. In ZIP64 mode the fixed size fields remain 0xFFFFFFFF and the
+/// two u64 values live in the extra payload after the header (30 bytes + name +
+/// 4-byte extra header). After this call the stream cursor is at the last
+/// patched field, so callers seek to end before writing the next header.
 fn patch_local_header(output: &mut PendingFile, patch: &LocalPatch) -> Result<(), RnError> {
     let header_offset = patch.header_offset;
     write_at(output, header_offset + 8, &patch.method.to_le_bytes())?;
@@ -1167,11 +1499,23 @@ fn patch_local_header(output: &mut PendingFile, patch: &LocalPatch) -> Result<()
     Ok(())
 }
 
+/// Seeks to an absolute offset in the uncommitted output and writes `bytes`.
+///
+/// Used only for local-header patching; it never extends beyond already-written
+/// header storage because `offset` and lengths come from the reserved layout.
 fn write_at(output: &mut PendingFile, offset: u64, bytes: &[u8]) -> Result<(), RnError> {
     output.seek(SeekFrom::Start(offset))?;
     output.write_all(bytes).map_err(write_failure)
 }
 
+/// Writes one central-directory header, its UTF-8 name and a conditional ZIP64 extra.
+///
+/// The central directory records the actual local-header offset and final
+/// method/CRC/sizes. Each size/offset field that reaches the 32-bit sentinel is
+/// replaced by 0xFFFFFFFF and its u64 appears in the extra field in the fixed
+/// order: uncompressed, compressed, local-header offset. The external status
+/// carries Unix mode in the high 16 bits plus the DOS directory attribute for
+/// directories. Version-needed is 45 when ZIP64 was used, otherwise 20.
 fn write_central_record(output: &mut PendingFile, record: &CentralRecord) -> Result<(), RnError> {
     let name = record.name.as_bytes();
     if name.len() > usize::from(u16::MAX) {
@@ -1259,6 +1603,11 @@ fn write_central_record(output: &mut PendingFile, record: &CentralRecord) -> Res
     Ok(())
 }
 
+/// Decodes a ZIP entry name according to the explicit UTF-8 flag.
+///
+/// With bit 11 set, invalid UTF-8 is corrupt data (not a lossy replacement);
+/// without it the deterministic CP437 table is used. The resulting string is
+/// still checked by [`validate_entry_name`] and `SafePath` before use.
 fn decode_name(bytes: &[u8], utf8: bool) -> Result<String, RnError> {
     if utf8 {
         std::str::from_utf8(bytes)
@@ -1269,6 +1618,11 @@ fn decode_name(bytes: &[u8], utf8: bool) -> Result<String, RnError> {
     }
 }
 
+/// Rejects names that cannot be unambiguous ZIP paths in this profile.
+///
+/// Empty names, backslashes (ZIP uses `/`; treating `\` as data would create
+/// host-dependent path interpretation) and NUL bytes are policy errors. `.`/`..`,
+/// absolute/prefix forms and platform rules are handled next by `SafePath`.
 fn validate_entry_name(name: &str) -> Result<(), RnError> {
     if name.is_empty() || name.contains('\\') || name.contains('\0') {
         return Err(policy_error(
@@ -1278,6 +1632,11 @@ fn validate_entry_name(name: &str) -> Result<(), RnError> {
     Ok(())
 }
 
+/// Escapes Unicode control characters for safe one-line terminal output.
+///
+/// Printable characters (including non-ASCII letters) are kept; each control
+/// becomes `\u{XXXX}`. This is for `list`/diagnostics only, never for extracting
+/// or reconstructing a path.
 fn escape_display(name: &str) -> String {
     let mut result = String::with_capacity(name.len());
     for character in name.chars() {
@@ -1291,6 +1650,14 @@ fn escape_display(name: &str) -> String {
     result
 }
 
+/// Classifies Unix attributes and directory hints from central-directory fields.
+///
+/// Only a Unix host's high-16-bit mode is interpreted as a file type:
+/// symlinks and all non-regular/non-directory types are rejected, while a zero
+/// type means "type not recorded" and a regular/directory type is accepted. A
+/// directory is recognized by a trailing slash, Unix `S_IFDIR`, or the DOS
+/// directory bit 0x10. Returning `unix_mode` lets extraction preserve only
+/// executable bits; the stored mode itself is never blindly restored.
 fn classify_attributes(
     version_made_by: u16,
     external_attributes: u32,
@@ -1318,6 +1685,11 @@ fn classify_attributes(
     Ok((unix_mode, is_directory))
 }
 
+/// ZIP64 values extracted from one extra-field block.
+///
+/// A value is `Some` only when the corresponding fixed field used the 32-bit
+/// sentinel and the extra supplied it. `disk_start` is `u32` because the ZIP64
+/// disk-number slot is 4 bytes (unlike the 16-bit base field).
 #[derive(Debug, Default)]
 struct Zip64Extra {
     uncompressed: Option<u64>,
@@ -1326,6 +1698,15 @@ struct Zip64Extra {
     disk_start: Option<u32>,
 }
 
+/// Parses ZIP extra-field records while enforcing the security whitelist.
+///
+/// Records are `(id:u16, len:u16, data[len])` with checked bounds. For ID 0x0001
+/// (ZIP64), only fields required by the caller's sentinel flags are read, in
+/// spec order (uncompressed, compressed, local offset, disk start). AES and
+/// strong-encryption records are rejected as unsupported; the Info-ZIP Unicode
+/// Path record is accepted only when the name is already flagged UTF-8 (so its
+/// contents cannot silently change path semantics in the legacy fallback).
+/// Unknown non-encryption extras are ignored, as permitted by the profile.
 fn parse_extra(
     extra: &[u8],
     need_uncompressed: bool,
@@ -1368,6 +1749,8 @@ fn parse_extra(
                     result.disk_start = Some(le_u32(data, cursor));
                 }
             }
+            // Encryption markers could otherwise be accepted by a reader that
+            // treats the payload as ordinary compressed bytes.
             AES_EXTRA_ID | STRONG_ENCRYPTION_EXTRA_ID => {
                 return Err(unsupported_feature(
                     "encrypted ZIP entries are not supported",
@@ -1384,6 +1767,7 @@ fn parse_extra(
     Ok(result)
 }
 
+/// Reads one little-endian `u64` from a ZIP64 extra payload with bounds check.
 fn read_extra_u64(data: &[u8], cursor: &mut usize) -> Result<u64, RnError> {
     if *cursor + 8 > data.len() {
         return Err(corrupt("ZIP64 extra field is truncated"));
@@ -1393,6 +1777,17 @@ fn read_extra_u64(data: &[u8], cursor: &mut usize) -> Result<u64, RnError> {
     Ok(value)
 }
 
+/// Validates the local file header for one central-directory entry.
+///
+/// Steps: require the fixed 30-byte header and its variable fields to fit and
+/// end before the central directory; verify the signature, exact flags/method
+/// match and raw-name byte equality; resolve local ZIP64 extra values; compare
+/// CRC/compressed/uncompressed sizes. For data-descriptor entries (bit 3), the
+/// local CRC/sizes are allowed to be zero or to equal the central values; for
+/// all other entries they must equal exactly. Finally, require the compressed
+/// payload range to fit before the central directory and record `data_offset`.
+/// The data descriptor itself is not read or trusted; central-directory values
+/// are authoritative after this cross-check.
 fn validate_local_header<R: Read + Seek>(
     reader: &mut R,
     archive_len: u64,
@@ -1415,6 +1810,7 @@ fn validate_local_header<R: Read + Seek>(
     let uncompressed32 = le_u32(&fixed, 22);
     let name_len = u64::from(le_u16(&fixed, 26));
     let extra_len = u64::from(le_u16(&fixed, 28));
+    // Flags and method are security-relevant semantics, not optional hints.
     if flags != entry.flags || method != entry.method {
         return Err(corrupt(
             "local file header flags or method conflict with the central directory",
@@ -1428,6 +1824,8 @@ fn validate_local_header<R: Read + Seek>(
         .checked_add(extra_len)
         .filter(|&end| end <= cd_offset)
         .ok_or_else(|| corrupt("local file header extends past local data area"))?;
+    // Compare raw bytes, not decoded text, so a CP437/UTF-8 confusion or a
+    // NUL-suffix difference cannot make two different headers look equal.
     let local_name = read_vec_at(reader, name_offset, name_len, archive_len)?;
     if local_name != entry.name_bytes {
         return Err(corrupt(
@@ -1459,6 +1857,9 @@ fn validate_local_header<R: Read + Seek>(
     } else {
         u64::from(compressed32)
     };
+    // Descriptor writers often leave the local fields zero until after the
+    // payload; allow zero or exact central values, but never a third value.
+    // Non-descriptor entries must agree exactly.
     if flags & FLAG_DATA_DESCRIPTOR != 0 {
         if (crc != 0 && crc != entry.crc32)
             || (local_uncompressed != 0 && local_uncompressed != entry.uncompressed_size)
@@ -1481,6 +1882,8 @@ fn validate_local_header<R: Read + Seek>(
             "stored entry has different compressed and uncompressed sizes",
         ));
     }
+    // Bound the compressed payload using the central size; this also rejects
+    // overlaps with the central directory and impossible u64 ranges.
     let data_end = data_offset
         .checked_add(entry.compressed_size)
         .filter(|&end| end <= cd_offset)
@@ -1490,14 +1893,25 @@ fn validate_local_header<R: Read + Seek>(
     Ok(())
 }
 
+/// Counting/checking writer used while decoding one entry payload.
+///
+/// It wraps either a [`PendingFile`] (extract) or `io::sink()` (test), limits
+/// actual bytes to the declared uncompressed size, and updates an incremental
+/// CRC-32 over each accepted slice. The declared size is therefore enforced
+/// while streaming rather than after allocating the whole payload.
 struct EntrySink<'a, W: Write> {
+    /// Destination for verified decoded bytes (temporary file or sink).
     inner: &'a mut W,
+    /// Maximum bytes allowed by the central-directory declaration.
     expected: u64,
+    /// Bytes accepted so far; checked for overflow and against `expected`.
     written: u64,
+    /// Incremental CRC-32 updated in lockstep with bytes written.
     crc: Crc32,
 }
 
 impl<'a, W: Write> EntrySink<'a, W> {
+    /// Creates a zeroed sink with the declared uncompressed size as its cap.
     fn new(inner: &'a mut W, expected: u64) -> Self {
         Self {
             inner,
@@ -1507,6 +1921,12 @@ impl<'a, W: Write> EntrySink<'a, W> {
         }
     }
 
+    /// Accepts one decoded slice if it does not exceed the declared size.
+    ///
+    /// Overrun is reported as `corrupt-data` (the archive yielded more bytes
+    /// than its metadata promised). A destination write failure is `io-error`;
+    /// CRC bytes are counted only after the write succeeds so a failed partial
+    /// write cannot silently advance verification state.
     fn write_data(&mut self, data: &[u8]) -> Result<(), RnError> {
         let new_written = self
             .written
@@ -1529,6 +1949,16 @@ impl<'a, W: Write> EntrySink<'a, W> {
     }
 }
 
+/// Decodes and verifies one ZIP entry payload into `output`.
+///
+/// The reader is seeked to the validated `data_offset` and wrapped in a
+/// `take(compressed_size)` boundary so a misbehaving decoder can never read
+/// into the next structure. Store copies exactly the bounded range; Deflate
+/// uses raw `DeflateDecoder` and requires the decoder to consume the whole
+/// compressed range (trailing bytes inside the declared payload are rejected).
+/// After decoding, actual uncompressed size must equal the declaration and the
+/// incremental CRC-32 must equal the central value. On failure the caller's
+/// [`PendingFile`] is dropped/aborted by its owner; nothing is published.
 fn copy_entry<R: Read + Seek, W: Write>(
     reader: &mut R,
     entry: &ZipEntry,
@@ -1540,9 +1970,12 @@ fn copy_entry<R: Read + Seek, W: Write>(
         .seek(SeekFrom::Start(entry.data_offset))
         .map_err(|error| io_failure("failed to seek to entry data", error))?;
     let mut sink = EntrySink::new(output, entry.uncompressed_size);
+    // `Take` enforces the compressed range even if a future codec tries to
+    // over-read; all reads below go through this bounded view.
     let mut limited = reader.take(entry.compressed_size);
     match entry.method {
         METHOD_STORE => {
+            // Store is exactly the payload bytes; sizes must match before read.
             if entry.compressed_size != entry.uncompressed_size {
                 return Err(corrupt(
                     "stored entry has different compressed and uncompressed sizes",
@@ -1566,6 +1999,9 @@ fn copy_entry<R: Read + Seek, W: Write>(
             }
         }
         METHOD_DEFLATE => {
+            // Raw Deflate is used (ZIP wraps no zlib/gzip header). A decode error
+            // is archive corruption; an output that ends early/short is caught
+            // by the post-loop size check.
             let mut decoder = DeflateDecoder::new(&mut limited);
             let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
             loop {
@@ -1581,6 +2017,8 @@ fn copy_entry<R: Read + Seek, W: Write>(
                     }
                 }
             }
+            // Ensure the entire declared compressed range participated in the
+            // stream; otherwise trailing payload/appended bytes were ignored.
             if decoder.total_in() != entry.compressed_size {
                 return Err(corrupt(
                     "deflate stream did not consume all compressed data",
@@ -1614,6 +2052,13 @@ fn copy_entry<R: Read + Seek, W: Write>(
     Ok(())
 }
 
+/// Applies the profile's safe metadata to the temporary file before commit.
+///
+/// On Unix the final mode is owner read/write plus only the entry's executable
+/// bits (if a Unix host supplied a mode); setuid/setgid/sticky and group/world
+/// read/write bits are never restored. On all platforms the valid DOS UTC time
+/// (when present) becomes the temporary file's mtime. Failure aborts the
+/// caller's pending file before publication.
 fn apply_metadata(pending: &PendingFile, entry: &ZipEntry) -> Result<(), RnError> {
     #[cfg(unix)]
     if let Some(mode) = entry.unix_mode {
@@ -1627,6 +2072,12 @@ fn apply_metadata(pending: &PendingFile, entry: &ZipEntry) -> Result<(), RnError
     Ok(())
 }
 
+/// Finds the last EOCD signature in the (at most 65,557-byte) tail whose
+/// comment-length field exactly matches the bytes remaining to EOF.
+///
+/// Scanning backwards handles comments that themselves contain the signature;
+/// requiring the length to equal EOF also rejects a forged EOCD inside an
+/// arbitrary comment/trailer and forms the archive's trailing-data policy.
 fn find_eocd(tail: &[u8]) -> Option<usize> {
     if tail.len() < 22 {
         return None;
@@ -1637,6 +2088,12 @@ fn find_eocd(tail: &[u8]) -> Option<usize> {
     })
 }
 
+/// Bounds-checks, seeks to, and reads exactly `buffer.len()` bytes at `offset`.
+///
+/// Out-of-range requests are `corrupt-data` before any I/O; short reads after a
+/// bounds check indicate a concurrent truncation or reader failure and are
+/// reported as `io-error`. All absolute-offset reads in the reader use this
+/// helper so no structure read can escape the measured archive length.
 fn read_exact_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
@@ -1657,6 +2114,10 @@ fn read_exact_at<R: Read + Seek>(
         .map_err(|error| io_failure("failed to read ZIP structure", error))
 }
 
+/// Allocates a bounded buffer and reads `length` bytes at absolute `offset`.
+///
+/// Length came from a 16/32-bit field validated by callers; conversion to
+/// `usize` may still fail on 32-bit targets, which is reported as corrupt data.
 fn read_vec_at<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
@@ -1670,10 +2131,12 @@ fn read_vec_at<R: Read + Seek>(
     Ok(bytes)
 }
 
+/// Reads a little-endian `u16` at `offset`; callers guarantee the slice bounds.
 fn le_u16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
+/// Reads a little-endian `u32` at `offset`; callers guarantee the slice bounds.
 fn le_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
@@ -1683,6 +2146,7 @@ fn le_u32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
+/// Reads a little-endian `u64` at `offset`; callers guarantee the slice bounds.
 fn le_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes([
         bytes[offset],
@@ -1696,54 +2160,74 @@ fn le_u64(bytes: &[u8], offset: usize) -> u64 {
     ])
 }
 
+/// Writes a little-endian `u16` at `offset` in a fixed-size header buffer.
 fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Writes a little-endian `u32` at `offset` in a fixed-size header buffer.
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Writes a little-endian `u64` at `offset` in a fixed-size header buffer.
 fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Constructs an `invalid-format` error for input that is not a recognizably
+/// structured ZIP archive.
 fn invalid_format(message: &str) -> RnError {
     RnError::new(ErrorCode::InvalidFormat, message)
 }
 
+/// Constructs a `corrupt-data` error for a ZIP structure that is inconsistent,
+/// truncated, or fails an internal cross-check.
 fn corrupt(message: &str) -> RnError {
     RnError::new(ErrorCode::CorruptData, message)
 }
 
+/// Constructs an `unsupported-feature` error for disallowed ZIP flags/features.
 fn unsupported_feature(message: &str) -> RnError {
     RnError::new(ErrorCode::UnsupportedFeature, message)
 }
 
+/// Constructs a `policy-denied` error for names/attribute types outside the
+/// extraction and naming policy.
 fn policy_error(message: &str) -> RnError {
     RnError::new(ErrorCode::PolicyDenied, message)
 }
 
+/// Constructs a `limit-exceeded` error for an enforced resource bound.
 fn limit_error(message: &str) -> RnError {
     RnError::new(ErrorCode::LimitExceeded, message)
 }
 
+/// Constructs an `io-error` for a source file that no longer matches its
+/// collection snapshot; it is an environmental failure, not archive corruption.
 fn source_changed(message: &str) -> RnError {
     RnError::new(ErrorCode::IoError, message)
 }
 
+/// Maps an underlying I/O failure to `io-error` with a diagnostic prefix.
 fn io_failure(context: &str, error: std::io::Error) -> RnError {
     RnError::new(ErrorCode::IoError, format!("{context}: {error}"))
 }
 
+/// Maps a source-read I/O failure with the standard context.
 fn read_failure(error: std::io::Error) -> RnError {
     io_failure("failed to read input", error)
 }
 
+/// Maps an output-write I/O failure with the standard context.
 fn write_failure(error: std::io::Error) -> RnError {
     io_failure("failed to write ZIP output", error)
 }
 
+/// Returns the number of days in `month` for a proleptic Gregorian year.
+///
+/// The leap-year rule is the full Gregorian one (divisible by 4, except
+/// centuries not divisible by 400); used by DOS date validation.
 const fn days_in_month(year: u16, month: u8) -> u16 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -1756,6 +2240,13 @@ const fn days_in_month(year: u16, month: u8) -> u16 {
     }
 }
 
+/// Converts a proleptic Gregorian civil date to days since 1970-01-01.
+///
+/// Howard Hinnant's era-based algorithm: shift March to the start of the year,
+/// divide the year into 400-year eras, and compute day-of-era with the
+/// Gregorian leap pattern. It avoids `chrono` and matches the inverse below for
+/// all dates used by DOS times (including negative test days). No timezone
+/// state is involved.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
@@ -1766,6 +2257,11 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// Converts days since 1970-01-01 back to a Gregorian `(year, month, day)`.
+///
+/// This is the inverse of [`days_from_civil`]. The March-based month arithmetic
+/// lets leap-day handling be implicit in the era calculation; used by ZIP time
+/// conversion and display, and verified by a round-trip unit test.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
@@ -1792,6 +2288,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     #[test]
+    /// Civil-date conversion and its inverse agree on representative days.
     fn civil_date_conversion_round_trips() {
         for days in [-10_000, -1, 0, 1, 10_957, 20_000, 46_000] {
             let (year, month, day) = civil_from_days(days);
@@ -1802,6 +2299,7 @@ mod tests {
     }
 
     #[test]
+    /// DOS encoding round-trips a valid timestamp and rejects zero/invalid dates.
     fn dos_round_trip_and_range_validation() {
         let minimum = ZipTime::from_system_time(Some(UNIX_EPOCH), false);
         assert_eq!(minimum, ZipTime::MIN);
@@ -1817,6 +2315,7 @@ mod tests {
     }
 
     #[test]
+    /// Control characters in names become visible escapes in display output.
     fn display_escapes_control_characters() {
         assert_eq!(escape_display("normal.txt"), "normal.txt");
         assert_eq!(
@@ -1826,6 +2325,7 @@ mod tests {
     }
 
     #[test]
+    /// EOCD search requires the comment length to match EOF, scanning backwards.
     fn eocd_finder_requires_matching_comment_length() {
         let mut bytes = vec![0_u8; 22];
         bytes[0..4].copy_from_slice(&super::EOCD_SIGNATURE.to_le_bytes());

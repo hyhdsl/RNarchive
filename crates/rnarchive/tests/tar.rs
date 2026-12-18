@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//! Handcrafted tar and gzip fixtures for parser, security and extraction tests.
+//!
+//! Tests construct raw headers/payloads themselves so malformed typeflags,
+//! PAX records, GNU long names, trailing bytes and gzip member layouts can be
+//! controlled independently of the product writer. Small local helpers only
+//! fill the fixed header fields needed by these fixtures.
+
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -14,13 +21,16 @@ use rnarchive::archive::tar::{
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 use rnarchive_io::TargetDir;
 
+/// Serializes temporary directory names within this test process.
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Per-test unique temporary directory, removed when dropped.
 struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
+    /// Creates a fresh directory under the OS temp directory.
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "rnarchive-tar-test-{}-{}",
@@ -31,17 +41,20 @@ impl TempDir {
         Self { path }
     }
 
+    /// Returns the temporary directory root.
     fn path(&self) -> &Path {
         &self.path
     }
 }
 
 impl Drop for TempDir {
+    /// Best-effort recursive cleanup after each test.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
+/// One handcrafted tar header/payload specification.
 #[derive(Clone)]
 struct Entry {
     name: Vec<u8>,
@@ -55,6 +68,7 @@ struct Entry {
 }
 
 impl Entry {
+    /// Creates a regular-file entry with default 0644 mode and Store payload.
     fn new(name: impl Into<Vec<u8>>, data: impl Into<Vec<u8>>) -> Self {
         Self {
             name: name.into(),
@@ -68,6 +82,7 @@ impl Entry {
         }
     }
 
+    /// Creates a directory-type entry with 0755 mode and no payload.
     fn dir(name: impl Into<Vec<u8>>) -> Self {
         let mut entry = Self::new(name, Vec::new());
         entry.typeflag = b'5';
@@ -75,17 +90,21 @@ impl Entry {
         entry
     }
 
+    /// Creates an entry with an arbitrary typeflag and payload bytes; used for
+    /// links, special types, GNU long-name and PAX metadata records.
     fn special(name: impl Into<Vec<u8>>, typeflag: u8, data: impl Into<Vec<u8>>) -> Self {
         let mut entry = Self::new(name, data);
         entry.typeflag = typeflag;
         entry
     }
 
+    /// Creates a PAX `x` extension header carrying `payload`.
     fn pax(name: impl Into<Vec<u8>>, payload: Vec<u8>) -> Self {
         Self::special(name, b'x', payload)
     }
 }
 
+/// Writes an octal field with a terminating NUL for test headers.
 fn put_octal(field: &mut [u8], value: u64) {
     let width = field.len() - 1;
     let text = format!("{value:0width$o}");
@@ -93,6 +112,7 @@ fn put_octal(field: &mut [u8], value: u64) {
     field[width] = 0;
 }
 
+/// Builds one ustar/GNU test header block with valid checksum and zero ownership.
 fn header(entry: &Entry) -> [u8; 512] {
     let mut block = [0_u8; 512];
     block[..entry.name.len()].copy_from_slice(&entry.name);
@@ -120,6 +140,7 @@ fn header(entry: &Entry) -> [u8; 512] {
     block
 }
 
+/// Appends one header, payload and NUL padding to a growing fixture archive.
 fn append_entry(bytes: &mut Vec<u8>, entry: &Entry) {
     bytes.extend_from_slice(&header(entry));
     bytes.extend_from_slice(&entry.data);
@@ -127,6 +148,7 @@ fn append_entry(bytes: &mut Vec<u8>, entry: &Entry) {
     bytes.resize(bytes.len() + padding, 0);
 }
 
+/// Builds a tar fixture terminated by the required two zero blocks.
 fn build_tar(entries: &[Entry]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for entry in entries {
@@ -136,6 +158,8 @@ fn build_tar(entries: &[Entry]) -> Vec<u8> {
     bytes
 }
 
+/// Encodes one PAX record with its self-inclusive length; mirrors the format
+/// but is kept independent from production code so reader tests are not circular.
 fn pax_record(key: &str, value: &[u8]) -> Vec<u8> {
     let body = key.len() + 1 + value.len() + 1;
     let mut digits = 1;
@@ -154,22 +178,27 @@ fn pax_record(key: &str, value: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Gzip-compresses fixture bytes with a plain single-member encoder.
 fn gzip(data: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
     encoder.write_all(data).expect("write gzip data");
     encoder.finish().expect("finish gzip")
 }
 
+/// Parses fixture tar bytes with default limits.
 fn entries(bytes: Vec<u8>) -> Result<Vec<rnarchive::archive::tar::TarEntry>, RnError> {
     read_tar_entries(Cursor::new(bytes), &Limits::default())
 }
 
+/// Asserts a public error code from any fallible test operation.
 fn assert_code<T: std::fmt::Debug>(result: Result<T, RnError>, code: ErrorCode) {
     let error = result.expect_err("operation must fail");
     assert_eq!(error.code(), code, "{error}");
 }
 
 #[test]
+/// Exercises ustar prefix joining, GNU `L` longname resolution and PAX `path`
+/// replacement with a single independent fixture.
 fn reads_ustar_prefix_gnu_longname_and_pax_path() {
     let mut prefixed = Entry::new(b"file-with-a-long-name.txt".to_vec(), b"prefix".to_vec());
     prefixed.prefix = b"a/long/prefix".to_vec();
@@ -199,6 +228,9 @@ fn reads_ustar_prefix_gnu_longname_and_pax_path() {
 }
 
 #[test]
+/// Checks that only the profile's actionable PAX fields take effect: fractional
+/// mtime and size override, ownership/uname are accepted but ignored, and a
+/// global comment header is accepted without changing entries.
 fn pax_mtime_size_uid_and_global_comment_are_understood() {
     let mut pax = pax_record("mtime", b"1700000000.123456789");
     pax.extend_from_slice(&pax_record("size", b"4"));
@@ -224,6 +256,8 @@ fn pax_mtime_size_uid_and_global_comment_are_understood() {
 }
 
 #[test]
+/// Ensures all link/special types, GNU sparse, unknown PAX keywords, dangerous
+/// global keys and malformed timestamps fail with specific stable codes.
 fn rejects_links_special_sparse_and_unknown_pax_keywords() {
     for typeflag in *b"12346" {
         assert_code(
@@ -265,6 +299,8 @@ fn rejects_links_special_sparse_and_unknown_pax_keywords() {
 }
 
 #[test]
+/// Covers unsafe paths, normalized duplicates, corrupt header checksum/magic,
+/// non-tar input, truncation and non-zero directory payloads.
 fn rejects_unsafe_names_duplicates_and_malformed_headers() {
     for name in [
         b"../escape.txt".to_vec(),
@@ -308,6 +344,8 @@ fn rejects_unsafe_names_duplicates_and_malformed_headers() {
 }
 
 #[test]
+/// The trailer accepts extra zero blocks but rejects data after the end marker
+/// and an incomplete two-block marker.
 fn trailing_data_rules_accept_zero_padding_and_reject_non_zero_bytes() {
     let mut tar = build_tar(&[Entry::new(b"file.txt", b"payload".to_vec())]);
     tar.extend_from_slice(&[0_u8; 1024]);
@@ -322,6 +360,8 @@ fn trailing_data_rules_accept_zero_padding_and_reject_non_zero_bytes() {
 }
 
 #[test]
+/// A `./` directory marker is skipped while `./`-prefixed real entries are
+/// normalized without losing their safe path identity.
 fn root_directory_markers_are_ignored_and_names_are_normalized() {
     let tar = build_tar(&[
         Entry::dir(b"./".to_vec()),
@@ -336,6 +376,7 @@ fn root_directory_markers_are_ignored_and_names_are_normalized() {
 }
 
 #[test]
+/// Lowers each limit and verifies parser rejection before payloads are exposed.
 fn limits_are_checked_before_entry_data_is_exposed() {
     let tar = build_tar(&[
         Entry::new(b"first.txt", b"12345678".to_vec()),
@@ -369,6 +410,8 @@ fn limits_are_checked_before_entry_data_is_exposed() {
 }
 
 #[test]
+/// Splits one tar stream across two gzip members and appends trailing zero
+/// padding; both listing and test must drain/accept the concatenated stream.
 fn gzip_concatenated_members_and_zero_padding_are_accepted() {
     let tar = build_tar(&[
         Entry::new(b"dir/first.txt", b"first payload".to_vec()),
@@ -394,6 +437,8 @@ fn gzip_concatenated_members_and_zero_padding_are_accepted() {
 }
 
 #[test]
+/// Corrupts gzip's ISIZE trailer and truncates the stream, asserting corruption
+/// errors; also sanity-checks raw tar test and raw truncation.
 fn gzip_checksum_and_truncation_fail_without_committing_files() {
     let tar = build_tar(&[Entry::new(b"file.txt", b"payload".to_vec())]);
     let mut gz = gzip(&tar);
@@ -420,6 +465,9 @@ fn gzip_checksum_and_truncation_fail_without_committing_files() {
 }
 
 #[test]
+/// Exercises extract commit/no-overwrite/overwrite and the explicit
+/// `extraction incomplete after N committed files` message for a later unsafe
+/// entry, including proof that the escape target was never created.
 fn extraction_commits_files_and_reports_incomplete_after_later_failure() {
     let tar = build_tar(&[Entry::new(b"first.txt", b"first payload".to_vec())]);
     let temp = TempDir::new();
@@ -493,6 +541,7 @@ fn extraction_commits_files_and_reports_incomplete_after_later_failure() {
 }
 
 #[test]
+/// End-to-end gzip extraction preserves regular data and empty directories.
 fn tar_gz_extracts_the_same_tree_and_rejects_corrupt_members() {
     let tar = build_tar(&[
         Entry::dir(b"bundle/".to_vec()),
@@ -518,6 +567,7 @@ fn tar_gz_extracts_the_same_tree_and_rejects_corrupt_members() {
 }
 
 #[test]
+/// Cancelling before extraction reports `interrupted` and publishes no file.
 fn cancelled_extraction_commits_nothing() {
     let tar = build_tar(&[Entry::new(b"cancelled.txt", b"payload".to_vec())]);
     let temp = TempDir::new();
@@ -537,6 +587,8 @@ fn cancelled_extraction_commits_nothing() {
 }
 
 #[test]
+/// gzip FEXTRA/FNAME/FCOMMENT are accepted by the decoder but ignored for
+/// output-path decisions; only the tar entry name determines the path.
 fn gzip_optional_headers_are_accepted_but_do_not_determine_paths() {
     let tar = build_tar(&[Entry::new(b"real/path.txt", b"content".to_vec())]);
     let mut encoder = GzBuilder::new()
@@ -555,6 +607,7 @@ fn gzip_optional_headers_are_accepted_but_do_not_determine_paths() {
 
 #[cfg(unix)]
 #[test]
+/// Verifies Unix safe executable mode and whole-second mtime restoration.
 fn unix_extraction_restores_executable_bits_and_mtime() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, UNIX_EPOCH};

@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+//! Handcrafted ZIP fixtures and extraction/security regression tests.
+//!
+//! The fixtures assemble headers byte-by-byte instead of calling the product
+//! writer. That keeps parser tests independent of writer behavior and makes it
+//! possible to create deliberately conflicting, truncated, data-descriptor or
+//! ZIP64 layouts. All temporary trees are removed by `TempDir`'s `Drop`.
+
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -10,13 +17,16 @@ use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits};
 use rnarchive_io::TargetDir;
 use rnarchive_kernels::crc32;
 
+/// Serializes temporary directory names within this test process.
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Per-test unique directory under the OS temporary directory; removed on drop.
 struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
+    /// Creates the directory with a process-unique serialized name.
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "rnarchive-zip-test-{}-{}",
@@ -27,17 +37,20 @@ impl TempDir {
         Self { path }
     }
 
+    /// Returns the temporary directory root.
     fn path(&self) -> &Path {
         &self.path
     }
 }
 
 impl Drop for TempDir {
+    /// Best-effort recursive cleanup after each test.
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
+/// Minimal handcrafted ZIP entry: Store data plus overridable flags/attributes.
 #[derive(Clone)]
 struct TestEntry {
     name: Vec<u8>,
@@ -49,6 +62,7 @@ struct TestEntry {
 }
 
 impl TestEntry {
+    /// Creates an unflagged Unix regular-file entry with Store data.
     fn new(name: impl Into<Vec<u8>>, data: impl Into<Vec<u8>>) -> Self {
         Self {
             name: name.into(),
@@ -61,6 +75,8 @@ impl TestEntry {
     }
 }
 
+/// Built archive bytes plus offsets of local/central headers and EOCD, so tests
+/// can mutate or truncate specific structures without re-parsing product output.
 struct BuiltZip {
     bytes: Vec<u8>,
     local_headers: Vec<usize>,
@@ -69,19 +85,27 @@ struct BuiltZip {
 }
 
 impl BuiltZip {
+    /// Returns a fresh cursor over a clone, so a test can try several readers.
     fn cursor(&self) -> Cursor<Vec<u8>> {
         Cursor::new(self.bytes.clone())
     }
 }
 
+/// Writes a little-endian 16-bit value into a test header buffer.
 fn put16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Writes a little-endian 32-bit value into a test header buffer.
 fn put32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Builds a Store-only archive with valid CRC/sizes, Unix modes and EOCD.
+///
+/// Formatting is deliberately simple: no extras are emitted and the timestamp
+/// is the DOS minimum. Tests that need Deflate, descriptors or ZIP64 build
+/// those special structures locally below.
 fn build_zip(entries: &[TestEntry]) -> BuiltZip {
     let mut bytes = Vec::new();
     let mut local_headers = Vec::new();
@@ -145,11 +169,14 @@ fn build_zip(entries: &[TestEntry]) -> BuiltZip {
     }
 }
 
+/// Opens fixture bytes with default limits.
 fn open(bytes: Vec<u8>) -> Result<ZipArchive<Cursor<Vec<u8>>>, rnarchive::RnError> {
     ZipArchive::open(Cursor::new(bytes), &Limits::default())
 }
 
 #[test]
+/// Verifies metadata decoding, Unix mode classification, directory kind and
+/// UTF-8 names from a plain stored archive.
 fn reads_stored_entries_metadata_and_utf8_names() {
     let mut first = TestEntry::new("dir/hello.txt", b"hello".to_vec());
     first.unix_mode = 0o100755;
@@ -173,6 +200,7 @@ fn reads_stored_entries_metadata_and_utf8_names() {
 }
 
 #[test]
+/// Legacy names without bit 11 must decode through the fixed CP437 table.
 fn cp437_names_decode_when_utf8_flag_is_absent() {
     let mut entry = TestEntry::new(vec![0x82, b'.', b't', b'x', b't'], b"cp437".to_vec());
     entry.flags = 0;
@@ -182,6 +210,8 @@ fn cp437_names_decode_when_utf8_flag_is_absent() {
 }
 
 #[test]
+/// Builds a descriptor entry whose local sizes are zero; central values must
+/// drive decoding, size/CRC verification and extraction.
 fn data_descriptor_entries_are_decoded_from_central_sizes() {
     let data = b"descriptor payload".to_vec();
     let crc = crc32(&data);
@@ -244,6 +274,8 @@ fn data_descriptor_entries_are_decoded_from_central_sizes() {
 }
 
 #[test]
+/// Constructs a small ZIP64 archive (sentinel central sizes plus ZIP64 EOCD,
+/// locator and extra fields) to exercise the format without multi-gigabyte data.
 fn zip64_entry_and_archive_records_are_supported() {
     let data = b"zip64".to_vec();
     let crc = crc32(&data);
@@ -334,12 +366,16 @@ fn zip64_entry_and_archive_records_are_supported() {
     assert_eq!(fs::read(temp.path().join("zip64.txt")).unwrap(), data);
 }
 
+/// Asserts that opening fixture bytes fails with the expected stable code.
 fn assert_open_error(bytes: Vec<u8>, expected: ErrorCode) {
     let error = open(bytes).expect_err("archive must be rejected");
     assert_eq!(error.code(), expected, "{error}");
 }
 
 #[test]
+/// Covers traversal/backslash names, duplicate paths, Unix symlink attributes,
+/// encrypted flags, unknown methods, SFX prefixes, multi-disk markers and
+/// non-archive bytes.
 fn rejects_unsafe_paths_duplicates_links_and_unsupported_features() {
     assert_open_error(
         build_zip(&[TestEntry::new("../escape.txt", b"x".to_vec())]).bytes,
@@ -382,6 +418,8 @@ fn rejects_unsafe_paths_duplicates_links_and_unsupported_features() {
 }
 
 #[test]
+/// Mutates local/central agreement, UTF-8 validity and EOF to prove each
+/// structural contradiction is detected before entries are exposed.
 fn rejects_local_central_conflicts_invalid_utf8_and_truncation() {
     let built = build_zip(&[TestEntry::new("file.txt", b"payload".to_vec())]);
     let mut conflict = built.bytes.clone();
@@ -398,6 +436,8 @@ fn rejects_local_central_conflicts_invalid_utf8_and_truncation() {
 }
 
 #[test]
+/// Corrupts one payload byte and checks both `test` and `extract`: CRC mismatch
+/// must fail, nothing may be committed, and no temporary name may remain.
 fn checksum_failure_during_extract_commits_nothing_and_cleans_temp_files() {
     let built = build_zip(&[TestEntry::new("corrupt.txt", b"correct payload".to_vec())]);
     let mut bytes = built.bytes.clone();
@@ -426,6 +466,8 @@ fn checksum_failure_during_extract_commits_nothing_and_cleans_temp_files() {
 }
 
 #[test]
+/// Exercises entry-count and entry-size limits at open time before any payload
+/// is decoded.
 fn limits_are_enforced_before_extraction() {
     let built = build_zip(&[TestEntry::new("large.txt", vec![b'a'; 16])]);
     let limits = Limits {
@@ -448,6 +490,8 @@ fn limits_are_enforced_before_extraction() {
 }
 
 #[test]
+/// End-to-end stored extraction through the file-level helper preserves bytes,
+/// directory kinds and empty directories.
 fn python_style_stored_extraction_preserves_bytes_and_empty_directories() {
     let built = build_zip(&[
         TestEntry::new("a/", Vec::new()),
@@ -472,6 +516,8 @@ fn python_style_stored_extraction_preserves_bytes_and_empty_directories() {
 
 #[cfg(unix)]
 #[test]
+/// Verifies the safe Unix permission mask (owner rw + stored executable bits)
+/// and DOS-endian UTC timestamp restoration.
 fn unix_extraction_restores_executable_bits_and_timestamp() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, UNIX_EPOCH};
