@@ -89,7 +89,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $exe)) {
             throw "Missing binary: $exe"
           }
-          $output = & $exe
+          $output = & $exe --version
           if ($LASTEXITCODE -ne 0) {
             throw "rnarchive exited with $LASTEXITCODE"
           }
@@ -133,4 +133,4 @@ jobs:
         run: |
           binary="target/${{ matrix.target }}/debug/rnarchive"
           test -x "$binary"
-          test "$("$binary")" = "rnarchive 0.1.0"
+          test "$("$binary" --version)" = "rnarchive 0.1.0"

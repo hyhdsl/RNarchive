@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Command-line grammar for the rnarchive executable.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// RNarchive command-line interface.
+#[derive(Debug, Parser)]
+#[command(
+    name = "rnarchive",
+    version,
+    about = "Archive tool core for x86 Windows and Linux",
+    disable_help_subcommand = true
+)]
+pub struct Cli {
+    /// Selected operation.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level operations in the v0.1.0 CLI contract.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create an archive from files or directories.
+    Create(CreateArgs),
+    /// Extract an archive.
+    Extract(ExtractArgs),
+    /// List archive entries without writing extracted files.
+    List(ReadArgs),
+    /// Show archive-level information.
+    Info(ReadArgs),
+    /// Verify archive integrity without extracting.
+    Test(ReadArgs),
+}
+
+/// Arguments accepted by `rnarchive create`.
+#[derive(Debug, Args)]
+pub struct CreateArgs {
+    /// Output archive format; inferred from the output extension when omitted.
+    #[arg(short = 't', long = "format", value_enum)]
+    pub format: Option<Format>,
+    /// Destination archive path.
+    #[arg(short = 'o', long = "output", value_name = "ARCHIVE")]
+    pub output: PathBuf,
+    /// Compression level from 0 (fastest) to 9 (slowest, smallest).
+    #[arg(
+        short = 'l',
+        long = "level",
+        value_name = "LEVEL",
+        value_parser = clap::value_parser!(u8).range(0..=9)
+    )]
+    pub level: Option<u8>,
+    /// Fixed timestamps and normalised metadata for reproducible output.
+    #[arg(long)]
+    pub reproducible: bool,
+    /// Replace an existing output archive.
+    #[arg(long)]
+    pub overwrite: bool,
+    /// Files or directories to archive.
+    #[arg(value_name = "INPUTS", required = true, num_args = 1..)]
+    pub inputs: Vec<PathBuf>,
+}
+
+/// Arguments accepted by `rnarchive extract`.
+#[derive(Debug, Args)]
+pub struct ExtractArgs {
+    /// Destination directory.
+    #[arg(
+        short = 'C',
+        long = "directory",
+        value_name = "DIR",
+        default_value = "."
+    )]
+    pub directory: PathBuf,
+    /// Replace existing destination files.
+    #[arg(long)]
+    pub overwrite: bool,
+    /// Path to the external official UnRAR executable for RAR archives.
+    #[arg(long, value_name = "PATH")]
+    pub unrar: Option<PathBuf>,
+    /// Archive to extract.
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: PathBuf,
+}
+
+/// Arguments accepted by read-only archive operations.
+#[derive(Debug, Args)]
+pub struct ReadArgs {
+    /// Path to the external official UnRAR executable for RAR archives.
+    #[arg(long, value_name = "PATH")]
+    pub unrar: Option<PathBuf>,
+    /// Archive to inspect.
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: PathBuf,
+}
+
+/// Archive format names accepted by `create --format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    /// ZIP container.
+    Zip,
+    /// 7z container.
+    #[value(name = "7z")]
+    SevenZ,
+    /// Uncompressed tar archive.
+    Tar,
+    /// tar compressed with gzip.
+    #[value(name = "tar.gz")]
+    TarGz,
+    /// tar compressed with bzip2.
+    #[value(name = "tar.bz2")]
+    TarBz2,
+    /// tar compressed with xz.
+    #[value(name = "tar.xz")]
+    TarXz,
+}
