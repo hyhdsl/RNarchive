@@ -349,6 +349,9 @@ pub enum Format {
     /// Standalone single-file Brotli.
     #[value(name = "br", alias = "brotli")]
     Brotli,
+    /// Standalone single-file Zstandard.
+    #[value(name = "zst", alias = "zstd")]
+    Zstd,
 }
 
 /// Existing-destination policy accepted by `extract --conflict`.

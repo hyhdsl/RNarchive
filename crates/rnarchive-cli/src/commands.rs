@@ -56,6 +56,10 @@ use rnarchive::archive::zip::{
     list_zip_volumes_with_options_and_password, test_zip_file_with_test_options,
     test_zip_volumes_with_test_options,
 };
+use rnarchive::archive::zstd::{
+    ZstdCreateOptions, create_zstd_file_with_control, extract_zstd_file_with_options,
+    info_zstd_file, list_zstd_file, test_zstd_file_with_options,
+};
 use rnarchive::{
     CancelToken, ConflictContext, ConflictDecision, ConflictPolicy, ConflictResolver,
     CreateControl, EntryKind, ErrorCode, ExtractOptions, Limits, ProgressEvent, ProgressSink,
@@ -92,6 +96,8 @@ enum ReadFormat {
     Lz4,
     /// Standalone single-file Brotli.
     Brotli,
+    /// Standalone single-file Zstandard.
+    Zstd,
     /// 7z whitelist container.
     SevenZ,
 }
@@ -106,7 +112,8 @@ impl ReadFormat {
             | Self::Bzip2
             | Self::Xz
             | Self::Lz4
-            | Self::Brotli => None,
+            | Self::Brotli
+            | Self::Zstd => None,
             Self::Tar => Some(TarStreamFormat::Tar),
             Self::TarGz => Some(TarStreamFormat::Gzip),
             Self::TarBz2 => Some(TarStreamFormat::Bzip2),
@@ -127,6 +134,7 @@ impl ReadFormat {
             Self::Xz => "xz",
             Self::Lz4 => "lz4",
             Self::Brotli => "brotli",
+            Self::Zstd => "zstd",
             Self::SevenZ => "7z",
         }
     }
@@ -441,6 +449,24 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 bytes: summary.file_bytes,
             }
         }
+        Format::Zstd => {
+            let options = ZstdCreateOptions {
+                level: args.level.unwrap_or(6),
+            };
+            let summary = create_zstd_file_with_control(
+                &args.output,
+                &args.inputs,
+                args.overwrite,
+                &options,
+                &mut control,
+                cancel,
+                &limits,
+            )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
+        }
         Format::SevenZ => {
             let password =
                 resolve_create_password(args.addpassword, args.password_file.as_deref())?;
@@ -546,6 +572,7 @@ fn format_label(format: Format) -> &'static str {
         Format::Xz => "xz",
         Format::Lz4 => "lz4",
         Format::Brotli => "brotli",
+        Format::Zstd => "zstd",
     }
 }
 
@@ -925,6 +952,16 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
             (summary.files, summary.bytes)
         }
+        ReadFormat::Zstd => {
+            let summary = extract_zstd_file_with_options(
+                &args.archive,
+                &args.directory,
+                &mut extract_options,
+                cancel,
+                &limits,
+            )?;
+            (summary.files, summary.bytes)
+        }
     };
     if args.json {
         println!(
@@ -1087,6 +1124,16 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             })
             .collect(),
         ReadFormat::Brotli => list_brotli_file(&args.archive, cancel, &limits)?
+            .into_iter()
+            .filter(|entry| selection.matches(Path::new(entry.name())))
+            .map(|entry| ListRow {
+                size: entry.size(),
+                modified: None,
+                kind: EntryKind::File,
+                name: entry.name().to_owned(),
+            })
+            .collect(),
+        ReadFormat::Zstd => list_zstd_file(&args.archive, cancel, &limits)?
             .into_iter()
             .filter(|entry| selection.matches(Path::new(entry.name())))
             .map(|entry| ListRow {
@@ -1292,6 +1339,20 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 println!("File bytes: {}", info.file_bytes);
             }
         }
+        ReadFormat::Zstd => {
+            let info = info_zstd_file(&args.archive, cancel, &limits)?;
+            if args.json {
+                println!(
+                    "{{\"format\":\"zstd\",\"entries\":{},\"files\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.file_bytes
+                );
+            } else {
+                println!("Format: zstd");
+                println!("Entries: {}", info.entries);
+                println!("Regular files: {}", info.files);
+                println!("File bytes: {}", info.file_bytes);
+            }
+        }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             let stream_format = format
                 .tar_stream_format()
@@ -1471,7 +1532,8 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 | ReadFormat::Bzip2
                 | ReadFormat::Xz
                 | ReadFormat::Lz4
-                | ReadFormat::Brotli => {
+                | ReadFormat::Brotli
+                | ReadFormat::Zstd => {
                     unreachable!("non-tar handled above")
                 }
             };
@@ -1501,6 +1563,11 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let summary =
                 test_brotli_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
             (summary.files, summary.bytes, "brotli stream validated")
+        }
+        ReadFormat::Zstd => {
+            let summary =
+                test_zstd_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
+            (summary.files, summary.bytes, "zstd stream validated")
         }
     };
     if args.json {
@@ -1800,6 +1867,9 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
         }
         return Ok(ReadFormat::Xz);
     }
+    if magic.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        return Ok(ReadFormat::Zstd);
+    }
     if magic.starts_with(&[0x04, 0x22, 0x4D, 0x18]) {
         return Ok(ReadFormat::Lz4);
     }
@@ -1924,6 +1994,7 @@ fn infer_format(output: &Path) -> Result<Format, RnError> {
         }
         Some("lz4") => Ok(Format::Lz4),
         Some("br") => Ok(Format::Brotli),
+        Some("zst") => Ok(Format::Zstd),
         _ => Err(RnError::usage(
             "cannot infer archive format from output path; use --format <format>",
         )),

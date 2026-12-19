@@ -1773,6 +1773,249 @@ fn standalone_brotli_commands_round_trip() {
 }
 
 #[test]
+/// Standalone Zstd: standard magic detection, level mapping, concatenated
+/// frames, skippable frames after a standard frame, and corrupt-data errors.
+fn standalone_zstd_commands_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create input");
+    let payload = b"standalone Zstd frame payload ".repeat(150);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("second.txt"), b"second Zstd payload").expect("write second");
+    fs::write(input.join("empty.txt"), b"").expect("write empty");
+
+    let created = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zst",
+            "-o",
+            "../sample.zst",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        created.status.success(),
+        "Zstd create failed: {}",
+        text(&created.stderr)
+    );
+    let sample = temp.path().join("sample.zst");
+    assert_eq!(&fs::read(&sample).unwrap()[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+
+    let listed = run_in(&work, &["list", "../sample.zst"]);
+    assert!(
+        listed.status.success(),
+        "Zstd list failed: {}",
+        text(&listed.stderr)
+    );
+    assert!(text(&listed.stdout).contains("sample"));
+    let info = run_in(&work, &["info", "../sample.zst"]);
+    assert!(info.status.success());
+    assert!(text(&info.stdout).contains("Format: zstd"));
+    assert!(text(&info.stdout).contains(&format!("File bytes: {}", payload.len())));
+    let tested = run_in(&work, &["test", "../sample.zst"]);
+    assert!(
+        tested.status.success(),
+        "Zstd test failed: {}",
+        text(&tested.stderr)
+    );
+    assert!(text(&tested.stdout).contains("zstd stream validated"));
+
+    let out = temp.path().join("out");
+    fs::create_dir(&out).expect("create output");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run_in(&work, &["extract", "-C", &out_text, "../sample.zst"]);
+    assert!(
+        extracted.status.success(),
+        "Zstd extract failed: {}",
+        text(&extracted.stderr)
+    );
+    assert_eq!(fs::read(out.join("sample")).unwrap(), payload);
+
+    let inferred = run_in(
+        &work,
+        &["create", "-o", "../inferred.zst", "data/hello.txt"],
+    );
+    assert!(
+        inferred.status.success(),
+        "Zstd inference failed: {}",
+        text(&inferred.stderr)
+    );
+    let alias = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zstd",
+            "-o",
+            "../alias.zst",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        alias.status.success(),
+        "Zstd alias failed: {}",
+        text(&alias.stderr)
+    );
+    let threaded = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zst",
+            "--threads",
+            "2",
+            "-o",
+            "../threaded.zst",
+            "data/hello.txt",
+        ],
+    );
+    assert_eq!(threaded.status.code(), Some(2));
+    assert!(text(&threaded.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("threaded.zst").exists());
+    let zero = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zst",
+            "-l",
+            "0",
+            "-o",
+            "../zero.zst",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        zero.status.success(),
+        "Zstd level 0 failed: {}",
+        text(&zero.stderr)
+    );
+    assert!(
+        run(&["test", &temp.path().join("zero.zst").to_string_lossy()])
+            .status
+            .success()
+    );
+
+    let empty = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zst",
+            "-o",
+            "../empty.zst",
+            "data/empty.txt",
+        ],
+    );
+    assert!(
+        empty.status.success(),
+        "empty Zstd failed: {}",
+        text(&empty.stderr)
+    );
+    assert!(
+        run(&["test", &temp.path().join("empty.zst").to_string_lossy()])
+            .status
+            .success()
+    );
+
+    let first = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zst",
+            "-o",
+            "../first.zst",
+            "data/hello.txt",
+        ],
+    );
+    let second = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zst",
+            "-o",
+            "../second.zst",
+            "data/second.txt",
+        ],
+    );
+    assert!(first.status.success() && second.status.success());
+    let mut concatenated = fs::read(temp.path().join("first.zst")).unwrap();
+    concatenated.extend_from_slice(&fs::read(temp.path().join("second.zst")).unwrap());
+    let concatenated_path = temp.path().join("concatenated.zst");
+    fs::write(&concatenated_path, &concatenated).unwrap();
+    let concatenated_text = concatenated_path.to_string_lossy().into_owned();
+    let tested_concat = run(&["test", &concatenated_text]);
+    assert!(
+        tested_concat.status.success(),
+        "concatenated Zstd failed: {}",
+        text(&tested_concat.stderr)
+    );
+    let extracted_concat = run(&["extract", "-C", &out_text, &concatenated_text]);
+    assert!(extracted_concat.status.success());
+    let mut expected = payload.clone();
+    expected.extend_from_slice(b"second Zstd payload");
+    assert_eq!(fs::read(out.join("concatenated")).unwrap(), expected);
+
+    let mut skippable = fs::read(&sample).unwrap();
+    skippable.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0]);
+    let skippable_path = temp.path().join("skippable.zst");
+    fs::write(&skippable_path, skippable).unwrap();
+    assert!(
+        run(&["test", &skippable_path.to_string_lossy()])
+            .status
+            .success()
+    );
+
+    let mut garbage = fs::read(&sample).unwrap();
+    garbage.extend_from_slice(b"junk");
+    let garbage_path = temp.path().join("garbage.zst");
+    fs::write(&garbage_path, garbage).unwrap();
+    let failed = run(&["test", &garbage_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let mut truncated = fs::read(&sample).unwrap();
+    truncated.pop();
+    let truncated_path = temp.path().join("truncated.zst");
+    fs::write(&truncated_path, truncated).unwrap();
+    let failed = run(&["test", &truncated_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let mut bad_checksum = fs::read(&sample).unwrap();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 0xFF;
+    let bad_checksum_path = temp.path().join("bad-checksum.zst");
+    fs::write(&bad_checksum_path, bad_checksum).unwrap();
+    let failed = run(&["test", &bad_checksum_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let multiple = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zst",
+            "-o",
+            "../multiple.zst",
+            "data/hello.txt",
+            "data/second.txt",
+        ],
+    );
+    assert!(!multiple.status.success());
+    assert!(text(&multiple.stderr).contains("exactly one regular file"));
+    let directory = run_in(&work, &["create", "-t", "zst", "-o", "../dir.zst", "data"]);
+    assert!(!directory.status.success());
+    assert!(text(&directory.stderr).contains("exactly one regular file"));
+}
+
+#[test]
 /// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
 /// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
 /// empty files/directories.

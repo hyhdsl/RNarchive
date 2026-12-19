@@ -29,6 +29,7 @@ rnarchive-io = { path = "../rnarchive-io", version = "0.1.0" }
 rnarchive-kernels = { path = "../rnarchive-kernels", version = "0.1.0" }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
+structured-zstd = { version = "0.5.0", default-features = false, features = ["std", "hash"] }
 sevenz-rust2 = { version = "0.28.0", default-features = false, features = [
     "compress",
     "bzip2",

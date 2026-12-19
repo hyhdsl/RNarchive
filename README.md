@@ -29,6 +29,7 @@ Windows and Linux.
   (`.bz2`), XZ (`.xz`), and LZ4 Frame (`.lz4`), with the exact codec, metadata, and interoperability
   profile documented per format rather than implied by this overview.
   Standalone Brotli (`.br`) uses suffix-only detection as documented.
+  Standalone Zstandard (`.zst`) supports standard frames with content checksum.
 - 🛠️ **Operations** — `create`, `extract`, `list`, `info`, and `test` through a
   consistent command-line interface and a reusable core library.
 - 🛡️ **Safety-first extraction** — validated archive paths, confined destination
@@ -105,7 +106,8 @@ encryption, volume, and metadata rules.
   [tar and gzip](help_docs/tar-gzip.md), [tar.bz2](help_docs/tar-bz2.md),
   [tar.xz](help_docs/tar-xz.md), [standalone gzip](help_docs/gzip.md),
   [standalone bzip2](help_docs/bzip2.md), [standalone XZ](help_docs/xz.md),
-  [standalone LZ4](help_docs/lz4.md), [standalone Brotli](help_docs/brotli.md).
+  [standalone LZ4](help_docs/lz4.md), [standalone Brotli](help_docs/brotli.md),
+  [standalone Zstd](help_docs/zstd.md).
 - [Contributing](CONTRIBUTING.md) — workflow, DCO, tests, and documentation rules.
 - [Security policy](SECURITY.md) — private vulnerability reporting.
 - [License](LICENSE), [NOTICE](NOTICE), and
