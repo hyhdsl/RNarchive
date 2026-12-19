@@ -16,8 +16,9 @@ packages.
 
 Direct and transitive dependencies currently use licenses compatible with
 GPL-3.0-or-later, including MIT, Apache-2.0, BSD-3-Clause, Zlib,
-bzip2-1.0.6, Unicode-3.0, and Apache-2.0 WITH LLVM-exception. The cargo-deny
-allowlist in deny.toml records the reviewed license identifiers.
+CC0-1.0/MIT-0, bzip2-1.0.6, Unicode-3.0, and Apache-2.0 WITH
+LLVM-exception. The cargo-deny allowlist in deny.toml records the reviewed
+license identifiers.
 
 The project repository does not vendor third-party source code. Binary release
 packaging includes THIRD_PARTY_LICENSES.md, generated with cargo-about, with the

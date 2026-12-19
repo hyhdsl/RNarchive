@@ -6,7 +6,7 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 64-bit x86 systems on Windows and Linux, uses NASM for selected x86-64 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early preview; v0.1.0 release delayed.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are available through the CLI on Windows and Linux x86-64. v0.1.0 development continues with an expanded scope (encryption, split volumes, stronger 7z support and NASM kernels; see [roadmap](help_docs/roadmap.md)). Those additions are not available yet. RAR is deferred to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
+> **Status: early preview; v0.1.0 release delayed.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are available through the CLI on Windows and Linux x86-64. Expanded-scope work is in progress: NASM CRC-32 and 7z solid/BCJ/Delta/BZip2/Deflate/PPMd creation are available now, while encryption, split volumes, further 7z work and CRC64/XZ remain planned (see [roadmap](help_docs/roadmap.md)). RAR is deferred to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
 
 ## Current and planned v0.1.0 scope
 
@@ -15,7 +15,7 @@ RNarchive is an in-progress Rust project for creating, extracting, and inspectin
 - create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names (and an explicit legacy-name encoding option for unmarked ZIPs), CRC-32 verification, and safe file commits. See [ZIP usage](help_docs/zip.md) for the exact limits.
 - create, extract, list, inspect, and test raw tar and tar.gz archives using ustar, a bounded PAX subset, and GNU long names; gzip defaults to level 6 with fixed headers. See [tar and gzip usage](help_docs/tar-gzip.md) for the exact limits.
 - create, extract, list, inspect, and test tar.bz2 and tar.xz archives. bzip2 defaults to block level 9 and supports concatenated streams; XZ defaults to LZMA2 preset 6 with CRC64. See [tar.bz2 usage](help_docs/tar-bz2.md) and [tar.xz usage](help_docs/tar-xz.md) for levels, checks, filters and memory limits.
-- create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2, BCJ/Delta filters and BCJ2 decoding; non-solid LZMA2 creation defaults to level 6 with a 16 MiB dictionary, with optional `--solid` and repeatable BCJ/Delta `--7z-filter` chains. See [7z usage](help_docs/sevenz.md) for the exact whitelist, memory and security rules.
+- create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2/BZip2/Deflate/PPMd, BCJ/Delta filters and BCJ2 decoding; LZMA2 creation defaults to level 6 with a 16 MiB dictionary, `--7z-codec` selects other codecs, and `--solid` plus repeatable BCJ/Delta `--7z-filter` chains are optional. See [7z usage](help_docs/sevenz.md) for the exact whitelist, memory and security rules.
 
 **Release and remaining v0.1.0 work:**
 

@@ -1,8 +1,8 @@
 # 7z Usage and Limits
 
-> **Current status:** solid creation and BCJ/Delta creation are now available.
-> AES-256 encryption and additional codecs (BZip2, Deflate, PPMd) remain planned
-> for the delayed v0.1.0 scope; see the [roadmap](roadmap.md).
+> **Current status:** solid creation, BCJ/Delta creation and BZip2/Deflate/PPMd
+> creation are now available. AES-256 encryption remains planned for the delayed
+> v0.1.0 scope; see the [roadmap](roadmap.md).
 
 RNarchive supports a bounded, whitelist-based 7z profile alongside ZIP and the
 tar family. This is still an early preview; do not rely on it as a backup tool.
@@ -10,7 +10,7 @@ tar family. This is still an early preview; do not rely on it as a backup tool.
 ## Commands
 
 ```sh
-rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--solid] [--7z-filter FILTER]... [--reproducible] [--overwrite] <inputs...>
+rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--7z-codec CODEC] [--solid] [--7z-filter FILTER]... [--reproducible] [--overwrite] <inputs...>
 rnarchive extract [-C destination] [--overwrite] <archive.7z>
 rnarchive list <archive.7z>
 rnarchive info <archive.7z>
@@ -35,6 +35,12 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   `bcj-x86`, `bcj-ppc`, `bcj-ia64`, `bcj-arm`, `bcj-armthumb`, `bcj-sparc`,
   `bcj-arm64`, `bcj-riscv`. BCJ2 remains decode-only. Repeating the same filter
   is a usage error, and `--solid`/`--7z-filter` are rejected for non-7z output.
+- `--7z-codec CODEC` selects the compressor: `lzma2` (default), `bzip2`,
+  `deflate` or `ppmd`. LZMA2 keeps the level-0 COPY fallback; BZip2 maps level
+  0 to legal level 1; Deflate uses its 0..9 levels; PPMd uses safe fixed
+  order/memory presets selected by the level and remains within the shared
+  memory budget (level 9 is rejected as over budget). There are no separate
+  PPMd order/memory options yet.
 - Creation never encrypts the header or content yet; AES-256 remains planned.
 - Regular files and directories are collected with the same sorting, traversal,
   no-follow, output-containment and source-snapshot checks as ZIP. Source files
@@ -51,15 +57,15 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
 
 ## Read, test and extract
 
-- Accepted codecs: COPY, LZMA and LZMA2. Accepted filters: BCJ x86, PowerPC,
+- Accepted codecs: COPY, LZMA, LZMA2, BZip2, Deflate and PPMd. Accepted filters: BCJ x86, PowerPC,
   IA64, ARM, ARMThumb, SPARC, ARM64 and RISC-V; Delta; BCJ2 is decode-only.
   The same BCJ/Delta set is generated when selected by `--7z-filter`.
 - Non-encrypted solid archives are read; the reader sets a single decoding
   thread. Entry names are Unicode strings and still pass the normal path
   safety, duplicate, control-character and Windows-reserved-name checks.
 - Rejected with an explicit error: AES/header encryption, unknown or
-  unlisted codecs/filters (PPMd, Brotli, Deflate, Bzip2, LZ4, Zstd, Swap and
-  other non-whitelisted filters), anti-items, symbolic links, special files,
+  unlisted codecs/filters (Brotli, LZ4, Zstd, Swap and other non-whitelisted
+  filters), anti-items, symbolic links, special files,
   Windows reparse-point attributes, multi-volume/SFX layouts and unsafe or
   duplicate paths. The selected pure-Rust 7z backend exposes no hard-link
   metadata field, so hard-linked entries cannot be distinguished and are
@@ -82,5 +88,6 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
 - Encryption/AES, header encryption, multi-volume archives, SFX/self-extracting
   files, symbolic links and special entries, hard-link preservation,
   sparse/alternate data streams and archive modification.
-- Creation methods outside COPY/LZMA2; read methods outside the whitelist above.
+- Creation methods outside the selected `--7z-codec` set; read methods outside
+  the whitelist above.
 - `--zip-name-encoding` applies to ZIP only and is rejected for 7z input.

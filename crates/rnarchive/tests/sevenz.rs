@@ -164,6 +164,9 @@ fn whitelisted_method_and_filter_fixtures_are_accepted() {
         (COPY, "copy"),
         (LZMA, "lzma"),
         (LZMA2, "lzma2"),
+        (BZIP2, "bzip2"),
+        (PPMD, "ppmd"),
+        (DEFLATE, "deflate"),
         (DELTA, "delta"),
         (BCJ_X86, "x86"),
         (BCJ_PPC, "ppc"),
@@ -193,9 +196,6 @@ fn encrypted_and_unlisted_filters_are_rejected() {
         ErrorCode::UnsupportedFeature,
     );
     assert_code(open_all(SWAP2).map(|_| ()), ErrorCode::UnsupportedMethod);
-    for bytes in [BZIP2, PPMD, DEFLATE] {
-        assert_code(open_all(bytes).map(|_| ()), ErrorCode::UnsupportedMethod);
-    }
 }
 
 #[test]
