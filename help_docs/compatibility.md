@@ -24,6 +24,7 @@ the linked guides.
 | bzip2 | yes | yes | yes | yes | yes | Standalone single-file bzip2: one regular file input, block level 9 default, no stored filename/timestamp. See [standalone bzip2](bzip2.md). |
 | xz | yes | yes | yes | yes | yes | Standalone single-file XZ: project container, preset 6/CRC64 default, optional `--threads` for LZMA2 chunks. See [standalone XZ](xz.md). |
 | lz4 | yes | yes | yes | yes | yes | Standalone LZ4 Frame: one regular file input, fixed 4 MiB independent blocks, content checksum/content size enabled, no legacy/skippable frames. See [standalone LZ4](lz4.md). |
+| brotli | yes | yes | yes | yes | yes | Standalone raw Brotli: one regular file input, default quality 6, `.br` suffix-only detection (no magic), no container checksum. See [standalone Brotli](brotli.md). |
 | tar.bz2 | yes | yes | yes | yes | yes | bzip2 block level 9 default, 0 maps to 1; concatenated streams read. See [tar.bz2 usage](tar-bz2.md). |
 | tar.xz | yes | yes | yes | yes | yes | LZMA2 preset 6/CRC64 default; read check types and filter chains as documented. See [tar.xz usage](tar-xz.md). |
 
@@ -79,6 +80,7 @@ RAR is deferred out of v0.1.0: RAR content is rejected with
 | bzip2 | one regular-file payload, concatenated bzip2 streams, block/combined CRC validation | stored filenames, trailing bytes (including zero), truncation, bad headers/CRCs, oversized output |
 | xz | one regular-file payload, concatenated XZ streams, 4-byte stream padding, project check/filter/memory validation | stored filenames/timestamps, encryption/signatures, non-zero trailing data/invalid padding, unknown checks/filters, oversized output |
 | lz4 | one regular-file payload, concatenated standard LZ4 frames, content/block checksum validation where present | legacy/skippable frames, dictionaries, block-only input, trailing data, truncation, oversized blocks/output |
+| brotli | one raw RFC 7932 stream, quality/profile limits | magic-based detection, dictionaries, concatenated streams, trailing data, truncation, tar.br, checksum claim |
 
 Non-encrypted solid 7z archives and filter chains are read; `--solid` and
 `--7z-filter` can create solid/filter 7z folders. Raw 7z/ZIP volume sets
@@ -95,7 +97,7 @@ layouts are not supported and SFX content is rejected rather than unwrapped.
 | Directory/group/other permissions | directory executable bits only; other group/other bits are not retained | directories restored as owner rwx plus stored executable bits on Unix; group/other read/write bits are not restored |
 | Ownership, ACLs, extended attributes, setuid/setgid/sticky | stripped | not restored |
 
-Standalone gzip/bzip2/XZ/LZ4 store no filename, mode, or timestamp; their
+Standalone gzip/bzip2/XZ/LZ4/Brotli store no filename, mode, or timestamp; their
 synthetic output name comes from the archive basename and extraction does not
 restore a stored mtime.
 

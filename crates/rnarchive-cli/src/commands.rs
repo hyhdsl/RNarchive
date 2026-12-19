@@ -15,6 +15,10 @@ use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 
+use rnarchive::archive::brotli::{
+    BrotliCreateOptions, create_brotli_file_with_control, extract_brotli_file_with_options,
+    info_brotli_file, list_brotli_file, test_brotli_file_with_options,
+};
 use rnarchive::archive::bzip2::{
     Bzip2CreateOptions, bzip2_contains_tar, create_bzip2_file_with_control,
     extract_bzip2_file_with_options, info_bzip2_file, list_bzip2_file,
@@ -86,6 +90,8 @@ enum ReadFormat {
     Xz,
     /// Standalone single-file LZ4 Frame.
     Lz4,
+    /// Standalone single-file Brotli.
+    Brotli,
     /// 7z whitelist container.
     SevenZ,
 }
@@ -94,7 +100,13 @@ impl ReadFormat {
     /// Returns the tar-family stream format, or `None` for non-tar formats.
     fn tar_stream_format(self) -> Option<TarStreamFormat> {
         match self {
-            Self::Zip | Self::SevenZ | Self::Gzip | Self::Bzip2 | Self::Xz | Self::Lz4 => None,
+            Self::Zip
+            | Self::SevenZ
+            | Self::Gzip
+            | Self::Bzip2
+            | Self::Xz
+            | Self::Lz4
+            | Self::Brotli => None,
             Self::Tar => Some(TarStreamFormat::Tar),
             Self::TarGz => Some(TarStreamFormat::Gzip),
             Self::TarBz2 => Some(TarStreamFormat::Bzip2),
@@ -114,6 +126,7 @@ impl ReadFormat {
             Self::Bzip2 => "bzip2",
             Self::Xz => "xz",
             Self::Lz4 => "lz4",
+            Self::Brotli => "brotli",
             Self::SevenZ => "7z",
         }
     }
@@ -410,6 +423,24 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 bytes: summary.file_bytes,
             }
         }
+        Format::Brotli => {
+            let options = BrotliCreateOptions {
+                quality: args.level.unwrap_or(6),
+            };
+            let summary = create_brotli_file_with_control(
+                &args.output,
+                &args.inputs,
+                args.overwrite,
+                &options,
+                &mut control,
+                cancel,
+                &limits,
+            )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
+        }
         Format::SevenZ => {
             let password =
                 resolve_create_password(args.addpassword, args.password_file.as_deref())?;
@@ -514,6 +545,7 @@ fn format_label(format: Format) -> &'static str {
         Format::Bzip2 => "bzip2",
         Format::Xz => "xz",
         Format::Lz4 => "lz4",
+        Format::Brotli => "brotli",
     }
 }
 
@@ -883,6 +915,16 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
             (summary.files, summary.bytes)
         }
+        ReadFormat::Brotli => {
+            let summary = extract_brotli_file_with_options(
+                &args.archive,
+                &args.directory,
+                &mut extract_options,
+                cancel,
+                &limits,
+            )?;
+            (summary.files, summary.bytes)
+        }
     };
     if args.json {
         println!(
@@ -1035,6 +1077,16 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 .collect()
         }
         ReadFormat::Lz4 => list_lz4_file(&args.archive, cancel, &limits)?
+            .into_iter()
+            .filter(|entry| selection.matches(Path::new(entry.name())))
+            .map(|entry| ListRow {
+                size: entry.size(),
+                modified: None,
+                kind: EntryKind::File,
+                name: entry.name().to_owned(),
+            })
+            .collect(),
+        ReadFormat::Brotli => list_brotli_file(&args.archive, cancel, &limits)?
             .into_iter()
             .filter(|entry| selection.matches(Path::new(entry.name())))
             .map(|entry| ListRow {
@@ -1226,6 +1278,20 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 println!("File bytes: {}", info.file_bytes);
             }
         }
+        ReadFormat::Brotli => {
+            let info = info_brotli_file(&args.archive, cancel, &limits)?;
+            if args.json {
+                println!(
+                    "{{\"format\":\"brotli\",\"entries\":{},\"files\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.file_bytes
+                );
+            } else {
+                println!("Format: brotli");
+                println!("Entries: {}", info.entries);
+                println!("Regular files: {}", info.files);
+                println!("File bytes: {}", info.file_bytes);
+            }
+        }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             let stream_format = format
                 .tar_stream_format()
@@ -1404,7 +1470,8 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 | ReadFormat::Gzip
                 | ReadFormat::Bzip2
                 | ReadFormat::Xz
-                | ReadFormat::Lz4 => {
+                | ReadFormat::Lz4
+                | ReadFormat::Brotli => {
                     unreachable!("non-tar handled above")
                 }
             };
@@ -1429,6 +1496,11 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let summary =
                 test_lz4_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
             (summary.files, summary.bytes, "lz4 frame validated")
+        }
+        ReadFormat::Brotli => {
+            let summary =
+                test_brotli_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
+            (summary.files, summary.bytes, "brotli stream validated")
         }
     };
     if args.json {
@@ -1763,6 +1835,11 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
             "only ZIP, 7z, tar, tar.gz, tar.bz2, tar.xz and standalone gzip/bzip2/XZ/LZ4 archives are supported in this milestone",
         ));
     }
+    // Raw Brotli has no magic number. ADR-0036 makes the `.br` suffix the
+    // only detection signal, after every known content magic has failed.
+    if path_has_brotli_suffix(path) {
+        return Ok(ReadFormat::Brotli);
+    }
     Ok(ReadFormat::Tar)
 }
 
@@ -1778,6 +1855,11 @@ fn recognized_unsupported_format(magic: &[u8]) -> bool {
 fn path_has_tar_gzip_suffix(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
+/// Returns whether a filename carries the ADR-0036 Brotli suffix.
+fn path_has_brotli_suffix(path: &Path) -> bool {
+    path.to_string_lossy().to_ascii_lowercase().ends_with(".br")
 }
 
 /// Returns whether a filename ends with one of the given suffixes.
@@ -1841,6 +1923,7 @@ fn infer_format(output: &Path) -> Result<Format, RnError> {
             }
         }
         Some("lz4") => Ok(Format::Lz4),
+        Some("br") => Ok(Format::Brotli),
         _ => Err(RnError::usage(
             "cannot infer archive format from output path; use --format <format>",
         )),

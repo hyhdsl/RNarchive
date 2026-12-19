@@ -1599,6 +1599,180 @@ fn standalone_lz4_commands_round_trip() {
 }
 
 #[test]
+/// Standalone Brotli: suffix-only detection, quality/level mapping, trailing
+/// and truncation rejection, and shared single-file behavior.
+fn standalone_brotli_commands_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create input");
+    let payload = b"standalone Brotli stream payload ".repeat(150);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("second.txt"), b"second Brotli payload").expect("write second");
+    fs::write(input.join("empty.txt"), b"").expect("write empty");
+
+    let created = run_in(
+        &work,
+        &["create", "-t", "br", "-o", "../sample.br", "data/hello.txt"],
+    );
+    assert!(
+        created.status.success(),
+        "Brotli create failed: {}",
+        text(&created.stderr)
+    );
+    let sample = temp.path().join("sample.br");
+    assert!(sample.exists());
+
+    let listed = run_in(&work, &["list", "../sample.br"]);
+    assert!(
+        listed.status.success(),
+        "Brotli list failed: {}",
+        text(&listed.stderr)
+    );
+    assert!(text(&listed.stdout).contains("sample"));
+    let info = run_in(&work, &["info", "../sample.br"]);
+    assert!(info.status.success());
+    assert!(text(&info.stdout).contains("Format: brotli"));
+    assert!(text(&info.stdout).contains(&format!("File bytes: {}", payload.len())));
+    let tested = run_in(&work, &["test", "../sample.br"]);
+    assert!(
+        tested.status.success(),
+        "Brotli test failed: {}",
+        text(&tested.stderr)
+    );
+    assert!(text(&tested.stdout).contains("brotli stream validated"));
+
+    let out = temp.path().join("out");
+    fs::create_dir(&out).expect("create output");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run_in(&work, &["extract", "-C", &out_text, "../sample.br"]);
+    assert!(
+        extracted.status.success(),
+        "Brotli extract failed: {}",
+        text(&extracted.stderr)
+    );
+    assert_eq!(fs::read(out.join("sample")).unwrap(), payload);
+
+    let inferred = run_in(&work, &["create", "-o", "../inferred.br", "data/hello.txt"]);
+    assert!(
+        inferred.status.success(),
+        "Brotli inference failed: {}",
+        text(&inferred.stderr)
+    );
+    let alias = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "brotli",
+            "-o",
+            "../alias.br",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        alias.status.success(),
+        "Brotli alias failed: {}",
+        text(&alias.stderr)
+    );
+    let quality = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "br",
+            "-l",
+            "0",
+            "-o",
+            "../q0.br",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        quality.status.success(),
+        "Brotli quality 0 failed: {}",
+        text(&quality.stderr)
+    );
+    assert!(
+        run(&["test", &temp.path().join("q0.br").to_string_lossy()])
+            .status
+            .success()
+    );
+
+    let empty = run_in(
+        &work,
+        &["create", "-t", "br", "-o", "../empty.br", "data/empty.txt"],
+    );
+    assert!(
+        empty.status.success(),
+        "empty Brotli failed: {}",
+        text(&empty.stderr)
+    );
+    assert!(
+        run(&["test", &temp.path().join("empty.br").to_string_lossy()])
+            .status
+            .success()
+    );
+
+    let mut garbage = fs::read(&sample).unwrap();
+    garbage.extend_from_slice(b"junk");
+    let garbage_path = temp.path().join("garbage.br");
+    fs::write(&garbage_path, garbage).unwrap();
+    let failed = run(&["test", &garbage_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let mut truncated = fs::read(&sample).unwrap();
+    truncated.pop();
+    let truncated_path = temp.path().join("truncated.br");
+    fs::write(&truncated_path, truncated).unwrap();
+    let failed = run(&["test", &truncated_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let invalid_path = temp.path().join("invalid.br");
+    fs::write(&invalid_path, b"not a Brotli stream").unwrap();
+    let failed = run(&["list", &invalid_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let threaded = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "br",
+            "--threads",
+            "2",
+            "-o",
+            "../threaded.br",
+            "data/hello.txt",
+        ],
+    );
+    assert_eq!(threaded.status.code(), Some(2));
+    assert!(text(&threaded.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("threaded.br").exists());
+
+    let multiple = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "br",
+            "-o",
+            "../multiple.br",
+            "data/hello.txt",
+            "data/second.txt",
+        ],
+    );
+    assert!(!multiple.status.success());
+    assert!(text(&multiple.stderr).contains("exactly one regular file"));
+    let directory = run_in(&work, &["create", "-t", "br", "-o", "../dir.br", "data"]);
+    assert!(!directory.status.success());
+    assert!(text(&directory.stderr).contains("exactly one regular file"));
+}
+
+#[test]
 /// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
 /// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
 /// empty files/directories.
