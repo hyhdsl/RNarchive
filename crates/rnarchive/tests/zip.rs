@@ -446,9 +446,8 @@ fn assert_open_error(bytes: Vec<u8>, expected: ErrorCode) {
 }
 
 #[test]
-/// Covers traversal/backslash names, duplicate paths, Unix symlink attributes,
-/// encrypted flags, unknown methods, SFX prefixes, multi-disk markers and
-/// non-archive bytes.
+/// Covers traversal/backslash names, duplicate paths, encrypted flags, unknown
+/// methods, SFX prefixes, multi-disk markers and non-archive bytes.
 fn rejects_unsafe_paths_duplicates_links_and_unsupported_features() {
     assert_open_error(
         build_zip(&[TestEntry::new("../escape.txt", b"x".to_vec())]).bytes,
@@ -466,10 +465,6 @@ fn rejects_unsafe_paths_duplicates_links_and_unsupported_features() {
         .bytes,
         ErrorCode::PolicyDenied,
     );
-    let mut link = TestEntry::new("link", Vec::new());
-    link.unix_mode = 0o120777;
-    assert_open_error(build_zip(&[link]).bytes, ErrorCode::PolicyDenied);
-
     let mut encrypted = TestEntry::new("secret.txt", b"cipher".to_vec());
     encrypted.flags = 0x0001;
     assert_open_error(build_zip(&[encrypted]).bytes, ErrorCode::UnsupportedFeature);
@@ -488,6 +483,79 @@ fn rejects_unsafe_paths_duplicates_links_and_unsupported_features() {
     assert_open_error(multi_disk, ErrorCode::UnsupportedFeature);
 
     assert_open_error(b"not an archive".to_vec(), ErrorCode::InvalidFormat);
+}
+
+#[test]
+/// Unix mode `0120000` entries store a relative target as payload; list/test
+/// parse them, and extraction creates the link without following it.
+fn symlinks_parse_test_and_extract() {
+    let mut link = TestEntry::new("dir/link", b"a.txt".to_vec());
+    link.unix_mode = 0o120777;
+    let built = build_zip(&[TestEntry::new("dir/a.txt", b"payload".to_vec()), link]);
+    let mut archive = open(built.bytes.clone()).expect("open symlink archive");
+    assert_eq!(archive.entries().len(), 2);
+    assert_eq!(archive.entries()[0].kind(), EntryKind::File);
+    assert_eq!(archive.entries()[1].kind(), EntryKind::Symlink);
+    assert_eq!(archive.entries()[1].unix_mode(), Some(0o120777));
+    assert_eq!(archive.entries()[1].display_name(), "dir/link");
+    let tested = archive
+        .test(&CancelToken::new())
+        .expect("test symlink archive");
+    assert_eq!(tested.files, 1);
+    assert_eq!(tested.bytes, 7);
+
+    #[cfg(unix)]
+    {
+        let temp = TempDir::new();
+        let archive_path = temp.path().join("symlink.zip");
+        fs::write(&archive_path, built.bytes).expect("write archive");
+        let dest = temp.path().join("out");
+        fs::create_dir_all(&dest).expect("create dest");
+        extract_zip_file(
+            &archive_path,
+            &dest,
+            false,
+            &CancelToken::new(),
+            &Limits::default(),
+        )
+        .expect("extract symlink");
+        let link_path = dest.join("dir/link");
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&link_path).expect("read link"),
+            PathBuf::from("a.txt")
+        );
+        assert_eq!(fs::read(&link_path).expect("follow link"), b"payload");
+    }
+}
+
+#[test]
+/// ZIP symlink targets reject absolute paths, `..` and empty payloads.
+fn symlinks_reject_unsafe_targets_and_payloads() {
+    let mut escape = TestEntry::new("link", b"../escape".to_vec());
+    escape.unix_mode = 0o120777;
+    let mut archive = open(build_zip(&[escape]).bytes).expect("open escaping symlink");
+    let error = archive
+        .test(&CancelToken::new())
+        .expect_err("unsafe target must fail");
+    assert_eq!(error.code(), ErrorCode::PolicyDenied, "{error}");
+
+    let mut absolute = TestEntry::new("link", b"/absolute".to_vec());
+    absolute.unix_mode = 0o120777;
+    let mut archive = open(build_zip(&[absolute]).bytes).expect("open absolute symlink");
+    let error = archive
+        .test(&CancelToken::new())
+        .expect_err("absolute target must fail");
+    assert_eq!(error.code(), ErrorCode::PolicyDenied, "{error}");
+
+    let mut empty = TestEntry::new("link", Vec::new());
+    empty.unix_mode = 0o120777;
+    assert_open_error(build_zip(&[empty]).bytes, ErrorCode::CorruptData);
 }
 
 #[test]

@@ -65,7 +65,7 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 
 | Format | Accepted read methods | Explicitly rejected |
 | --- | --- | --- |
-| ZIP | Store, Deflate; ZIP64; WinZip AES AE-1/AE-2 (AES-128/192/256 read, AES-256 AE-2 create) | ZipCrypto/strong encryption, header/name encryption, unsupported methods, links/special entries, unsafe names, unknown extra fields per profile |
+| ZIP | Store, Deflate; ZIP64; WinZip AES AE-1/AE-2 (AES-128/192/256 read, AES-256 AE-2 create); Unix symbolic links (mode `0120000`, read/extract with strict relative target) | ZipCrypto/strong encryption, header/name encryption, unsupported methods, special entries, ZIP symlink creation, unsafe names, unknown extra fields per profile |
 | 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only; AES-256 content/header encryption | Swap/Brotli/LZ4/Zstd and other unlisted methods, links/special attributes, unsafe/duplicate paths, missing/wrong passwords |
 | tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, standard hard links (typeflag 1), symbolic links (typeflag 2; read/extract/create with a strict relative target), bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, special entries, sparse tar, unknown methods/filters, unsafe paths |
 
@@ -97,8 +97,13 @@ the stored link target must be relative and must not contain `..`; extraction
 creates the link without following it. Windows uses the already-materialized
 target type and fails strictly when it is unavailable. Creation from host
 symbolic links is supported for tar-family archives only (the host target must
-also be relative and free of `..`); ZIP/7z symbolic-link support remains
+also be relative and free of `..`); ZIP/7z symbolic-link creation remains
 unsupported.
+
+ZIP symbolic links are recognized from Unix mode `0120000`; the target is the
+entry payload, which is decoded and checked for CRC/size before a strict
+relative-path check (UTF-8, no `..`, no absolute path) and confined extraction.
+ZIP creation still rejects host symlinks.
 
 Whole-archive `fsync`/transactional rollback is not promised. A failure after
 some files committed leaves those files in place and reports an incomplete

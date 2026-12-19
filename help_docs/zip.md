@@ -49,8 +49,9 @@ The archive format is detected from content, not from the filename. For `create`
 ## Extract
 
 - The destination directory must already exist. Default behavior never replaces an existing regular file or directory conflict; use `--overwrite` only when you mean it.
-- ZIP entry names are validated before any output is committed. Absolute paths, `..`, backslash-separated names, NUL/control/Windows-reserved names, duplicate entry paths, symbolic-link entries, and special-file entries are rejected.
+- ZIP entry names are validated before any output is committed. Absolute paths, `..`, backslash-separated names, NUL/control/Windows-reserved names, duplicate entry paths, and special-file entries are rejected. Unix symbolic-link entries (mode `0120000`) are accepted for read/extract as described below.
 - Every regular file is decompressed into an exclusive temporary file, checked against the declared size and CRC-32, then committed atomically. A checksum, size, truncation, cancellation, or write failure removes that temporary file and does not publish the destination.
+- Unix symbolic links store their relative target as the entry payload. The payload is CRC/size verified, decoded strictly as UTF-8, validated as a relative path without `..`/absolute components, and bounded by the profile path limit; extraction creates the link through the confined destination layer without following it. `test` decodes and validates symlink targets too. Windows requires the already-materialized target type and fails strictly when unavailable (no copy fallback); `--overwrite` only replaces an existing regular file. Creation from host symbolic links, and creation of ZIP symbolic-link entries, remain unsupported.
 - ZIP AES payloads are decrypted after the AES extra field (0x9901) validates
   the strength and actual compression method. The reader supports AES-128/192/
   256 and both AE-1 (CRC check after decompression) and AE-2 (zero CRC in the
@@ -111,8 +112,8 @@ windows-1252
 ## Accepted and rejected ZIP features
 
 - Accepted methods: Store (0) and Deflate (8), including streamed Deflate written with data descriptors; AES method 99 with 0x9901 metadata wrapping those methods.
-- Accepted features: ZIP64, UTF-8 names, legacy CP437 names without the UTF-8 flag (or an explicit whitelisted legacy encoding), regular files, directories, arbitrary comments, WinZip AES AE-1/AE-2 payload encryption (AES-128/192/256 read; AES-256 AE-2 create).
-- Rejected with an explicit error: ZipCrypto/non-AES encryption, PKWARE strong-encryption flags/extra fields, multi-disk archives, SFX/prefixed archives (non-zero ZIP start offset), Deflate64 and all other methods, unknown security/patching flags, local/central-header conflicts, overlapping or out-of-range data, link/special entries, and duplicate or unsafe entry paths.
+- Accepted features: ZIP64, UTF-8 names, legacy CP437 names without the UTF-8 flag (or an explicit whitelisted legacy encoding), regular files, directories, Unix symbolic links (read/extract), arbitrary comments, WinZip AES AE-1/AE-2 payload encryption (AES-128/192/256 read; AES-256 AE-2 create).
+- Rejected with an explicit error: ZipCrypto/non-AES encryption, PKWARE strong-encryption flags/extra fields, multi-disk archives, SFX/prefixed archives (non-zero ZIP start offset), Deflate64 and all other methods, unknown security/patching flags, local/central-header conflicts, overlapping or out-of-range data, special entries, and duplicate or unsafe entry paths.
 - Not supported in this slice: modifying existing archives in place, streaming an archive from standard input or to standard output, and formats other than ZIP.
 
 ## Resource behavior
