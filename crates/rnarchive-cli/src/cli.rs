@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rnarchive::archive::SevenZFilter;
 use rnarchive::archive::zip::ZipNameEncoding;
 
 /// RNarchive command-line interface.
@@ -68,6 +69,24 @@ pub struct CreateArgs {
     /// Fixed timestamps and normalised metadata for reproducible output.
     #[arg(long)]
     pub reproducible: bool,
+    /// Pack 7z file payloads into one solid block (7z format only).
+    ///
+    /// The default remains non-solid per-file blocks. Solid blocks can improve
+    /// compression but make random access and cancellation coarser.
+    #[arg(long)]
+    pub solid: bool,
+    /// 7z BCJ/Delta filter applied before compression; repeat to build a chain.
+    ///
+    /// Filters are applied in the order given. Only 7z creation accepts this
+    /// option; BCJ2 remains decode-only. Values: delta, bcj-x86, bcj-ppc,
+    /// bcj-ia64, bcj-arm, bcj-armthumb, bcj-sparc, bcj-arm64, bcj-riscv.
+    #[arg(
+        long = "7z-filter",
+        value_name = "FILTER",
+        value_enum,
+        action = clap::ArgAction::Append
+    )]
+    pub sevenz_filters: Vec<SevenZFilterArg>,
     /// Replace an existing output archive.
     ///
     /// The replacement is performed through the same-directory temporary
@@ -173,4 +192,57 @@ pub enum Format {
     /// tar compressed with xz.
     #[value(name = "tar.xz")]
     TarXz,
+}
+
+/// 7z creation filters accepted by `--7z-filter`.
+///
+/// Kept as a CLI enum so clap can render the full value list and parse values
+/// without a stringly typed hand-rolled parser. Conversion to the library
+/// [`SevenZFilter`] is exhaustive; adding a variant here requires adding the
+/// corresponding library mapping and read-side whitelist entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SevenZFilterArg {
+    /// Delta filter with the backend's default distance.
+    Delta,
+    /// x86 BCJ filter.
+    #[value(name = "bcj-x86")]
+    BcjX86,
+    /// PowerPC BCJ filter.
+    #[value(name = "bcj-ppc")]
+    BcjPpc,
+    /// IA64 BCJ filter.
+    #[value(name = "bcj-ia64")]
+    BcjIa64,
+    /// ARM BCJ filter.
+    #[value(name = "bcj-arm")]
+    BcjArm,
+    /// ARM Thumb BCJ filter.
+    #[value(name = "bcj-armthumb")]
+    BcjArmThumb,
+    /// SPARC BCJ filter.
+    #[value(name = "bcj-sparc")]
+    BcjSparc,
+    /// ARM64 BCJ filter.
+    #[value(name = "bcj-arm64")]
+    BcjArm64,
+    /// RISC-V BCJ filter.
+    #[value(name = "bcj-riscv")]
+    BcjRiscv,
+}
+
+impl From<SevenZFilterArg> for SevenZFilter {
+    /// Maps the clap-facing value to the library filter enum.
+    fn from(value: SevenZFilterArg) -> Self {
+        match value {
+            SevenZFilterArg::Delta => Self::Delta,
+            SevenZFilterArg::BcjX86 => Self::BcjX86,
+            SevenZFilterArg::BcjPpc => Self::BcjPpc,
+            SevenZFilterArg::BcjIa64 => Self::BcjIa64,
+            SevenZFilterArg::BcjArm => Self::BcjArm,
+            SevenZFilterArg::BcjArmThumb => Self::BcjArmThumb,
+            SevenZFilterArg::BcjSparc => Self::BcjSparc,
+            SevenZFilterArg::BcjArm64 => Self::BcjArm64,
+            SevenZFilterArg::BcjRiscv => Self::BcjRiscv,
+        }
+    }
 }

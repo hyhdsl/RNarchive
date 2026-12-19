@@ -15,7 +15,7 @@ RNarchive is an in-progress Rust project for creating, extracting, and inspectin
 - create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names (and an explicit legacy-name encoding option for unmarked ZIPs), CRC-32 verification, and safe file commits. See [ZIP usage](help_docs/zip.md) for the exact limits.
 - create, extract, list, inspect, and test raw tar and tar.gz archives using ustar, a bounded PAX subset, and GNU long names; gzip defaults to level 6 with fixed headers. See [tar and gzip usage](help_docs/tar-gzip.md) for the exact limits.
 - create, extract, list, inspect, and test tar.bz2 and tar.xz archives. bzip2 defaults to block level 9 and supports concatenated streams; XZ defaults to LZMA2 preset 6 with CRC64. See [tar.bz2 usage](help_docs/tar-bz2.md) and [tar.xz usage](help_docs/tar-xz.md) for levels, checks, filters and memory limits.
-- create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2, BCJ/Delta filters and BCJ2 decoding; non-solid LZMA2 creation defaults to level 6 with a 16 MiB dictionary. See [7z usage](help_docs/sevenz.md) for the exact whitelist, memory and security rules.
+- create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2, BCJ/Delta filters and BCJ2 decoding; non-solid LZMA2 creation defaults to level 6 with a 16 MiB dictionary, with optional `--solid` and repeatable BCJ/Delta `--7z-filter` chains. See [7z usage](help_docs/sevenz.md) for the exact whitelist, memory and security rules.
 
 **Release and remaining v0.1.0 work:**
 

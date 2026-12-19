@@ -1039,6 +1039,121 @@ fn sevenz_commands_round_trip_and_levels() {
     assert_eq!(bad_level.status.code(), Some(2));
     assert!(text(&bad_level.stderr).contains("[usage-error]"));
     assert!(!temp.path().join("bad.7z").exists());
+
+    // Solid creation is opt-in and must still round trip through the same
+    // reader/extractor path; it also verifies that directory entries and empty
+    // files can coexist in one solid folder.
+    let solid_created = run_in(&work, &["create", "--solid", "-o", "../solid.7z", "data"]);
+    assert!(
+        solid_created.status.success(),
+        "solid create failed: {}",
+        text(&solid_created.stderr)
+    );
+    let solid_path = temp.path().join("solid.7z");
+    let solid_text = solid_path.to_string_lossy().into_owned();
+    let solid_tested = run(&["test", &solid_text]);
+    assert!(
+        solid_tested.status.success(),
+        "solid test failed: {}",
+        text(&solid_tested.stderr)
+    );
+    let solid_out = temp.path().join("out-solid");
+    fs::create_dir_all(&solid_out).expect("create solid output dir");
+    let solid_out_text = solid_out.to_string_lossy().into_owned();
+    let solid_extracted = run(&["extract", "-C", &solid_out_text, &solid_text]);
+    assert!(
+        solid_extracted.status.success(),
+        "solid extract failed: {}",
+        text(&solid_extracted.stderr)
+    );
+    assert_eq!(
+        fs::read(solid_out.join("data").join("hello.txt")).unwrap(),
+        payload
+    );
+
+    // A repeated filter is a usage error, and both 7z-only options must be
+    // rejected before creating a non-7z output.
+    let duplicate_filter = run_in(
+        &work,
+        &[
+            "create",
+            "--7z-filter",
+            "delta",
+            "--7z-filter",
+            "delta",
+            "-o",
+            "../duplicate-filter.7z",
+            "data",
+        ],
+    );
+    assert_eq!(duplicate_filter.status.code(), Some(2));
+    assert!(text(&duplicate_filter.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("duplicate-filter.7z").exists());
+
+    let bad_filter_target = run_in(
+        &work,
+        &[
+            "create",
+            "--7z-filter",
+            "delta",
+            "-o",
+            "../bad-filter.zip",
+            "data",
+        ],
+    );
+    assert_eq!(bad_filter_target.status.code(), Some(2));
+    assert!(text(&bad_filter_target.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad-filter.zip").exists());
+
+    let bad_solid_target = run_in(
+        &work,
+        &["create", "--solid", "-o", "../bad-solid.zip", "data"],
+    );
+    assert_eq!(bad_solid_target.status.code(), Some(2));
+    assert!(text(&bad_solid_target.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad-solid.zip").exists());
+
+    // Filter chains are applied in data-flow order; the 7z reader must decode
+    // the resulting folder chain and reproduce the source bytes.
+    let filter_created = run_in(
+        &work,
+        &[
+            "create",
+            "--7z-filter",
+            "delta",
+            "--7z-filter",
+            "bcj-x86",
+            "-o",
+            "../filtered.7z",
+            "data",
+        ],
+    );
+    assert!(
+        filter_created.status.success(),
+        "filter create failed: {}",
+        text(&filter_created.stderr)
+    );
+    let filtered_path = temp.path().join("filtered.7z");
+    let filtered_text = filtered_path.to_string_lossy().into_owned();
+    let filter_tested = run(&["test", &filtered_text]);
+    assert!(
+        filter_tested.status.success(),
+        "filter test failed: {}",
+        text(&filter_tested.stderr)
+    );
+    let filter_out = temp.path().join("out-filtered");
+    fs::create_dir_all(&filter_out).expect("create filtered output dir");
+    let filter_out_text = filter_out.to_string_lossy().into_owned();
+    let filter_extracted = run(&["extract", "-C", &filter_out_text, &filtered_text]);
+    assert!(
+        filter_extracted.status.success(),
+        "filter extract failed: {}",
+        text(&filter_extracted.stderr)
+    );
+    assert_eq!(
+        fs::read(filter_out.join("data").join("hello.txt")).unwrap(),
+        payload
+    );
 }
 
 #[test]

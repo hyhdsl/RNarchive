@@ -16,7 +16,8 @@ use std::io::Read;
 use std::path::Path;
 
 use rnarchive::archive::sevenz::{
-    SevenZArchive, SevenZCreateOptions, SevenZEntry, create_sevenz_file, extract_sevenz_file,
+    SevenZArchive, SevenZCreateOptions, SevenZEntry, SevenZFilter, create_sevenz_file,
+    extract_sevenz_file,
 };
 use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarEntry, TarStreamFormat, create_tar_file, extract_tar_file,
@@ -112,6 +113,11 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
         Some(format) => format,
         None => infer_format(&args.output)?,
     };
+    if format != Format::SevenZ && (args.solid || !args.sevenz_filters.is_empty()) {
+        return Err(RnError::usage(
+            "--solid and --7z-filter are only valid when creating 7z archives",
+        ));
+    }
     let limits = Limits::default();
     match format {
         Format::Zip => {
@@ -202,9 +208,17 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
         }
         Format::SevenZ => {
+            let filters: Vec<SevenZFilter> = args
+                .sevenz_filters
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect();
             let options = SevenZCreateOptions {
                 level: args.level.unwrap_or(6),
                 reproducible: args.reproducible,
+                solid: args.solid,
+                filters,
             };
             create_sevenz_file(
                 &args.output,
