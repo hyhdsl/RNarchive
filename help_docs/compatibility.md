@@ -5,9 +5,10 @@ The followings
 tables summarize the implemented CLI surface; format-specific details remain in
 the linked guides.
 
-> **Scope status:** v0.1.0 is delayed while split volumes, further 7z support
-> and NASM kernels are developed. 7z AES-256 and ZIP WinZip AES encryption are
-> implemented now; features not listed as available remain unimplemented. The
+> **Scope status:** v0.1.0 is delayed while further 7z support, NASM kernels and
+> final hardening are developed. 7z AES-256, ZIP WinZip AES encryption and
+> 7z/ZIP split volumes are implemented now; features not listed as available
+> remain unimplemented. The
 > tables below describe the current implementation. See the
 > [roadmap](roadmap.md).
 
@@ -35,9 +36,9 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 | tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, links/special entries, sparse tar, unknown methods/filters, unsafe paths |
 
 Non-encrypted solid 7z archives and filter chains are read; `--solid` and
-`--7z-filter` can create solid/filter 7z folders. Multi-volume and
-SFX/self-extracting layouts are not supported; SFX content is rejected rather
-than unwrapped.
+`--7z-filter` can create solid/filter 7z folders. Raw 7z/ZIP volume sets
+(`.7z.001`/`.zip.001` with `--volume-size`) are supported; SFX/self-extracting
+layouts are not supported and SFX content is rejected rather than unwrapped.
 
 ## Metadata behavior
 

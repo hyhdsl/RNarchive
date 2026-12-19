@@ -61,6 +61,7 @@ use rnarchive_kernels::Crc32;
 
 use crate::archive::cp437;
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
+use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pending_archive};
 use crate::archive::zip_aes::{
     AES_EXTRA_ID, METHOD_AES, STRENGTH_256, ZipAesDecryptReader, ZipAesEncryptWriter, ZipAesInfo,
 };
@@ -798,6 +799,16 @@ impl<R: Read + Seek> ZipArchive<R> {
             .checked_add(cd_size)
             .filter(|&end| end <= boundary)
             .ok_or_else(|| corrupt("central directory is outside ZIP data"))?;
+        // The profile expects the central directory to be immediately followed
+        // by the end records. Requiring equality rejects unreferenced gaps,
+        // including a duplicated trailing volume that happens to contain
+        // another central directory/EOCD pair. (An archive-extra-data record
+        // between these structures is outside this profile.)
+        if cd_end != boundary {
+            return Err(corrupt(
+                "central directory is not immediately followed by ZIP end records",
+            ));
+        }
         if total_entries > limits.max_entries {
             return Err(RnError::new(
                 ErrorCode::LimitExceeded,
@@ -1564,6 +1575,49 @@ pub fn create_zip_file_with_password(
     Ok(summary)
 }
 
+/// Creates a raw 7-Zip-style multi-volume ZIP archive.
+///
+/// The complete archive (including WinZip AES metadata, salts and HMACs) is
+/// written to a hidden scratch file first, then split into `<output>.001`,
+/// `.002`, ... at `volume_size` bytes except the final volume. ZIP central
+/// directory offsets remain offsets in the concatenated logical stream;
+/// splitting is a pure byte-slice operation. `--overwrite` applies to each
+/// volume destination through `TargetDir`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_zip_volumes_with_password(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &ZipCreateOptions,
+    password: Option<&str>,
+    volume_size: u64,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<CreateSummary, RnError> {
+    validate_output_path(output_path, inputs)?;
+    let sources = collect_sources(inputs, limits)?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let target = TargetDir::open(parent)?;
+    let mut scratch = target.create_scratch_file()?;
+    let summary =
+        create_zip_with_password(&mut scratch, &sources, options, password, cancel, limits)?;
+    split_pending_archive(
+        &target,
+        file_name,
+        &mut scratch,
+        volume_size,
+        overwrite,
+        cancel,
+    )?;
+    Ok(summary)
+}
+
 /// Opens a ZIP archive and extracts it into an existing confined directory.
 ///
 /// A library-side convenience wrapper using fresh default limits and a private
@@ -1635,6 +1689,66 @@ pub fn extract_zip_file_with_options_and_password(
         )
     })?;
     let mut archive = ZipArchive::open_with_options_and_password(file, options, password, limits)?;
+    let target = TargetDir::open(destination)?;
+    archive.extract(&target, overwrite, cancel)
+}
+
+/// Opens a `.zip.001` multi-volume stream with optional name-encoding options.
+fn open_zip_volume_archive(
+    first: &Path,
+    options: &ZipReadOptions,
+    password: &str,
+    limits: &Limits,
+) -> Result<ZipArchive<MultiVolumeReader>, RnError> {
+    let reader = open_volume_reader(first)?;
+    ZipArchive::open_with_options_and_password(reader, options, password, limits)
+}
+
+/// Lists entries from a `.zip.001` multi-volume set.
+pub fn list_zip_volumes_with_options_and_password(
+    first: &Path,
+    options: &ZipReadOptions,
+    password: &str,
+    limits: &Limits,
+) -> Result<Vec<ZipEntry>, RnError> {
+    let archive = open_zip_volume_archive(first, options, password, limits)?;
+    Ok(archive.entries().to_vec())
+}
+
+/// Returns archive statistics from a `.zip.001` multi-volume set.
+pub fn info_zip_volumes_with_options_and_password(
+    first: &Path,
+    options: &ZipReadOptions,
+    password: &str,
+    limits: &Limits,
+) -> Result<ZipInfo, RnError> {
+    let archive = open_zip_volume_archive(first, options, password, limits)?;
+    Ok(archive.info())
+}
+
+/// Tests a `.zip.001` multi-volume set with an optional AES password.
+pub fn test_zip_volumes_with_options_and_password(
+    first: &Path,
+    options: &ZipReadOptions,
+    password: &str,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TestSummary, RnError> {
+    let mut archive = open_zip_volume_archive(first, options, password, limits)?;
+    archive.test(cancel)
+}
+
+/// Extracts a `.zip.001` multi-volume set into an existing directory.
+pub fn extract_zip_volumes_with_options_and_password(
+    first: &Path,
+    destination: &Path,
+    overwrite: bool,
+    options: &ZipReadOptions,
+    password: &str,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<ExtractSummary, RnError> {
+    let mut archive = open_zip_volume_archive(first, options, password, limits)?;
     let target = TargetDir::open(destination)?;
     archive.extract(&target, overwrite, cancel)
 }

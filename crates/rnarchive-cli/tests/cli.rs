@@ -1539,6 +1539,165 @@ fn zip_encryption_passwords() {
     assert!(!temp.path().join("encrypted.tar").exists());
 }
 
+/// Deterministic pseudo-random payload so compressed archives span several
+/// small test volumes.
+fn volume_test_payload() -> Vec<u8> {
+    let mut payload = vec![0_u8; 20_000];
+    let mut state = 0x1234_5678_u32;
+    for byte in &mut payload {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        *byte = (state >> 16) as u8;
+    }
+    payload
+}
+
+/// Collects `split.<ext>.*` volume paths in numeric order.
+fn volume_paths(directory: &Path, stem: &str) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(directory)
+        .expect("list volume directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(stem))
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+/// 7z/ZIP raw volumes: creation, `.001` reads, extraction, missing-gap and
+/// extra-trailing-volume errors.
+fn sevenz_and_zip_volumes_round_trip_and_errors() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create volume input");
+    let payload = volume_test_payload();
+    fs::write(input.join("big.bin"), &payload).expect("write volume payload");
+
+    for extension in ["7z", "zip"] {
+        let archive = temp.path().join(format!("split.{extension}"));
+        let archive_text = archive.to_string_lossy().into_owned();
+        let output = format!("../split.{extension}");
+        let created = run_in(
+            &work,
+            &["create", "--volume-size", "4K", "-o", &output, "data"],
+        );
+        assert!(created.status.success(), "{}", text(&created.stderr));
+
+        let volumes = volume_paths(temp.path(), &format!("split.{extension}."));
+        assert!(volumes.len() > 1, "{extension} must span multiple volumes");
+        let first = format!("{archive_text}.001");
+        assert_eq!(volumes[0], PathBuf::from(&first));
+
+        let listed = run(&["list", &first]);
+        assert!(listed.status.success(), "{}", text(&listed.stderr));
+        assert!(text(&listed.stdout).contains("data/big.bin"));
+        let tested = run(&["test", &first]);
+        assert!(tested.status.success(), "{}", text(&tested.stderr));
+        let out = temp.path().join(format!("out-{extension}"));
+        fs::create_dir_all(&out).expect("create volume output");
+        let out_text = out.to_string_lossy().into_owned();
+        let extracted = run(&["extract", "-C", &out_text, &first]);
+        assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+        assert_eq!(fs::read(out.join("data").join("big.bin")).unwrap(), payload);
+
+        // A missing middle volume is reported by discovery instead of being
+        // silently skipped or concatenated out of order.
+        let second = volumes[1].clone();
+        let hold = second.with_extension("hold");
+        fs::rename(&second, &hold).expect("hide second volume");
+        let missing = run(&["test", &first]);
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(
+            text(&missing.stderr).contains("missing volume"),
+            "{}",
+            text(&missing.stderr)
+        );
+        fs::rename(&hold, &second).expect("restore second volume");
+
+        // A copied extra trailing volume must be rejected: 7z checks its
+        // declared total length and ZIP rejects the unreferenced central
+        // directory/end-record gap.
+        let last = volumes.last().expect("last volume");
+        let extra = format!("{}.{:03}", archive_text, volumes.len() + 1);
+        fs::copy(last, &extra).expect("copy extra volume");
+        let extra_error = run(&["test", &first]);
+        assert_eq!(extra_error.status.code(), Some(1));
+        let extra_text = text(&extra_error.stderr);
+        assert!(
+            extra_text.contains("volume") || extra_text.contains("central directory"),
+            "{extra_text}"
+        );
+        fs::remove_file(&extra).expect("remove extra volume");
+    }
+}
+
+#[test]
+/// AES-encrypted 7z and ZIP volume sets remain readable and password-checked.
+fn encrypted_volumes_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create encrypted volume input");
+    let payload = volume_test_payload();
+    fs::write(input.join("big.bin"), &payload).expect("write encrypted volume payload");
+    let pass = temp.path().join("pass.txt");
+    let wrong = temp.path().join("wrong.txt");
+    fs::write(&pass, b"volume-secret\n").expect("write volume password");
+    fs::write(&wrong, b"wrong-password\n").expect("write wrong volume password");
+    let pass_text = pass.to_string_lossy().into_owned();
+    let wrong_text = wrong.to_string_lossy().into_owned();
+
+    for extension in ["7z", "zip"] {
+        let output = format!("../encrypted.{extension}");
+        let created = run_in(
+            &work,
+            &[
+                "create",
+                "--volume-size",
+                "4K",
+                "--password-file",
+                &pass_text,
+                "-o",
+                &output,
+                "data",
+            ],
+        );
+        assert!(created.status.success(), "{}", text(&created.stderr));
+        let first = temp
+            .path()
+            .join(format!("encrypted.{extension}.001"))
+            .to_string_lossy()
+            .into_owned();
+        let tested = run(&["test", "--password-file", &pass_text, &first]);
+        assert!(tested.status.success(), "{}", text(&tested.stderr));
+        let listed = run(&["list", "--password-file", &pass_text, &first]);
+        assert!(listed.status.success(), "{}", text(&listed.stderr));
+
+        let out = temp.path().join(format!("out-encrypted-{extension}"));
+        fs::create_dir_all(&out).expect("create encrypted volume output");
+        let out_text = out.to_string_lossy().into_owned();
+        let extracted = run(&[
+            "extract",
+            "--password-file",
+            &pass_text,
+            "-C",
+            &out_text,
+            &first,
+        ]);
+        assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+        assert_eq!(fs::read(out.join("data").join("big.bin")).unwrap(), payload);
+
+        let wrong_run = run(&["test", "--password-file", &wrong_text, &first]);
+        assert_eq!(wrong_run.status.code(), Some(1));
+        assert!(text(&wrong_run.stderr).contains("[bad-password]"));
+    }
+}
+
 #[test]
 /// Hard-linked source files are rejected on every host before output creation.
 fn hard_linked_inputs_are_rejected() {
