@@ -26,6 +26,8 @@ pub mod source;
 pub mod tar;
 /// ZIP container, Store/Deflate support and ZIP64 handling.
 pub mod zip;
+/// WinZip AES AE-1/AE-2 cryptography used by the ZIP adapter.
+mod zip_aes;
 
 pub use sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry,
@@ -44,6 +46,7 @@ pub use tar::{
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipEntry, ZipInfo,
-    ZipNameEncoding, ZipReadOptions, ZipTime, create_zip, create_zip_file, extract_zip_file,
-    extract_zip_file_with_options,
+    ZipNameEncoding, ZipReadOptions, ZipTime, create_zip, create_zip_file,
+    create_zip_file_with_password, create_zip_with_password, extract_zip_file,
+    extract_zip_file_with_options, extract_zip_file_with_options_and_password,
 };

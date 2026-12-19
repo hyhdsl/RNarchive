@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Password acquisition and file parsing for the 7z CLI paths.
+//! Password acquisition and file parsing for encrypted 7z/ZIP CLI paths.
 //!
 //! Secrets never enter argv or durable configuration here. Interactive input
 //! uses `rpassword` so terminal echo is disabled; scripts should use
@@ -9,7 +9,6 @@
 use std::fs;
 use std::path::Path;
 
-use rnarchive::archive::sevenz::Password;
 use rnarchive::{ErrorCode, RnError};
 
 /// Reads a UTF-8 password file and removes at most one trailing newline.
@@ -17,9 +16,9 @@ use rnarchive::{ErrorCode, RnError};
 /// A final `\n` or `\r\n` is treated as the line terminator produced by
 /// ordinary editors/`echo`; all other bytes, including internal newlines, are
 /// preserved. The resulting password must be non-empty. Invalid UTF-8 is a
-/// usage error because the backend's public `Password` type models a Unicode
-/// UTF-16 password, not arbitrary bytes.
-pub fn parse_password_file(path: &Path) -> Result<Password, RnError> {
+/// usage error. ZIP AES consumes these UTF-8 bytes directly; the 7z adapter
+/// converts the same string to its backend's UTF-16 representation.
+pub fn parse_password_file(path: &Path) -> Result<String, RnError> {
     let mut bytes = fs::read(path).map_err(|error| {
         RnError::new(
             ErrorCode::IoError,
@@ -40,7 +39,7 @@ pub fn parse_password_file(path: &Path) -> Result<Password, RnError> {
             "password file is empty",
         ));
     }
-    Ok(Password::from(text.as_str()))
+    Ok(text)
 }
 
 /// Prompts for a new password twice and rejects empty or mismatched input.
@@ -49,9 +48,9 @@ pub fn parse_password_file(path: &Path) -> Result<Password, RnError> {
 /// `password-required` and point callers at `--password-file`. Mismatch is a
 /// usage error because both inputs came from valid but conflicting argv-less
 /// user interaction; no archive output is opened before this function returns.
-pub fn prompt_new_password() -> Result<Password, RnError> {
-    let first = prompt_hidden("7z password: ")?;
-    let second = prompt_hidden("Confirm 7z password: ")?;
+pub fn prompt_new_password() -> Result<String, RnError> {
+    let first = prompt_hidden("Archive password: ")?;
+    let second = prompt_hidden("Confirm archive password: ")?;
     if first.is_empty() {
         return Err(RnError::new(
             ErrorCode::PasswordRequired,
@@ -63,7 +62,7 @@ pub fn prompt_new_password() -> Result<Password, RnError> {
             "password confirmation does not match; no archive was created",
         ));
     }
-    Ok(Password::from(first.as_str()))
+    Ok(first)
 }
 
 /// Prompts once for an existing archive password.
@@ -72,15 +71,15 @@ pub fn prompt_new_password() -> Result<Password, RnError> {
 /// prompt to `bad-password` if decryption still fails. There is deliberately
 /// no automatic retry loop (confirmed project decision), avoiding repeated
 /// attempts and keeping failed runs deterministic.
-pub fn prompt_existing_password() -> Result<Password, RnError> {
-    let password = prompt_hidden("7z password: ")?;
+pub fn prompt_existing_password() -> Result<String, RnError> {
+    let password = prompt_hidden("Archive password: ")?;
     if password.is_empty() {
         return Err(RnError::new(
             ErrorCode::PasswordRequired,
             "password must not be empty",
         ));
     }
-    Ok(Password::from(password.as_str()))
+    Ok(password)
 }
 
 /// Reads hidden terminal input and normalizes prompt I/O errors.
@@ -95,14 +94,14 @@ fn prompt_hidden(prompt: &str) -> Result<String, RnError> {
     })
 }
 
-/// Resolves the optional password for 7z creation.
+/// Resolves the optional password for encrypted archive creation.
 ///
 /// `--addpassword` and `--password-file` are mutually exclusive; both
 /// sources are resolved before the archive output/temporary file is opened.
 pub fn resolve_create_password(
     addpassword: bool,
     password_file: Option<&Path>,
-) -> Result<Option<Password>, RnError> {
+) -> Result<Option<String>, RnError> {
     if addpassword && password_file.is_some() {
         return Err(RnError::usage(
             "--addpassword and --password-file are mutually exclusive",
@@ -115,7 +114,7 @@ pub fn resolve_create_password(
 }
 
 /// Loads an explicitly supplied read password, if any.
-pub fn resolve_read_password(password_file: Option<&Path>) -> Result<Option<Password>, RnError> {
+pub fn resolve_read_password(password_file: Option<&Path>) -> Result<Option<String>, RnError> {
     password_file.map(parse_password_file).transpose()
 }
 
@@ -134,13 +133,7 @@ mod tests {
         ));
         fs::write(&path, b"line1\nline2\r\n").expect("write password fixture");
         let password = parse_password_file(&path).expect("parse password");
-        assert_eq!(
-            password.as_slice(),
-            "line1\nline2"
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(password, "line1\nline2");
         let _ = fs::remove_file(&path);
     }
 

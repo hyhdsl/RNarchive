@@ -725,6 +725,11 @@ pub fn create_sevenz_file_with_password(
             "7z header encryption requires a non-empty password",
         ));
     }
+    if options.reproducible && password.is_some_and(|password| !password.is_empty()) {
+        return Err(RnError::usage(
+            "--reproducible cannot be combined with 7z encryption because AES salt/IV are random",
+        ));
+    }
     validate_output_path(output_path, inputs)?;
     let sources = collect_sources(inputs, limits)?;
     // A repeated filter would produce a redundant coder chain and makes the

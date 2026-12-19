@@ -1353,7 +1353,7 @@ fn sevenz_encryption_passwords() {
     assert!(text(&header_wrong.stderr).contains("[bad-password]"));
 
     // Both password sources are mutually exclusive; header encryption requires
-    // a password; and the 7z-only password switches never reach non-7z output.
+    // a password; and password switches never reach a format without encryption.
     let both_sources = run_in(
         &work,
         &[
@@ -1378,20 +1378,165 @@ fn sevenz_encryption_passwords() {
     assert!(text(&missing_password.stderr).contains("[usage-error]"));
     assert!(!temp.path().join("missing.7z").exists());
 
-    let non_7z = run_in(
+    let reproducible = run_in(
+        &work,
+        &[
+            "create",
+            "--reproducible",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../repro.7z",
+            "data",
+        ],
+    );
+    assert_eq!(reproducible.status.code(), Some(2));
+    assert!(text(&reproducible.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("repro.7z").exists());
+
+    let non_encrypted_format = run_in(
         &work,
         &[
             "create",
             "--password-file",
             "../pass.txt",
             "-o",
-            "../bad.zip",
+            "../bad.tar",
             "data",
         ],
     );
-    assert_eq!(non_7z.status.code(), Some(2));
-    assert!(text(&non_7z.stderr).contains("[usage-error]"));
-    assert!(!temp.path().join("bad.zip").exists());
+    assert_eq!(non_encrypted_format.status.code(), Some(2));
+    assert!(text(&non_encrypted_format.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad.tar").exists());
+}
+
+#[test]
+/// ZIP WinZip AES AE-2: password-file round trip, visible names, wrong-password
+/// classification, header/reproducible rejection and non-encryptable targets.
+fn zip_encryption_passwords() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create encrypted ZIP input");
+    let payload = b"encrypted zip payload ".repeat(300);
+    fs::write(input.join("secret.txt"), &payload).expect("write secret payload");
+    fs::write(temp.path().join("pass.txt"), b"zip-secret\n").expect("write password file");
+    fs::write(temp.path().join("wrong.txt"), b"wrong-password\n").expect("write wrong password");
+
+    let created = run_in(
+        &work,
+        &[
+            "create",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../encrypted.zip",
+            "data",
+        ],
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let archive_path = temp.path().join("encrypted.zip");
+    let archive = archive_path.to_string_lossy().into_owned();
+
+    // ZIP AES encrypts payloads only; names remain visible to metadata reads.
+    let listed = run(&["list", &archive]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert!(text(&listed.stdout).contains("data/secret.txt"));
+    let info = run(&["info", &archive]);
+    assert!(info.status.success(), "{}", text(&info.stderr));
+    assert!(text(&info.stdout).contains("Format: ZIP\n"));
+
+    let tested = run_in(&work, &["test", "--password-file", "../pass.txt", &archive]);
+    assert!(tested.status.success(), "{}", text(&tested.stderr));
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create ZIP extraction dir");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run_in(
+        &work,
+        &[
+            "extract",
+            "--password-file",
+            "../pass.txt",
+            "-C",
+            &out_text,
+            &archive,
+        ],
+    );
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    assert_eq!(
+        fs::read(out.join("data").join("secret.txt")).unwrap(),
+        payload
+    );
+
+    let wrong = run_in(
+        &work,
+        &["test", "--password-file", "../wrong.txt", &archive],
+    );
+    assert_eq!(wrong.status.code(), Some(1));
+    assert!(text(&wrong.stderr).contains("[bad-password]"));
+
+    let no_password = run_in(
+        &work,
+        &[
+            "create",
+            "--encrypt-headers",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../headers.zip",
+            "data",
+        ],
+    );
+    assert_eq!(no_password.status.code(), Some(2));
+    assert!(text(&no_password.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("headers.zip").exists());
+
+    let reproducible = run_in(
+        &work,
+        &[
+            "create",
+            "--reproducible",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../repro-encrypted.zip",
+            "data",
+        ],
+    );
+    assert_eq!(reproducible.status.code(), Some(2));
+    assert!(text(&reproducible.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("repro-encrypted.zip").exists());
+
+    let both = run_in(
+        &work,
+        &[
+            "create",
+            "--addpassword",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../both.zip",
+            "data",
+        ],
+    );
+    assert_eq!(both.status.code(), Some(2));
+    assert!(text(&both.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("both.zip").exists());
+
+    let tar = run_in(
+        &work,
+        &[
+            "create",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../encrypted.tar",
+            "data",
+        ],
+    );
+    assert_eq!(tar.status.code(), Some(2));
+    assert!(text(&tar.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("encrypted.tar").exists());
 }
 
 #[test]
