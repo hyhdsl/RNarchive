@@ -13,6 +13,8 @@ CLI still rejects the features listed there with explicit errors.
   reading; no encrypted headers or archive encryption.
 - tar family: raw tar and gzip/bzip2/XZ wrappers as documented in the format
   guides.
+- NASM CRC-32: x86-64 PCLMULQDQ folding with a scalar slicing-by-8 fallback and
+  the Rust reference retained for non-x86 and differential testing.
 - Platforms: Windows and Linux x86-64; release packages include MSIs, tar
   archives, DEB/RPM, AppImage and portable 7-Zip SFX.
 
@@ -33,8 +35,8 @@ These are planned, not implemented:
   volumes. Recovery volumes are not planned.
 - **7z improvements**: solid creation, BCJ/Delta creation and additional
   codecs (BZip2, Deflate, PPMd); hard-link metadata is deferred.
-- **NASM CRC kernels**: CRC32 first (PCLMULQDQ plus scalar fallback and a Rust
-  reference), then CRC64/XZ integration work.
+- **NASM CRC-64/XZ integration**: the CRC64 kernel and the XZ check-layer work
+  are still planned; CRC32 is available in the current build.
 - **Release**: v0.1.0 is delayed until the expanded scope and its security,
   interoperability, fuzz and packaging checks are complete. No stable release
   or tag is currently published.

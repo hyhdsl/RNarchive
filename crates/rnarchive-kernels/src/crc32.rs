@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Portable CRC-32 (IEEE 802.3) reference implementation.
+//! CRC-32 (IEEE 802.3) kernel with a portable reference and x86-64 NASM paths.
 //!
 //! This is the reflected CRC-32 normally called CRC-32/ISO-HDLC (used by ZIP,
 //! gzip, PNG and many checksum fields): reflected polynomial
@@ -11,8 +11,15 @@
 //! The incremental API must be equivalent for every chunk split: `update` is
 //! associative in the sense that feeding `a` then `b` yields the same state as
 //! feeding `a || b` at once. `finalize` consumes the state so it cannot be
-//! continued accidentally. A future SIMD/NASM backend must reproduce this exact
-//! matrix and the known check vectors.
+//! continued accidentally. The safe Rust implementation below remains the
+//! correctness reference; on x86-64 the NASM kernels (slicing-by-8 and
+//! PCLMULQDQ) must reproduce this exact matrix and the known check vectors.
+//!
+//! Dispatch is deliberately internal and transparent: format adapters always
+//! use [`Crc32`]/[`crc32`] and never choose a CPU kernel themselves. The
+//! reference helpers ([`Crc32::update_reference`] and [`crc32_reference`]) are
+//! exposed for differential tests and local benchmarks; they are not a
+//! different CRC profile.
 
 /// Reflected IEEE polynomial with the high bit omitted (bitwise-reversed
 /// representation of `0x04C11DB7`).
@@ -75,11 +82,28 @@ impl Crc32 {
 
     /// Feeds bytes into the CRC state.
     ///
-    /// For each byte, the low byte of `state XOR byte` indexes the reflected
-    /// table; the state is shifted right by eight and XORed with that entry.
-    /// This processes the input least-significant bit first. Updating with an
-    /// empty slice is a no-op, which preserves the chunk-split invariant.
+    /// On x86-64 this dispatches to the NASM PCLMULQDQ path for sufficiently
+    /// large inputs (when the CPU supports it) or to the NASM scalar
+    /// slicing-by-8 path; all other targets use the Rust reference below.
+    /// Every path uses the same internal pre-final state, so chunk boundaries
+    /// and the caller's final complement semantics are unchanged.
     pub fn update(&mut self, data: &[u8]) {
+        #[cfg(all(target_arch = "x86_64", rnarchive_nasm))]
+        {
+            self.state = crate::crc32_asm::update(self.state, data);
+        }
+        #[cfg(not(all(target_arch = "x86_64", rnarchive_nasm)))]
+        {
+            self.update_reference(data);
+        }
+    }
+
+    /// Feeds bytes using only the portable Rust byte-at-a-time implementation.
+    ///
+    /// Kept as a public, explicitly named reference path for differential
+    /// tests and performance comparisons. Normal callers should use
+    /// [`Crc32::update`] so they receive the platform-appropriate kernel.
+    pub fn update_reference(&mut self, data: &[u8]) {
         let mut state = self.state;
         for &byte in data {
             let index = ((state ^ u32::from(byte)) & 0xFF) as usize;
@@ -98,7 +122,7 @@ impl Crc32 {
     }
 }
 
-/// Computes the CRC-32 of a byte slice in one pass.
+/// Computes the CRC-32 of a byte slice in one pass using the active kernel.
 ///
 /// Convenience wrapper around a fresh [`Crc32`]; streaming callers that read
 /// chunks should keep their own `Crc32` state instead.
@@ -108,9 +132,19 @@ pub fn crc32(data: &[u8]) -> u32 {
     state.finalize()
 }
 
+/// Computes CRC-32 using only the portable Rust reference implementation.
+///
+/// This exists for tests that need an independent oracle and for the local
+/// throughput probe. It must always agree with [`crc32`].
+pub fn crc32_reference(data: &[u8]) -> u32 {
+    let mut state = Crc32::new();
+    state.update_reference(data);
+    state.finalize()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Crc32, crc32};
+    use super::{Crc32, crc32, crc32_reference};
 
     #[test]
     /// The canonical CRC-32/ISO-HDLC check vector.
@@ -147,5 +181,34 @@ mod tests {
             crc32(b"The quick brown fox jumps over the lazy dog"),
             0x414F_A339
         );
+    }
+
+    #[test]
+    /// The dispatched kernel and the Rust reference must agree on every length
+    /// around the NASM slice/PCLMUL boundaries, including the final byte tail.
+    fn dispatched_and_reference_agree_on_boundaries() {
+        let data: Vec<u8> = (0..300).map(|n| (n as u8).wrapping_mul(19)).collect();
+        for length in 0..=data.len() {
+            assert_eq!(
+                crc32(&data[..length]),
+                crc32_reference(&data[..length]),
+                "length {length}"
+            );
+        }
+    }
+
+    #[test]
+    /// The reference state must remain associative across arbitrary chunk
+    /// splits; this is the contract the NASM dispatch depends on.
+    fn reference_state_is_associative() {
+        let data: Vec<u8> = (0..4096).map(|n| (n as u8).wrapping_mul(7)).collect();
+        let expected = crc32_reference(&data);
+        for chunk in [1, 2, 3, 7, 8, 15, 16, 63, 64, 65, 128, 255] {
+            let mut state = Crc32::new();
+            for part in data.chunks(chunk) {
+                state.update_reference(part);
+            }
+            assert_eq!(state.finalize(), expected, "reference chunk {chunk}");
+        }
     }
 }

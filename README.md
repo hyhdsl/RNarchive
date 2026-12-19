@@ -38,7 +38,7 @@ RAR is deferred out of the v0.1.0 scope and listed only as a future candidate. N
 
 ## Build from source
 
-Prerequisites: Rust 1.100.1 (installed with rustup and pinned by `rust-toolchain.toml`). NASM 3.02 is required when x86 assembly kernels are added; it is not yet linked into the bootstrap build.
+Prerequisites: Rust 1.100.1 (installed with rustup and pinned by `rust-toolchain.toml`) and NASM 3.02. The x86-64 kernels are assembled from `crates/rnarchive-kernels/src/crc32.asm`; the Debian development image includes the pinned NASM build.
 
 ```sh
 cargo test --workspace --locked
