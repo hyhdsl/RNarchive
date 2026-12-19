@@ -227,6 +227,96 @@ impl TargetDir {
             "failed to allocate a unique scratch file name",
         ))
     }
+
+    /// Creates one host hard link inside the destination root.
+    ///
+    /// Both paths are normalized confined paths. The source must already exist
+    /// as a regular file (not a symlink/reparse point or directory); its parent
+    /// is opened without following links. The destination parent is created
+    /// safely like [`Self::create_file`]. With `overwrite == false` the link is
+    /// created directly and an existing destination is an atomic conflict;
+    /// with `overwrite == true` a temporary hard link is created and renamed
+    /// over an existing regular destination using the same publication rule as
+    /// `PendingFile::commit`.
+    ///
+    /// Cross-device links and filesystems without hard-link support fail with
+    /// `io-error`; this method never falls back to copying data.
+    pub fn hard_link(
+        &self,
+        target: &SafePath,
+        link: &SafePath,
+        overwrite: bool,
+    ) -> Result<(), IoError> {
+        if target == link {
+            return Err(policy_error(
+                "hard-link destination must differ from its target",
+            ));
+        }
+        let target_components = target.raw_components();
+        let (target_name, target_parent_components) = target_components
+            .split_last()
+            .ok_or_else(|| policy_error("hard-link target must contain a file name"))?;
+        let link_components = link.raw_components();
+        let (link_name, link_parent_components) = link_components
+            .split_last()
+            .ok_or_else(|| policy_error("hard-link destination must contain a file name"))?;
+
+        let mut target_parent = self
+            .root
+            .try_clone()
+            .map_err(|error| io_error("failed to clone destination root handle", error))?;
+        for component in target_parent_components {
+            target_parent = open_existing_child_dir(&target_parent, component)?;
+        }
+        let metadata = target_parent
+            .symlink_metadata(target_name)
+            .map_err(|error| io_error("failed to inspect hard-link target", error))?;
+        let target_type = metadata.file_type();
+        if target_type.is_symlink() || !target_type.is_file() {
+            return Err(policy_error(
+                "hard-link target must be an existing regular file",
+            ));
+        }
+
+        let mut link_parent = self
+            .root
+            .try_clone()
+            .map_err(|error| io_error("failed to clone destination root handle", error))?;
+        for component in link_parent_components {
+            link_parent = open_or_create_child_dir(&link_parent, component)?;
+        }
+        check_file_destination(&link_parent, link_name, overwrite)?;
+
+        if !overwrite {
+            target_parent
+                .hard_link(target_name, &link_parent, link_name)
+                .map_err(|error| io_error("failed to create hard link", error))?;
+            return Ok(());
+        }
+
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp_name =
+                OsString::from(format!(".rnarchive-{}-{serial}.tmp", std::process::id()));
+            match target_parent.hard_link(target_name, &link_parent, &temp_name) {
+                Ok(()) => {
+                    if let Err(error) = link_parent.rename(&temp_name, &link_parent, link_name) {
+                        let _ = link_parent.remove_file(&temp_name);
+                        return Err(io_error("failed to publish hard link", error));
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(io_error("failed to create temporary hard link", error));
+                }
+            }
+        }
+        Err(IoError::new(
+            IoErrorKind::Io,
+            "failed to allocate a unique hard-link temporary name",
+        ))
+    }
 }
 
 /// Creates a brand-new temporary file with `create_new(true)` so an existing

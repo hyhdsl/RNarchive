@@ -67,7 +67,7 @@ when the tar layer parses it.
 
 - 7z and standalone `.xz` (non-tar) operation.
 - XZ encryption, signatures, multi-volume archives, filters outside the
-  lzma-rust2-supported set, hard/special entries, sparse tar, xattrs/ACLs and
+ lzma-rust2-supported set, symbolic/special entries, sparse tar, xattrs/ACLs and
   archive modification.
 - XZ levels outside `0..=9`; raw tar accepts no `--level` at all.
 

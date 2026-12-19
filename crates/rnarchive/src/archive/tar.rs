@@ -26,7 +26,7 @@
 //!
 //! Every header field, PAX record and name is untrusted. Ownership is erased:
 //! uid/gid are ignored on read and written as zero; only file/directory type,
-//! size, executable bits and mtime survive. Links/sparse/special typeflags and
+//! size, executable bits, mtime and standard hard links survive. Sparse/special typeflags and
 //! unknown PAX keywords are rejected before data is exposed. Entry names are
 //! normalized through `SafePath` before use. The declared size is checked
 //! against limits at header time and enforced again against actual bytes while
@@ -95,13 +95,15 @@ const TYPE_REGULAR: u8 = b'0';
 const TYPE_CONTIGUOUS: u8 = b'7';
 /// Typeflag: directory.
 const TYPE_DIRECTORY: u8 = b'5';
+/// Typeflag: hard link (`1`), whose linkname names another archive member.
+const TYPE_HARD_LINK: u8 = b'1';
 /// Typeflag: per-file PAX extended header (`x`), applying to the next entry.
 const TYPE_PAX_EXTENDED: u8 = b'x';
 /// Typeflag: global PAX header (`g`), limited to ignored comment/charset keys.
 const TYPE_PAX_GLOBAL: u8 = b'g';
 /// GNU typeflag `L`: long name payload applying to the next entry.
 const TYPE_GNU_LONGNAME: u8 = b'L';
-/// GNU typeflag `K`: long link name; rejected because links are unsupported.
+/// GNU typeflag `K`: long link-name payload applying to the next hard link.
 const TYPE_GNU_LONGLINK: u8 = b'K';
 /// GNU typeflag `S`: old GNU sparse format; rejected explicitly.
 const TYPE_GNU_SPARSE: u8 = b'S';
@@ -401,7 +403,8 @@ pub struct TarEntry {
     name: Vec<u8>,
     /// Normalized destination path validated against the current host policy.
     path: SafePath,
-    /// Regular file or directory; links/special entries never reach here.
+    /// Regular file or directory; symbolic/special entries never reach here.
+    /// A hard link is represented as a file whose `link_target` is set.
     kind: EntryKind,
     /// Low permission bits from the header (setuid/setgid/sticky are never
     /// restored by extraction, which uses only execute bits).
@@ -410,6 +413,11 @@ pub struct TarEntry {
     size: u64,
     /// Modification time from PAX `mtime` or the header, if representable.
     modified: Option<TarTime>,
+    /// Normalized safe destination of the hard link's target (hard-link entries
+    /// only). Kept alongside `link_name` so extraction never re-parses raw bytes.
+    link_target: Option<SafePath>,
+    /// Raw linkname bytes for display; `None` for regular files and directories.
+    link_name: Option<Vec<u8>>,
 }
 
 impl TarEntry {
@@ -444,6 +452,16 @@ impl TarEntry {
         self.modified
     }
 
+    /// Returns whether this is a tar hard-link entry.
+    pub const fn is_hard_link(&self) -> bool {
+        self.link_target.is_some()
+    }
+
+    /// Returns the normalized target path of a hard-link entry.
+    pub fn hard_link_target(&self) -> Option<&SafePath> {
+        self.link_target.as_ref()
+    }
+
     /// Returns the archive name with unsafe bytes escaped for display.
     ///
     /// ASCII controls and non-UTF-8 bytes become `\xNN`; Unicode control
@@ -454,6 +472,10 @@ impl TarEntry {
         let mut display = escape_display(&self.name);
         if self.kind == EntryKind::Directory && !display.ends_with('/') {
             display.push('/');
+        }
+        if let Some(link) = &self.link_name {
+            display.push_str(" -> ");
+            display.push_str(&escape_display(link));
         }
         display
     }
@@ -768,6 +790,7 @@ enum HeaderMagic {
 struct HeaderFields {
     name: Vec<u8>,
     prefix: Vec<u8>,
+    linkname: Vec<u8>,
     mode: u32,
     size: u64,
     mtime: i64,
@@ -786,6 +809,7 @@ struct PaxOverrides {
     path: Option<Vec<u8>>,
     size: Option<u64>,
     mtime: Option<TarTime>,
+    linkpath: Option<Vec<u8>>,
 }
 
 /// Streaming tar parser state for one archive/tar.gz stream.
@@ -959,6 +983,7 @@ impl<S: ByteSource> TarReader<S> {
         // reset local state for each call (a skipped root marker also resets).
         let mut pending = PaxOverrides::default();
         let mut gnu_longname: Option<Vec<u8>> = None;
+        let mut gnu_longlink: Option<Vec<u8>> = None;
         loop {
             let first_block = self.blocks_read == 0;
             let block = match self.read_block()? {
@@ -984,7 +1009,9 @@ impl<S: ByteSource> TarReader<S> {
                 if pending.path.is_some()
                     || pending.size.is_some()
                     || pending.mtime.is_some()
+                    || pending.linkpath.is_some()
                     || gnu_longname.is_some()
+                    || gnu_longlink.is_some()
                 {
                     return Err(corrupt("a tar extended header is not followed by an entry"));
                 }
@@ -1057,8 +1084,15 @@ impl<S: ByteSource> TarReader<S> {
                     continue;
                 }
                 TYPE_GNU_LONGLINK => {
-                    // K would describe a link target we would never create.
-                    return Err(unsupported_feature("GNU long link names are not supported"));
+                    // K carries a NUL-terminated raw linkname for the next hard
+                    // link entry, analogous to GNU L for names.
+                    self.count_extension_header()?;
+                    let data = self.read_meta_payload(header.size)?;
+                    if gnu_longlink.is_some() {
+                        return Err(corrupt("multiple GNU long link names for one entry"));
+                    }
+                    gnu_longlink = Some(parse_gnu_longname(&data, &self.limits)?);
+                    continue;
                 }
                 TYPE_GNU_SPARSE => {
                     // Old GNU sparse encodes data fragments outside the normal
@@ -1073,12 +1107,11 @@ impl<S: ByteSource> TarReader<S> {
             // Map typeflags to the profile's two entry kinds. Contiguous `7`
             // is equivalent to a regular file; old GNU `N`/volume records and
             // other unknown types are rejected as unsupported features.
+            let hard_link = header.typeflag == TYPE_HARD_LINK;
             let mut kind = match header.typeflag {
                 TYPE_REGULAR | 0 | TYPE_CONTIGUOUS => EntryKind::File,
                 TYPE_DIRECTORY => EntryKind::Directory,
-                b'1' => {
-                    return Err(policy_error("hard-link tar entries are not supported"));
-                }
+                TYPE_HARD_LINK => EntryKind::File,
                 b'2' => {
                     return Err(policy_error("symbolic-link tar entries are not supported"));
                 }
@@ -1111,14 +1144,44 @@ impl<S: ByteSource> TarReader<S> {
                 header.name
             };
             let size = pending.size.unwrap_or(header.size);
+            // A hard link carries no payload; its link name comes from PAX
+            // `linkpath`, GNU `K`, or the ustar linkname field in that order.
+            // Link metadata on a non-link entry is contradictory and rejected.
+            let link_name = if hard_link {
+                if pending.linkpath.is_some() && gnu_longlink.is_some() {
+                    return Err(corrupt(
+                        "conflicting PAX linkpath and GNU long-link metadata",
+                    ));
+                }
+                if size != 0 {
+                    return Err(corrupt("hard-link tar entry has non-zero data size"));
+                }
+                let link = pending
+                    .linkpath
+                    .take()
+                    .or_else(|| gnu_longlink.take())
+                    .unwrap_or_else(|| header.linkname.clone());
+                if link.is_empty() {
+                    return Err(corrupt("hard-link tar entry has an empty link name"));
+                }
+                Some(link)
+            } else {
+                if pending.linkpath.is_some() || gnu_longlink.is_some() {
+                    return Err(corrupt("link metadata appears before a non-link tar entry"));
+                }
+                None
+            };
             // Some producers encode directories as type 0 with a trailing `/`.
             // Accept that only with zero size; a non-zero "directory" payload
             // would make layout semantics ambiguous and is rejected.
-            if kind == EntryKind::File && name.ends_with(b"/") {
+            if !hard_link && kind == EntryKind::File && name.ends_with(b"/") {
                 if size != 0 {
                     return Err(corrupt("tar directory-like entry has non-zero data size"));
                 }
                 kind = EntryKind::Directory;
+            }
+            if hard_link && name.ends_with(b"/") {
+                return Err(corrupt("hard-link tar entry name ends with a slash"));
             }
             if kind == EntryKind::Directory && size != 0 {
                 return Err(corrupt("tar directory entry has non-zero data size"));
@@ -1136,13 +1199,28 @@ impl<S: ByteSource> TarReader<S> {
                 pending = PaxOverrides::default();
                 continue;
             };
+            let link_target = match link_name.as_deref() {
+                Some(link) => {
+                    let target = normalize_entry_name(link, EntryKind::File, &self.limits)?
+                        .ok_or_else(|| corrupt("hard-link tar entry has an empty target"))?;
+                    self.limits.check_path(
+                        target.as_path().to_string_lossy().len() as u64,
+                        target.component_count(),
+                    )?;
+                    if target == path {
+                        return Err(corrupt("hard-link tar entry points to itself"));
+                    }
+                    Some(target)
+                }
+                None => None,
+            };
             // Charge name/path limits before adding the entry to the duplicate
             // set. Directory payload bytes are not charged to total-size; only
             // regular files contribute to the cumulative archive byte budget.
             let name_len = name.len() as u64;
             self.limits.check_name_bytes(name_len)?;
             self.limits.check_path(name_len, path.component_count())?;
-            if kind == EntryKind::File {
+            if kind == EntryKind::File && link_target.is_none() {
                 self.limits.check_entry_size(size)?;
                 self.total_size = self
                     .total_size
@@ -1169,6 +1247,8 @@ impl<S: ByteSource> TarReader<S> {
                 mode: header.mode,
                 size,
                 modified,
+                link_target,
+                link_name,
             }));
         }
     }
@@ -1236,6 +1316,11 @@ fn apply_overrides(pending: &mut PaxOverrides, overrides: PaxOverrides) -> Resul
     {
         return Err(corrupt("duplicate PAX mtime metadata"));
     }
+    if let Some(linkpath) = overrides.linkpath
+        && pending.linkpath.replace(linkpath).is_some()
+    {
+        return Err(corrupt("duplicate PAX linkpath metadata"));
+    }
     Ok(())
 }
 
@@ -1274,6 +1359,7 @@ fn parse_header(block: &[u8; BLOCK_SIZE], first_block: bool) -> Result<HeaderFie
         return Err(corrupt("tar header checksum mismatch"));
     }
     let name = trimmed_c_string(&block[0..100]);
+    let linkname = trimmed_c_string(&block[157..257]);
     // Only POSIX ustar has a path prefix at offset 345. GNU's old header area
     // contains unrelated fields there, so treating it as a prefix corrupts names.
     let prefix = if magic == HeaderMagic::Ustar {
@@ -1293,6 +1379,7 @@ fn parse_header(block: &[u8; BLOCK_SIZE], first_block: bool) -> Result<HeaderFie
     Ok(HeaderFields {
         name,
         prefix,
+        linkname,
         mode: mode & 0o7777,
         size,
         mtime,
@@ -1418,7 +1505,7 @@ fn trimmed_c_string(field: &[u8]) -> Vec<u8> {
 /// Per-file (`x`): `path`, `size`, `mtime` produce overrides; `uid`, `gid`,
 /// `uname`, `gname`, `atime`, `ctime`, `comment`, `hdrcharset` are accepted and
 /// ignored because ownership and those timestamps are intentionally not
-/// restored. `linkpath` is rejected (links are unsupported), `GNU.sparse.*` is
+/// restored. `linkpath` is retained for hard-link entries, `GNU.sparse.*` is
 /// rejected explicitly, and every other keyword — including vendor/xattr and
 /// unknown layout-affecting extensions — is `unsupported-feature`.
 ///
@@ -1510,9 +1597,12 @@ fn parse_pax_records(data: &[u8], global: bool) -> Result<PaxOverrides, RnError>
                     }
                 }
                 "linkpath" => {
-                    return Err(unsupported_feature(
-                        "PAX linkpath is not supported because link entries are rejected",
-                    ));
+                    if value.is_empty() {
+                        return Err(corrupt("PAX linkpath is empty"));
+                    }
+                    if result.linkpath.replace(value.to_vec()).is_some() {
+                        return Err(corrupt("duplicate PAX linkpath keyword"));
+                    }
                 }
                 "uid" | "gid" | "uname" | "gname" | "atime" | "ctime" | "comment"
                 | "hdrcharset" => {}
@@ -1774,8 +1864,9 @@ fn write_octal(field: &mut [u8], value: u64, label: &str) -> Result<(), RnError>
 ///
 /// Layout follows POSIX ustar: name[100], mode/uid/gid/size/mtime octal fields,
 /// checksum placeholder spaces, typeflag, magic `ustar\0` + version `00`,
-/// devmajor/devminor zeros, and prefix[155]. Ownership is erased (uid/gid 0,
-/// uname/gname left NUL); linkname is left empty because links are rejected.
+/// devmajor/devminor zeros, prefix[155], and linkname[100] for hard links.
+/// Ownership is erased (uid/gid 0, uname/gname left NUL); ordinary files and
+/// directories pass an empty linkname.
 /// The checksum is the unsigned byte sum with the checksum field as spaces and
 /// is stored as six octal digits, NUL, and a space.
 fn build_header(
@@ -1785,8 +1876,9 @@ fn build_header(
     size: u64,
     mtime: u64,
     typeflag: u8,
+    linkname: &[u8],
 ) -> Result<[u8; BLOCK_SIZE], RnError> {
-    if name_field.len() > 100 || prefix.len() > 155 {
+    if name_field.len() > 100 || prefix.len() > 155 || linkname.len() > 100 {
         return Err(policy_error("tar header name fields are too long"));
     }
     let mut block = [0_u8; BLOCK_SIZE];
@@ -1798,6 +1890,7 @@ fn build_header(
     write_octal(&mut block[136..148], mtime, "mtime")?;
     block[148..156].fill(b' ');
     block[156] = typeflag;
+    block[157..157 + linkname.len()].copy_from_slice(linkname);
     block[257..263].copy_from_slice(TAR_MAGIC);
     block[263..265].copy_from_slice(TAR_VERSION);
     write_octal(&mut block[329..337], 0, "devmajor")?;
@@ -1840,11 +1933,13 @@ fn pax_record(key: &str, value: &[u8]) -> Result<Vec<u8>, RnError> {
 /// Builds the sorted PAX record payload for one entry, or `None` if no fields
 /// need overriding.
 ///
-/// Records are emitted in deterministic key order (`mtime`, `path`, `size`) so
-/// reproducible archives have identical metadata bytes. A long `path` must be
-/// valid UTF-8 for PAX; a raw non-UTF-8 path that did not fit ustar returns a
-/// policy error. The resulting payload is capped at `MAX_META_BYTES`, matching
-/// the reader's bound. This function does not write the PAX header itself.
+/// Records are emitted in deterministic key order (`linkpath`, `mtime`, `path`,
+/// `size`) so reproducible archives have identical metadata bytes. A long PAX
+/// `path` or `linkpath` must be valid UTF-8; a raw non-UTF-8 value that did not
+/// fit the corresponding ustar field returns a policy error. The resulting
+/// payload is capped at `MAX_META_BYTES`, matching the reader's bound. This
+/// function does not write the PAX header itself.
+#[allow(clippy::too_many_arguments)]
 fn make_pax_payload(
     name: &[u8],
     size: u64,
@@ -1852,6 +1947,8 @@ fn make_pax_payload(
     needs_path: bool,
     needs_size: bool,
     needs_mtime: bool,
+    linkname: &[u8],
+    needs_linkpath: bool,
 ) -> Result<Option<Vec<u8>>, RnError> {
     let mut records: Vec<(&str, Vec<u8>)> = Vec::new();
     if needs_mtime {
@@ -1864,6 +1961,11 @@ fn make_pax_payload(
     }
     if needs_size {
         records.push(("size", size.to_string().into_bytes()));
+    }
+    if needs_linkpath {
+        let link_text = std::str::from_utf8(linkname)
+            .map_err(|_| policy_error("long tar link targets must be valid UTF-8 for PAX"))?;
+        records.push(("linkpath", link_text.as_bytes().to_vec()));
     }
     if records.is_empty() {
         return Ok(None);
@@ -1915,6 +2017,11 @@ fn write_tar_stream<W: Write>(
         if source.kind == EntryKind::Directory {
             name.push(b'/');
         }
+        let hard_link_target = source.hard_link_target.as_deref();
+        let hard_link = hard_link_target.is_some();
+        // A hard-link entry carries only metadata; the primary entry already
+        // contributes the payload bytes. Tar requires size zero for type `1`.
+        let payload_size = if hard_link { 0 } else { source.size };
         // Reproducible mode uses the fixed profile timestamp. Default mode keeps
         // the source time to nanoseconds; a missing/invalid SystemTime falls
         // back to the Unix epoch rather than failing an otherwise valid file.
@@ -1937,7 +2044,12 @@ fn write_tar_stream<W: Write>(
         // raw name cannot fit ustar; make_pax_payload enforces UTF-8 for it.
         let ustar_name = split_ustar_name(&name);
         let needs_path = ustar_name.is_none();
-        let needs_size = source.size > USTAR_OCTAL_MAX;
+        let needs_size = payload_size > USTAR_OCTAL_MAX;
+        // ustar has no prefix field for linkname; only a <=100-byte raw target
+        // fits the header. Longer targets use PAX `linkpath`.
+        let ustar_link = hard_link_target.filter(|link| link.len() <= 100);
+        let needs_linkpath = hard_link_target.is_some() && ustar_link.is_none();
+        let linkname_field = ustar_link.unwrap_or(&[]);
         let needs_mtime = time.seconds < 0
             || u64::try_from(time.seconds).is_ok_and(|value| value > USTAR_OCTAL_MAX)
             || time.nanos != 0;
@@ -1947,11 +2059,13 @@ fn write_tar_stream<W: Write>(
         // includes only real entries so far, unique within the archive).
         let pax_payload = make_pax_payload(
             &name,
-            source.size,
+            payload_size,
             time,
             needs_path,
             needs_size,
             needs_mtime,
+            hard_link_target.unwrap_or(&[]),
+            needs_linkpath,
         )?;
         if let Some(payload) = &pax_payload {
             let header_name = format!("PaxHeaders/entry-{entries:08}");
@@ -1962,6 +2076,7 @@ fn write_tar_stream<W: Write>(
                 payload.len() as u64,
                 0,
                 TYPE_PAX_EXTENDED,
+                b"",
             )?;
             writer
                 .write_all(&pax_header)
@@ -1986,7 +2101,7 @@ fn write_tar_stream<W: Write>(
                     placeholder.as_bytes(),
                     &[],
                     mode,
-                    if needs_size { 0 } else { source.size },
+                    if needs_size { 0 } else { payload_size },
                     if needs_mtime {
                         0
                     } else {
@@ -1994,18 +2109,23 @@ fn write_tar_stream<W: Write>(
                     },
                     if source.kind == EntryKind::Directory {
                         TYPE_DIRECTORY
+                    } else if hard_link {
+                        TYPE_HARD_LINK
                     } else {
                         TYPE_REGULAR
                     },
+                    linkname_field,
                 )?;
                 writer
                     .write_all(&header)
                     .map_err(|error| write_failure("failed to write tar header", error))?;
-                write_source_entry(writer, source, cancel)?;
+                if !hard_link {
+                    write_source_entry(writer, source, cancel)?;
+                }
                 entries = entries
                     .checked_add(1)
                     .ok_or_else(|| limit_error("tar entry count overflows"))?;
-                if source.kind == EntryKind::File {
+                if source.kind == EntryKind::File && !hard_link {
                     file_bytes = file_bytes
                         .checked_add(source.size)
                         .ok_or_else(|| limit_error("tar file byte count overflows"))?;
@@ -2017,7 +2137,7 @@ fn write_tar_stream<W: Write>(
             name_field,
             prefix,
             mode,
-            if needs_size { 0 } else { source.size },
+            if needs_size { 0 } else { payload_size },
             if needs_mtime {
                 0
             } else {
@@ -2025,18 +2145,23 @@ fn write_tar_stream<W: Write>(
             },
             if source.kind == EntryKind::Directory {
                 TYPE_DIRECTORY
+            } else if hard_link {
+                TYPE_HARD_LINK
             } else {
                 TYPE_REGULAR
             },
+            linkname_field,
         )?;
         writer
             .write_all(&header)
             .map_err(|error| write_failure("failed to write tar header", error))?;
-        write_source_entry(writer, source, cancel)?;
+        if !hard_link {
+            write_source_entry(writer, source, cancel)?;
+        }
         entries = entries
             .checked_add(1)
             .ok_or_else(|| limit_error("tar entry count overflows"))?;
-        if source.kind == EntryKind::File {
+        if source.kind == EntryKind::File && !hard_link {
             file_bytes = file_bytes
                 .checked_add(source.size)
                 .ok_or_else(|| limit_error("tar file byte count overflows"))?;
@@ -2516,6 +2641,7 @@ fn read_entries_from_source<S: ByteSource>(
         entries.push(entry);
         reader.skip_data()?;
     }
+    validate_hard_link_targets(&entries)?;
     Ok(entries)
 }
 
@@ -2531,6 +2657,7 @@ fn test_from_source<S: ByteSource>(
     let mut reader = TarReader::new(source, limits);
     let mut files = 0_u64;
     let mut bytes = 0_u64;
+    let mut entries = Vec::new();
     while let Some(entry) = reader.next_entry()? {
         cancel.check()?;
         if entry.kind == EntryKind::File {
@@ -2539,9 +2666,57 @@ fn test_from_source<S: ByteSource>(
                 .checked_add(entry.size)
                 .ok_or_else(|| limit_error("tar byte count overflows"))?;
         }
+        entries.push(entry);
         reader.skip_data()?;
     }
+    validate_hard_link_targets(&entries)?;
     Ok(TarTestSummary { files, bytes })
+}
+
+/// Validates that every hard-link target names a regular file entry in the
+/// same archive (possibly through a chain of hard links).
+///
+/// The iterative set mirrors extraction's deferral: a target that appears
+/// later in the archive is accepted, while missing targets, directory targets
+/// and cycles fail as `policy-denied`. `test`/`list` use this structural check;
+/// extraction additionally creates the links under the destination root.
+fn validate_hard_link_targets(entries: &[TarEntry]) -> Result<(), RnError> {
+    let mut regular: HashSet<SafePath> = entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::File && entry.link_target.is_none())
+        .map(|entry| entry.path.clone())
+        .collect();
+    let mut pending: Vec<(SafePath, SafePath)> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .link_target
+                .clone()
+                .map(|target| (entry.path.clone(), target))
+        })
+        .collect();
+    while !pending.is_empty() {
+        let mut deferred = Vec::new();
+        let mut progress = false;
+        for (path, target) in pending {
+            if regular.contains(&target) {
+                regular.insert(path);
+                progress = true;
+            } else {
+                deferred.push((path, target));
+            }
+        }
+        if deferred.is_empty() {
+            return Ok(());
+        }
+        if !progress {
+            return Err(policy_error(
+                "tar hard-link target is missing or is not a regular file",
+            ));
+        }
+        pending = deferred;
+    }
+    Ok(())
 }
 
 /// Shared streaming extraction for raw tar and tar.gz byte sources.
@@ -2565,6 +2740,8 @@ fn extract_from_source<S: ByteSource>(
     let mut files = 0_u64;
     let mut bytes = 0_u64;
     let mut directory_times: Vec<(SafePath, TarTime)> = Vec::new();
+    let mut regular_paths: HashSet<SafePath> = HashSet::new();
+    let mut pending_links: Vec<(SafePath, SafePath)> = Vec::new();
     loop {
         cancel.check()?;
         // Errors while reading the next header after files were committed carry
@@ -2587,6 +2764,14 @@ fn extract_from_source<S: ByteSource>(
                     }
                 }
                 EntryKind::File => {
+                    if let Some(link_target) = entry.link_target.clone() {
+                        // Hard links carry no payload. Defer creation until all
+                        // regular files are committed so forward targets work;
+                        // a link whose target never resolves fails strictly.
+                        reader.skip_data()?;
+                        pending_links.push((entry.path.clone(), link_target));
+                        return Ok(());
+                    }
                     // Exclusive temp file; default no-overwrite policy is enforced
                     // by the target and at commit. Dropped uncommitted on error.
                     let mut pending = target.create_file(&entry.path, overwrite)?;
@@ -2622,6 +2807,7 @@ fn extract_from_source<S: ByteSource>(
                     }
                     apply_tar_metadata(&pending, &entry)?;
                     pending.commit()?;
+                    regular_paths.insert(entry.path.clone());
                     files += 1;
                     bytes = bytes
                         .checked_add(written)
@@ -2633,6 +2819,37 @@ fn extract_from_source<S: ByteSource>(
         if let Err(error) = result {
             return Err(incomplete_extraction(error, files));
         }
+    }
+    // Resolve hard links after all regular files exist. Iterating once per
+    // dependency depth accepts forward references and chains; missing targets,
+    // directory targets and cycles fail without creating an out-of-root link.
+    while !pending_links.is_empty() {
+        let mut deferred = Vec::new();
+        let mut progress = false;
+        for (link_path, link_target) in std::mem::take(&mut pending_links) {
+            if !regular_paths.contains(&link_target) {
+                deferred.push((link_path, link_target));
+                continue;
+            }
+            if let Err(error) = target.hard_link(&link_target, &link_path, overwrite) {
+                return Err(incomplete_extraction(error.into(), files));
+            }
+            regular_paths.insert(link_path);
+            files = files.checked_add(1).ok_or_else(|| {
+                incomplete_extraction(limit_error("tar file count overflows"), files)
+            })?;
+            progress = true;
+        }
+        if deferred.is_empty() {
+            break;
+        }
+        if !progress {
+            return Err(incomplete_extraction(
+                policy_error("tar hard-link target is missing or is not a regular file"),
+                files,
+            ));
+        }
+        pending_links = deferred;
     }
     for (path, modified) in directory_times {
         let Some(modified) = modified.to_system_time() else {
@@ -2835,7 +3052,7 @@ mod tests {
     #[test]
     /// Header checksum, NUL padding arithmetic and positive base-256 parsing.
     fn header_checksum_and_padding_helpers() {
-        let header = build_header(b"hello.txt", &[], 0o644, 5, 0, b'0').expect("header");
+        let header = build_header(b"hello.txt", &[], 0o644, 5, 0, b'0', b"").expect("header");
         assert_eq!(&header[257..263], b"ustar\0");
         assert!(super::checksum_matches(&header));
         assert_eq!(padding_for(0), 0);

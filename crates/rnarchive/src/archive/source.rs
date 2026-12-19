@@ -20,9 +20,10 @@
 //!   caller order.
 //! - Entries are collected with `symlink_metadata`; a symbolic link at any
 //!   visited path is rejected rather than followed. Special files are rejected.
-//!   Regular files with more than one hard link are rejected on both Unix
-//!   (`nlink`) and Windows (`GetFileInformationByHandle` through the `winx`
-//!   compatibility dependency).
+//!   Regular files with more than one hard link are rejected for ZIP/7z on both
+//!   Unix (`nlink`) and Windows (`GetFileInformationByHandle` through the
+//!   `winx` compatibility dependency). Tar collection instead groups them by
+//!   the same identity and emits one payload plus standard hard-link entries.
 //! - Collection is a snapshot, not a lock: another process can still replace a
 //!   source file after it is inspected. The format writers reopen the source,
 //!   compare size/mtime before and after reading, and fail if the file changed.
@@ -32,7 +33,7 @@
 //!   directory renames; the eventual `TargetDir` open provides the write
 //!   confinement.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -103,6 +104,11 @@ pub struct TarSourceEntry {
     pub(crate) modified: Option<SystemTime>,
     /// Whether any Unix execute bit was set at collection time.
     pub(crate) executable: bool,
+    /// For a hard-link member of the input set, the stored path of the first
+    /// occurrence in archive order. `None` means this is the primary regular
+    /// entry (or an ordinary non-hard-linked file). Only tar creation populates
+    /// this; ZIP and 7z still reject hard-linked inputs.
+    pub(crate) hard_link_target: Option<Vec<u8>>,
 }
 
 impl TarSourceEntry {
@@ -134,6 +140,22 @@ struct RawSourceEntry {
     size: u64,
     modified: Option<SystemTime>,
     executable: bool,
+    /// Host file identity when the regular file has more than one hard link.
+    /// `None` means the file is not hard-linked or the host offers no stable
+    /// identity. We only need identities to group multiply linked tar inputs.
+    hard_link_identity: Option<FileIdentity>,
+}
+
+/// Stable host identity for grouping hard-linked regular files.
+///
+/// Unix uses device + inode. Windows uses the volume serial number + file
+/// index from `GetFileInformationByHandle` through `winx`. The identity is
+/// used only within one collection run to choose the first archive member as
+/// the regular target; it is never stored in an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    first: u64,
+    second: u64,
 }
 
 /// Which archive-name rules the raw collector should enforce for each component.
@@ -167,7 +189,7 @@ enum NamePolicy {
 /// for duplicate stored paths, `limit-exceeded` for resource limits, and
 /// `io-error` when reading filesystem metadata or directories fails.
 pub fn collect_sources(inputs: &[PathBuf], limits: &Limits) -> Result<Vec<SourceEntry>, RnError> {
-    let raw = collect_raw(inputs, limits, NamePolicy::ZipUtf8)?;
+    let raw = collect_raw(inputs, limits, NamePolicy::ZipUtf8, false)?;
     raw.into_iter()
         .map(|entry| {
             let stored_path = String::from_utf8(entry.stored_path).map_err(|_| {
@@ -192,24 +214,47 @@ pub fn collect_sources(inputs: &[PathBuf], limits: &Limits) -> Result<Vec<Source
 ///
 /// On Unix, raw filename bytes are retained. On Windows, names must be valid
 /// UTF-8. Control characters, NUL, and path separators inside components are
-/// rejected. Hidden files, empty directories, links, special files, duplicate
-/// paths, and output-path safety follow the same rules as [`collect_sources`].
+/// rejected. Hidden files, empty directories, symbolic links, special files,
+/// duplicate paths, and output-path safety follow the same rules as
+/// [`collect_sources`]. Multiply linked regular files are accepted here: the
+/// first archive-order occurrence is the primary, later occurrences carry its
+/// stored path in `hard_link_target`.
 pub fn collect_tar_sources(
     inputs: &[PathBuf],
     limits: &Limits,
 ) -> Result<Vec<TarSourceEntry>, RnError> {
-    collect_raw(inputs, limits, NamePolicy::TarRaw).map(|raw| {
-        raw.into_iter()
-            .map(|entry| TarSourceEntry {
-                stored_path: entry.stored_path,
-                kind: entry.kind,
-                fs_path: entry.fs_path,
-                size: entry.size,
-                modified: entry.modified,
-                executable: entry.executable,
-            })
-            .collect()
-    })
+    let raw = collect_raw(inputs, limits, NamePolicy::TarRaw, true)?;
+    // The first archive-order occurrence of a multiply linked inode/identity
+    // becomes the primary regular file; later occurrences become tar hard-link
+    // entries pointing at that stored path. A hard-linked file included alone
+    // is treated as a regular primary file.
+    let mut primaries: HashMap<FileIdentity, Vec<u8>> = HashMap::new();
+    let mut entries = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let hard_link_target = if entry.kind == EntryKind::File {
+            entry
+                .hard_link_identity
+                .and_then(|identity| match primaries.get(&identity) {
+                    Some(target) => Some(target.clone()),
+                    None => {
+                        primaries.insert(identity, entry.stored_path.clone());
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        entries.push(TarSourceEntry {
+            stored_path: entry.stored_path,
+            kind: entry.kind,
+            fs_path: entry.fs_path,
+            size: entry.size,
+            modified: entry.modified,
+            executable: entry.executable,
+            hard_link_target,
+        });
+    }
+    Ok(entries)
 }
 
 /// Collects inputs once using the shared traversal and policy hooks for `policy`.
@@ -221,6 +266,7 @@ fn collect_raw(
     inputs: &[PathBuf],
     limits: &Limits,
     policy: NamePolicy,
+    allow_hard_links: bool,
 ) -> Result<Vec<RawSourceEntry>, RnError> {
     let cwd = std::env::current_dir().map_err(|error| {
         RnError::new(
@@ -241,6 +287,7 @@ fn collect_raw(
             prefix.as_deref(),
             limits,
             policy,
+            allow_hard_links,
             &mut entries,
             &mut seen,
         )?;
@@ -511,6 +558,7 @@ fn collect_path(
     stored: Option<&[u8]>,
     limits: &Limits,
     policy: NamePolicy,
+    allow_hard_links: bool,
     entries: &mut Vec<RawSourceEntry>,
     seen: &mut HashSet<Vec<u8>>,
 ) -> Result<(), RnError> {
@@ -537,6 +585,7 @@ fn collect_path(
                     size: 0,
                     modified: metadata.modified().ok(),
                     executable: false,
+                    hard_link_identity: None,
                 },
                 limits,
                 entries,
@@ -577,7 +626,15 @@ fn collect_path(
                 }
                 None => name,
             };
-            collect_path(&path, Some(&child_stored), limits, policy, entries, seen)?;
+            collect_path(
+                &path,
+                Some(&child_stored),
+                limits,
+                policy,
+                allow_hard_links,
+                entries,
+                seen,
+            )?;
         }
         return Ok(());
     }
@@ -587,7 +644,8 @@ fn collect_path(
             "only regular files and directories are accepted as archive inputs",
         ));
     }
-    if has_multiple_links(fs_path, &metadata)? {
+    let hard_link_identity = file_identity(fs_path, &metadata)?;
+    if hard_link_identity.is_some() && !allow_hard_links {
         return Err(RnError::new(
             ErrorCode::PolicyDenied,
             "hard-linked files are not accepted as archive inputs",
@@ -609,6 +667,7 @@ fn collect_path(
             size: metadata.len(),
             modified,
             executable,
+            hard_link_identity,
         },
         limits,
         entries,
@@ -694,25 +753,32 @@ fn is_executable(_metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-/// Rejects regular files with more than one hard link on Unix.
+/// Returns the identity of a multiply linked regular file on Unix.
 ///
-/// A hard link is indistinguishable from a regular file by content, but the
-/// profile chooses not to archive multiply linked inputs without an explicit
-/// option; this avoids surprising link-count semantics and matches the
-/// documented policy. Directories are never hard-link candidates here.
-fn has_multiple_links(_fs_path: &Path, metadata: &std::fs::Metadata) -> Result<bool, RnError> {
+/// A file with `nlink == 1` needs no grouping metadata and returns `None`.
+/// Directories are never hard-link candidates here.
+fn file_identity(
+    _fs_path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<Option<FileIdentity>, RnError> {
     use std::os::unix::fs::MetadataExt;
-    Ok(metadata.nlink() > 1)
+    Ok((metadata.nlink() > 1).then_some(FileIdentity {
+        first: metadata.dev(),
+        second: metadata.ino(),
+    }))
 }
 
 #[cfg(windows)]
-/// Rejects Windows regular files with more than one hard link.
+/// Returns the identity of a multiply linked regular file on Windows.
 ///
 /// Stable `std::os::windows::fs::MetadataExt::number_of_links` is not available
 /// on the project toolchain, so this reopens the already-inspected regular file
 /// and queries its handle information through the safe `winx` wrapper. The
 /// source-snapshot check remains the final guard against replacement races.
-fn has_multiple_links(fs_path: &Path, _metadata: &std::fs::Metadata) -> Result<bool, RnError> {
+fn file_identity(
+    fs_path: &Path,
+    _metadata: &std::fs::Metadata,
+) -> Result<Option<FileIdentity>, RnError> {
     let file = fs::File::open(fs_path).map_err(|error| {
         RnError::new(
             ErrorCode::IoError,
@@ -731,13 +797,19 @@ fn has_multiple_links(fs_path: &Path, _metadata: &std::fs::Metadata) -> Result<b
             ),
         )
     })?;
-    Ok(information.number_of_links() > 1)
+    Ok((information.number_of_links() > 1).then_some(FileIdentity {
+        first: information.volume_serial_number(),
+        second: information.file_index(),
+    }))
 }
 
 #[cfg(not(any(unix, windows)))]
-/// Other targets use ordinary regular-file handling.
-fn has_multiple_links(_fs_path: &Path, _metadata: &std::fs::Metadata) -> Result<bool, RnError> {
-    Ok(false)
+/// Other targets have no stable file identity and use ordinary handling.
+fn file_identity(
+    _fs_path: &Path,
+    _metadata: &std::fs::Metadata,
+) -> Result<Option<FileIdentity>, RnError> {
+    Ok(None)
 }
 
 #[cfg(windows)]

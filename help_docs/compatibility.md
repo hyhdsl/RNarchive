@@ -33,7 +33,7 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 | --- | --- | --- |
 | ZIP | Store, Deflate; ZIP64; WinZip AES AE-1/AE-2 (AES-128/192/256 read, AES-256 AE-2 create) | ZipCrypto/strong encryption, header/name encryption, unsupported methods, links/special entries, unsafe names, unknown extra fields per profile |
 | 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only; AES-256 content/header encryption | Swap/Brotli/LZ4/Zstd and other unlisted methods, links/special attributes, unsafe/duplicate paths, missing/wrong passwords |
-| tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, links/special entries, sparse tar, unknown methods/filters, unsafe paths |
+| tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, standard hard links (typeflag 1), bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, symbolic/special entries, sparse tar, unknown methods/filters, unsafe paths |
 
 Non-encrypted solid 7z archives and filter chains are read; `--solid` and
 `--7z-filter` can create solid/filter 7z folders. Raw 7z/ZIP volume sets
@@ -53,7 +53,10 @@ layouts are not supported and SFX content is rejected rather than unwrapped.
 7z hard-link metadata is not exposed by the selected backend: archive entries
 cannot be distinguished as hard links and are materialized as independent
 regular files (host hard links are never created). Source hard links detectable
-on Unix or Windows are rejected at collection time.
+on Unix or Windows are rejected at collection time for ZIP/7z. Tar creation
+instead preserves standard hard links (typeflag `1`; PAX `linkpath`/GNU `K` on
+read) and extraction creates confined host hard links with strict failure
+instead of copying data.
 
 Whole-archive `fsync`/transactional rollback is not promised. A failure after
 some files committed leaves those files in place and reports an incomplete

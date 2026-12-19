@@ -65,6 +65,7 @@ impl Drop for TempDir {
 struct Entry {
     name: Vec<u8>,
     prefix: Vec<u8>,
+    linkname: Vec<u8>,
     data: Vec<u8>,
     typeflag: u8,
     mode: u32,
@@ -79,6 +80,7 @@ impl Entry {
         Self {
             name: name.into(),
             prefix: Vec::new(),
+            linkname: Vec::new(),
             data: data.into(),
             typeflag: b'0',
             mode: 0o644,
@@ -108,6 +110,13 @@ impl Entry {
     fn pax(name: impl Into<Vec<u8>>, payload: Vec<u8>) -> Self {
         Self::special(name, b'x', payload)
     }
+
+    /// Creates a standard tar hard-link entry with no payload.
+    fn hard_link(name: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>) -> Self {
+        let mut entry = Self::special(name, b'1', Vec::new());
+        entry.linkname = target.into();
+        entry
+    }
 }
 
 /// Writes an octal field with a terminating NUL for test headers.
@@ -133,6 +142,7 @@ fn header(entry: &Entry) -> [u8; 512] {
     put_octal(&mut block[136..148], entry.mtime.max(0) as u64);
     block[148..156].fill(b' ');
     block[156] = entry.typeflag;
+    block[157..157 + entry.linkname.len()].copy_from_slice(&entry.linkname);
     if entry.gnu {
         block[257..265].copy_from_slice(b"ustar  \0");
     } else {
@@ -276,10 +286,128 @@ fn pax_mtime_size_uid_and_global_comment_are_understood() {
 }
 
 #[test]
+/// Standard tar typeflag `1` hard links parse, preserve metadata and create
+/// host hard links during extraction with no data payload.
+fn hard_links_parse_test_and_extract() {
+    let tar = build_tar(&[
+        Entry::new(b"dir/a.txt", b"payload".to_vec()),
+        Entry::hard_link(b"dir/b.txt", b"dir/a.txt"),
+    ]);
+    let parsed = entries(tar.clone()).expect("parse hard link");
+    assert_eq!(parsed.len(), 2);
+    assert!(!parsed[0].is_hard_link());
+    assert!(parsed[1].is_hard_link());
+    let expected_target = PathBuf::from("dir").join("a.txt");
+    assert_eq!(
+        parsed[1].hard_link_target().map(|path| path.as_path()),
+        Some(expected_target.as_path())
+    );
+    assert_eq!(parsed[1].display_name(), "dir/b.txt -> dir/a.txt");
+    let tested = test_tar(Cursor::new(tar.clone()), &Limits::default()).expect("test hard link");
+    assert_eq!(tested.files, 2);
+    assert_eq!(tested.bytes, 7);
+
+    let temp = TempDir::new();
+    let target = TargetDir::open(temp.path()).expect("open destination");
+    let summary = extract_tar(
+        Cursor::new(tar),
+        &target,
+        false,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract hard link");
+    assert_eq!(summary.files, 2);
+    assert_eq!(summary.bytes, 7);
+    assert_eq!(fs::read(temp.path().join("dir/a.txt")).unwrap(), b"payload");
+    assert_eq!(fs::read(temp.path().join("dir/b.txt")).unwrap(), b"payload");
+    // Writing through one name must be visible through the other name; an
+    // independent copy would not satisfy this cross-platform hard-link check.
+    fs::write(temp.path().join("dir/a.txt"), b"changed").expect("write through hard link");
+    assert_eq!(fs::read(temp.path().join("dir/b.txt")).unwrap(), b"changed");
+}
+
+#[test]
+/// Hard-link targets must stay inside the archive, be regular files and not
+/// form cycles; forward targets are legitimate and resolve during extraction.
+fn hard_links_reject_unsafe_missing_and_cyclic_targets() {
+    assert_code(
+        entries(build_tar(&[Entry::hard_link(b"b.txt", b"../escape")])),
+        ErrorCode::PolicyDenied,
+    );
+    assert_code(
+        entries(build_tar(&[Entry::hard_link(b"b.txt", b"/absolute")])),
+        ErrorCode::PolicyDenied,
+    );
+    assert_code(
+        entries(build_tar(&[Entry::hard_link(b"b.txt", b"missing.txt")])),
+        ErrorCode::PolicyDenied,
+    );
+    assert_code(
+        entries(build_tar(&[
+            Entry::dir(b"dir".to_vec()),
+            Entry::hard_link(b"b.txt", b"dir"),
+        ])),
+        ErrorCode::PolicyDenied,
+    );
+    assert_code(
+        entries(build_tar(&[
+            Entry::hard_link(b"a.txt", b"b.txt"),
+            Entry::hard_link(b"b.txt", b"a.txt"),
+        ])),
+        ErrorCode::PolicyDenied,
+    );
+    assert_code(
+        entries(build_tar(&[Entry::special(
+            b"bad",
+            b'1',
+            b"hard links cannot carry data".to_vec(),
+        )])),
+        ErrorCode::CorruptData,
+    );
+    // A target appearing later is valid and is resolved after the regular file.
+    let forward = entries(build_tar(&[
+        Entry::hard_link(b"b.txt", b"a.txt"),
+        Entry::new(b"a.txt", b"later".to_vec()),
+    ]))
+    .expect("forward hard-link target");
+    assert_eq!(forward.len(), 2);
+    assert!(forward[0].is_hard_link());
+}
+
+#[test]
+/// Hard-link targets can arrive through PAX `linkpath` or GNU `K`; both are
+/// normalized the same way as ustar linknames.
+fn hard_link_targets_from_pax_and_gnu_extension_headers() {
+    let target = Entry::new(b"target.txt", b"data".to_vec());
+    let mut pax = Entry::pax(b"PaxHeaders/link", pax_record("linkpath", b"target.txt"));
+    pax.mode = 0o644;
+    let mut pax_link = Entry::special(b"link-pax.txt", b'1', Vec::new());
+    pax_link.mode = 0o644;
+    let parsed = entries(build_tar(&[target.clone(), pax, pax_link])).expect("PAX linkpath");
+    assert!(parsed[1].is_hard_link());
+    assert_eq!(
+        parsed[1].hard_link_target().map(|path| path.as_path()),
+        Some(Path::new("target.txt"))
+    );
+
+    let mut gnu_k = Entry::special(b"K", b'K', b"target.txt\0".to_vec());
+    gnu_k.mode = 0o644;
+    let mut gnu_link = Entry::special(b"link-gnu.txt", b'1', Vec::new());
+    gnu_link.mode = 0o644;
+    let parsed = entries(build_tar(&[target, gnu_k, gnu_link])).expect("GNU K linkname");
+    assert!(parsed[1].is_hard_link());
+    assert_eq!(
+        parsed[1].hard_link_target().map(|path| path.as_path()),
+        Some(Path::new("target.txt"))
+    );
+}
+
+#[test]
 /// Ensures all link/special types, GNU sparse, unknown PAX keywords, dangerous
 /// global keys and malformed timestamps fail with specific stable codes.
 fn rejects_links_special_sparse_and_unknown_pax_keywords() {
-    for typeflag in *b"12346" {
+    for typeflag in *b"2346" {
         assert_code(
             entries(build_tar(&[Entry::special(
                 b"special",
