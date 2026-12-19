@@ -61,10 +61,10 @@ use bzip2::read::MultiBzDecoder;
 use bzip2::write::BzEncoder;
 use flate2::bufread::GzDecoder;
 use flate2::{Compression, GzBuilder};
-use lzma_rust2::{XzOptions, XzReader, XzWriter};
 use rnarchive_io::{PendingFile, SafePath, SymlinkKind, TargetDir};
 
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
+use crate::archive::xz_container::{XzReader, XzWriteOptions, XzWriter};
 use crate::operation::{CreateControl, ExtractOptions, TestOptions};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
@@ -710,29 +710,20 @@ fn map_bzip2_error(error: io::Error) -> RnError {
 
 /// XZ stream source backed by `lzma-rust2` (pure Rust; per ADR-0006 the
 /// `optimization` feature is enabled by the sevenz-rust2 dependency's unified
-/// Cargo features, so this is no longer an unsafe-optimization-free build).
-///
-/// The reader allows concatenated XZ streams and XZ stream padding (zero bytes
-/// in multiples of four) while rejecting non-zero trailing data or invalid
-/// padding. Its per-block LZMA2 dictionary memory check is set from the shared
-/// [`Limits::max_memory_bytes`] budget rather than the library's unlimited
-/// default, so an oversized dictionary fails before allocation with
-/// `limit-exceeded`.
+/// The project reader allows concatenated XZ streams and XZ stream padding
+/// (zero bytes in multiples of four) while rejecting non-zero trailing data or
+/// invalid padding. Its per-block LZMA2 dictionary memory check is set from
+/// the shared [`Limits::max_memory_bytes`] budget.
 struct XzSource<R: Read> {
-    /// Decoder owns a buffered reader and the configured per-block memory cap.
-    inner: XzReader<BufReader<R>>,
+    /// Project XZ reader owns the buffered input and per-block memory cap.
+    inner: XzReader<R>,
 }
 
 impl<R: Read> XzSource<R> {
-    /// Creates an XZ multistream decoder with a memory cap derived from limits.
-    fn new(inner: R, limits: &Limits) -> Self {
-        // XzReader uses KiB; its u32::MAX sentinel disables limiting. Do not
-        // accidentally disable the cap when the configured budget is huge.
-        let mem_limit_kib = u32::try_from(limits.max_memory_bytes / 1024)
-            .unwrap_or(u32::MAX - 1)
-            .min(u32::MAX - 1);
+    /// Creates an XZ multistream decoder with a memory cap and cancellation.
+    fn new(inner: R, limits: &Limits, cancel: &CancelToken) -> Self {
         Self {
-            inner: XzReader::new_mem_limit(BufReader::new(inner), true, mem_limit_kib),
+            inner: XzReader::new(inner, limits, true, cancel),
         }
     }
 }
@@ -740,45 +731,7 @@ impl<R: Read> XzSource<R> {
 impl<R: Read> ByteSource for XzSource<R> {
     /// Reads decompressed bytes and classifies XZ errors by stable public code.
     fn read_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
-        self.inner.read(buffer).map_err(map_xz_error)
-    }
-}
-
-/// Maps XZ decoder errors to unsupported-feature, limit-exceeded, corruption
-/// or I/O error as appropriate.
-///
-/// lzma-rust2 reports unsupported check/filter IDs as `ErrorKind::Unsupported`
-/// and its current stream API limitation ("multiple non-LZMA2 filters not
-/// supported yet") as `InvalidData`; both are feature/profile rejections.
-/// Exceeding the configured per-block memory cap is `ErrorKind::OutOfMemory`
-/// and maps to `limit-exceeded`. Other malformed header/footer/CRC/truncation
-/// errors are `corrupt-data`; ordinary reader failures stay `io-error`.
-fn map_xz_error(error: io::Error) -> RnError {
-    let message = error.to_string();
-    let lower = message.to_ascii_lowercase();
-    match error.kind() {
-        // lzma-rust2 currently labels reserved/invalid XZ stream flags as
-        // `Unsupported` even though they are malformed stream structure; keep
-        // the public classification as corruption.
-        io::ErrorKind::Unsupported if message.contains("invalid XZ stream flags") => RnError::new(
-            ErrorCode::CorruptData,
-            format!("xz stream is invalid: {error}"),
-        ),
-        io::ErrorKind::Unsupported => {
-            unsupported_feature(format!("xz feature is not supported: {error}"))
-        }
-        io::ErrorKind::OutOfMemory => limit_error(&format!("xz memory limit exceeded: {error}")),
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-            if lower.contains("not supported") || lower.contains("unsupported") {
-                unsupported_feature(format!("xz feature is not supported: {error}"))
-            } else {
-                RnError::new(
-                    ErrorCode::CorruptData,
-                    format!("xz stream is invalid: {error}"),
-                )
-            }
-        }
-        _ => io_failure("failed to read xz stream", error),
+        self.inner.read_data(buffer)
     }
 }
 
@@ -2353,9 +2306,9 @@ fn validate_tar_compression(options: &TarCreateOptions) -> Result<(), RnError> {
 /// fail with `limit-exceeded` rather than silently reducing the dictionary or
 /// level. With the default 256 MiB budget, presets 0..=7 fit and presets
 /// 8/9 are rejected (see the M5 profile notes for measured values).
-fn xz_options(level: u8, limits: &Limits) -> Result<XzOptions, RnError> {
-    let options = XzOptions::with_preset(u32::from(level));
-    let memory_bytes = u64::from(options.lzma_options.get_memory_usage())
+fn xz_options(level: u8, limits: &Limits) -> Result<XzWriteOptions, RnError> {
+    let options = XzWriteOptions::with_preset(u32::from(level));
+    let memory_bytes = u64::from(options.lzma.lzma_options.get_memory_usage())
         .checked_mul(1024)
         .and_then(|bytes| bytes.checked_add(XZ_WRAPPER_OVERHEAD_BYTES))
         .ok_or_else(|| limit_error("xz encoder memory estimate overflows"))?;
@@ -2466,12 +2419,9 @@ pub fn create_tar_file_with_control(
             // selected LZMA2 preset with CRC64 and no pre-filters.
             let writer_options =
                 xz_options.ok_or_else(|| internal_error("xz options are missing"))?;
-            let mut encoder = XzWriter::new(&mut pending, writer_options)
-                .map_err(|error| write_failure("failed to create xz stream", error))?;
+            let mut encoder = XzWriter::new(&mut pending, writer_options)?;
             let summary = write_tar_stream(&mut encoder, &sources, options, control, cancel)?;
-            encoder
-                .finish()
-                .map_err(|error| write_failure("failed to finish xz stream", error))?;
+            encoder.finish()?;
             summary
         }
     };
@@ -2500,7 +2450,7 @@ pub fn list_tar_file(
         TarStreamFormat::Gzip => read_entries_from_source(GzipSource::new(file), cancel, limits),
         TarStreamFormat::Bzip2 => read_entries_from_source(Bzip2Source::new(file), cancel, limits),
         TarStreamFormat::Xz => {
-            read_entries_from_source(XzSource::new(file, limits), cancel, limits)
+            read_entries_from_source(XzSource::new(file, limits, cancel), cancel, limits)
         }
     }
 }
@@ -2537,7 +2487,7 @@ pub fn test_tar_file_with_options(
         TarStreamFormat::Gzip => test_from_source(GzipSource::new(file), options, cancel, limits),
         TarStreamFormat::Bzip2 => test_from_source(Bzip2Source::new(file), options, cancel, limits),
         TarStreamFormat::Xz => {
-            test_from_source(XzSource::new(file, limits), options, cancel, limits)
+            test_from_source(XzSource::new(file, limits, cancel), options, cancel, limits)
         }
     }
 }
@@ -2590,7 +2540,7 @@ pub fn extract_tar_file_with_options(
             extract_from_source(Bzip2Source::new(file), &target, options, cancel, limits)
         }
         TarStreamFormat::Xz => extract_from_source(
-            XzSource::new(file, limits),
+            XzSource::new(file, limits, cancel),
             &target,
             options,
             cancel,
@@ -2635,7 +2585,11 @@ pub fn read_tar_bz2_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<T
 /// validated by the decoder. Unsupported checks/filters become
 /// `unsupported-feature`.
 pub fn read_tar_xz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
-    read_entries_from_source(XzSource::new(reader, limits), &CancelToken::new(), limits)
+    read_entries_from_source(
+        XzSource::new(reader, limits, &CancelToken::new()),
+        &CancelToken::new(),
+        limits,
+    )
 }
 
 /// Tests a raw tar stream without writing output.
@@ -2713,7 +2667,12 @@ pub fn test_tar_xz_with_options<R: Read>(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarTestSummary, RnError> {
-    test_from_source(XzSource::new(reader, limits), options, cancel, limits)
+    test_from_source(
+        XzSource::new(reader, limits, cancel),
+        options,
+        cancel,
+        limits,
+    )
 }
 
 /// Extracts a raw tar stream into an existing confined directory.
@@ -2821,7 +2780,7 @@ pub fn extract_tar_xz_with_options<R: Read>(
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
     extract_from_source(
-        XzSource::new(reader, limits),
+        XzSource::new(reader, limits, cancel),
         target,
         options,
         cancel,

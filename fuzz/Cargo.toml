@@ -34,3 +34,10 @@ path = "fuzz_targets/tar.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "xz"
+path = "fuzz_targets/xz.rs"
+test = false
+doc = false
+bench = false
