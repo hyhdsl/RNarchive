@@ -46,6 +46,7 @@ $binary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $readme = (Resolve-Path -LiteralPath (Join-Path $repositoryRoot "README.md")).Path
 $license = (Resolve-Path -LiteralPath (Join-Path $repositoryRoot "LICENSE")).Path
 $notice = (Resolve-Path -LiteralPath (Join-Path $repositoryRoot "NOTICE")).Path
+$thirdPartyLicenses = (Resolve-Path -LiteralPath (Join-Path $repositoryRoot "THIRD_PARTY_LICENSES.md")).Path
 
 $content = Get-Content -LiteralPath $templatePath -Raw
 $content = $content.Replace("@PRODUCT_NAME@", (ConvertTo-XmlText $productName))
@@ -56,6 +57,7 @@ $content = $content.Replace("@BINARY_PATH@", (ConvertTo-XmlText $binary))
 $content = $content.Replace("@README_PATH@", (ConvertTo-XmlText $readme))
 $content = $content.Replace("@LICENSE_PATH@", (ConvertTo-XmlText $license))
 $content = $content.Replace("@NOTICE_PATH@", (ConvertTo-XmlText $notice))
+$content = $content.Replace("@THIRD_PARTY_LICENSES_PATH@", (ConvertTo-XmlText $thirdPartyLicenses))
 
 $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("rnarchive-msi-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $scratch | Out-Null

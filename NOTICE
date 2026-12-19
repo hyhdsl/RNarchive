@@ -20,8 +20,20 @@ bzip2-1.0.6, Unicode-3.0, and Apache-2.0 WITH LLVM-exception. The cargo-deny
 allowlist in deny.toml records the reviewed license identifiers.
 
 The project repository does not vendor third-party source code. Binary release
-packaging must include all notices and license texts required by the included
-dependencies.
+packaging includes THIRD_PARTY_LICENSES.md, generated with cargo-about, with the
+applicable third-party notices and license texts.
 
 The Rust toolchain and NASM assembler used to build the project are separate
 development tools and are not distributed in this repository.
+
+Additional packaging components
+===============================
+
+Windows portable SFX packages embed the 7-Zip SFX module. 7-Zip is Copyright
+(C) 1999-2026 Igor Pavlov and is distributed under the GNU LGPL, with parts
+under BSD and unRAR license restrictions; see 7-Zip-LICENSE.txt in the portable
+package and packaging/windows/7-Zip-LICENSE.txt in the repository.
+
+AppImages embed the AppImage type 2 runtime from AppImageKit, licensed under the
+MIT License; see AppImageRuntime-LICENSE.txt in the AppImage and
+packaging/linux/AppImageRuntime-LICENSE.txt in the repository.

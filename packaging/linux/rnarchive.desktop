@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=RNarchive
+Comment=Create, extract, inspect and test archives
+Exec=rnarchive
+Icon=rnarchive
+Terminal=true
+Categories=Utility;Archiving;

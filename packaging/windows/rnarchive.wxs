@@ -39,12 +39,16 @@
       <Component Id="NoticeComponent" Guid="*">
         <File Id="NoticeFile" Name="NOTICE" Source="@NOTICE_PATH@" />
       </Component>
+      <Component Id="ThirdPartyLicensesComponent" Guid="*">
+        <File Id="ThirdPartyLicensesFile" Name="THIRD_PARTY_LICENSES.md" Source="@THIRD_PARTY_LICENSES_PATH@" />
+      </Component>
     </DirectoryRef>
     <Feature Id="ProductFeature" Title="RNarchive" Level="1">
       <ComponentRef Id="MainExecutable" />
       <ComponentRef Id="ReadmeComponent" />
       <ComponentRef Id="LicenseComponent" />
       <ComponentRef Id="NoticeComponent" />
+      <ComponentRef Id="ThirdPartyLicensesComponent" />
     </Feature>
   </Product>
 </Wix>
