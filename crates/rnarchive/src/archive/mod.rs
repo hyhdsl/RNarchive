@@ -40,8 +40,10 @@ pub use sevenz::{
     create_sevenz_volumes_with_control, create_sevenz_volumes_with_password, extract_sevenz_file,
     extract_sevenz_file_with_extract_options, extract_sevenz_file_with_password,
     extract_sevenz_volumes_with_extract_options, extract_sevenz_volumes_with_password,
-    info_sevenz_volumes_with_password, list_sevenz_file, list_sevenz_file_with_password,
-    list_sevenz_volumes_with_password, test_sevenz_file, test_sevenz_file_with_password,
+    info_sevenz_file_with_provider, info_sevenz_volumes_with_password,
+    info_sevenz_volumes_with_provider, list_sevenz_file, list_sevenz_file_with_password,
+    list_sevenz_file_with_provider, list_sevenz_volumes_with_password,
+    list_sevenz_volumes_with_provider, test_sevenz_file, test_sevenz_file_with_password,
     test_sevenz_file_with_test_options, test_sevenz_volumes_with_password,
     test_sevenz_volumes_with_test_options,
 };

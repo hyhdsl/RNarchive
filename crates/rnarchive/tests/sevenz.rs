@@ -15,8 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use rnarchive::archive::sevenz::SevenZArchive;
-use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits};
+use rnarchive::archive::sevenz::{
+    SevenZArchive, info_sevenz_file_with_provider, list_sevenz_file_with_provider,
+};
+use rnarchive::{
+    CancelToken, EntryKind, ErrorCode, Limits, PasswordContext, PasswordProvider, PasswordPurpose,
+};
 use rnarchive_io::TargetDir;
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 
@@ -298,4 +302,39 @@ fn cancelled_extraction_commits_nothing() {
         fs::read_dir(temp.path()).expect("read destination").count(),
         0
     );
+}
+
+#[test]
+/// Header-encrypted 7z metadata prompts through PasswordProvider exactly when
+/// the header password is empty.
+fn provider_supplies_header_encrypted_7z_password() {
+    struct Provider {
+        calls: u64,
+    }
+
+    impl PasswordProvider for Provider {
+        fn provide(&mut self, context: &PasswordContext<'_>) -> Result<String, rnarchive::RnError> {
+            assert_eq!(context.purpose, PasswordPurpose::Read);
+            self.calls += 1;
+            Ok("secret".to_owned())
+        }
+    }
+
+    let temp = TempDir::new();
+    let archive_path = temp.path().join("encrypted.7z");
+    fs::write(&archive_path, ENCRYPTED).expect("write fixture");
+    let mut provider = Provider { calls: 0 };
+    let entries = list_sevenz_file_with_provider(
+        &archive_path,
+        &mut provider,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("list with provider");
+    assert_eq!(provider.calls, 1);
+    assert!(!entries.is_empty());
+    let info = info_sevenz_file_with_provider(&archive_path, &mut provider, &Limits::default())
+        .expect("info with provider");
+    assert_eq!(provider.calls, 2);
+    assert_eq!(info.entries, entries.len() as u64);
 }

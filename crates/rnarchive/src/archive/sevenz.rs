@@ -1060,7 +1060,14 @@ pub fn create_sevenz_file_with_control(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZCreateSummary, RnError> {
-    let content_methods = validate_sevenz_create(options, password, limits)?;
+    let requested = control.encrypt || options.encrypt_headers;
+    let resolved_password = match password {
+        Some(password) if !password.is_empty() => Some(password.clone()),
+        _ => control
+            .request_provider_password(output_path, requested)?
+            .map(|password| Password::from(password.as_str())),
+    };
+    let content_methods = validate_sevenz_create(options, resolved_password.as_ref(), limits)?;
     validate_output_path(output_path, inputs)?;
     let sources = collect_sources(inputs, limits)?;
     let file_name = output_path
@@ -1077,7 +1084,7 @@ pub fn create_sevenz_file_with_control(
         &mut pending,
         &sources,
         options,
-        password,
+        resolved_password.as_ref(),
         content_methods,
         control,
         cancel,
@@ -1132,7 +1139,14 @@ pub fn create_sevenz_volumes_with_control(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZCreateSummary, RnError> {
-    let content_methods = validate_sevenz_create(options, password, limits)?;
+    let requested = control.encrypt || options.encrypt_headers;
+    let resolved_password = match password {
+        Some(password) if !password.is_empty() => Some(password.clone()),
+        _ => control
+            .request_provider_password(output_path, requested)?
+            .map(|password| Password::from(password.as_str())),
+    };
+    let content_methods = validate_sevenz_create(options, resolved_password.as_ref(), limits)?;
     validate_output_path(output_path, inputs)?;
     let sources = collect_sources(inputs, limits)?;
     let file_name = output_path
@@ -1148,7 +1162,7 @@ pub fn create_sevenz_volumes_with_control(
         &mut scratch,
         &sources,
         options,
-        password,
+        resolved_password.as_ref(),
         content_methods,
         control,
         cancel,
@@ -1490,6 +1504,52 @@ pub fn list_sevenz_file_with_password(
     let archive = SevenZArchive::open_with_password(open_archive_file(path)?, password, limits)?;
     cancel.check()?;
     Ok(archive.entries().to_vec())
+}
+
+/// Lists a 7z file, using the provider only when its header needs a password.
+pub fn list_sevenz_file_with_provider(
+    path: &Path,
+    provider: &mut dyn PasswordProvider,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<Vec<SevenZEntry>, RnError> {
+    let archive = open_sevenz_with_provider(path, &Password::empty(), Some(provider), limits)?;
+    cancel.check()?;
+    Ok(archive.entries().to_vec())
+}
+
+/// Returns metadata for a 7z file, using the provider only for encrypted headers.
+pub fn info_sevenz_file_with_provider(
+    path: &Path,
+    provider: &mut dyn PasswordProvider,
+    limits: &Limits,
+) -> Result<SevenZInfo, RnError> {
+    let archive = open_sevenz_with_provider(path, &Password::empty(), Some(provider), limits)?;
+    Ok(archive.info())
+}
+
+/// Lists a `.7z.001` set, using the provider only when its header needs a password.
+pub fn list_sevenz_volumes_with_provider(
+    first: &Path,
+    provider: &mut dyn PasswordProvider,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<Vec<SevenZEntry>, RnError> {
+    let archive =
+        open_sevenz_volume_with_provider(first, &Password::empty(), Some(provider), limits)?;
+    cancel.check()?;
+    Ok(archive.entries().to_vec())
+}
+
+/// Returns metadata for a `.7z.001` set, using the provider only for encrypted headers.
+pub fn info_sevenz_volumes_with_provider(
+    first: &Path,
+    provider: &mut dyn PasswordProvider,
+    limits: &Limits,
+) -> Result<SevenZInfo, RnError> {
+    let archive =
+        open_sevenz_volume_with_provider(first, &Password::empty(), Some(provider), limits)?;
+    Ok(archive.info())
 }
 
 /// Tests a 7z file by decoding every entry and checking declared CRCs.

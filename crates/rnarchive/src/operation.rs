@@ -484,12 +484,73 @@ impl Default for TestOptions<'_> {
 pub struct CreateControl<'a> {
     /// Optional progress sink receiving per-entry events.
     pub progress: Option<&'a mut dyn ProgressSink>,
+    /// Optional callback used when encryption is requested without an explicit
+    /// password.
+    pub password_provider: Option<&'a mut dyn PasswordProvider>,
+    /// Whether the caller requested encrypted output. When true and no
+    /// explicit password is supplied, `password_provider` is consulted once.
+    pub encrypt: bool,
 }
 
 impl<'a> CreateControl<'a> {
     /// Creates a control with no progress sink.
     pub fn new() -> Self {
-        Self { progress: None }
+        Self {
+            progress: None,
+            password_provider: None,
+            encrypt: false,
+        }
+    }
+
+    /// Resolves a creation password before any output is opened.
+    ///
+    /// An explicit non-empty password always wins and never invokes the
+    /// provider. If encryption was requested and the explicit password is
+    /// absent or empty, the provider is consulted exactly once; it must return
+    /// a non-empty password. Without an encryption request, no provider call or
+    /// password is produced.
+    pub fn resolve_create_password(
+        &mut self,
+        path: &Path,
+        explicit: Option<&str>,
+        requested: bool,
+    ) -> Result<Option<String>, RnError> {
+        if let Some(password) = explicit.filter(|password| !password.is_empty()) {
+            return Ok(Some(password.to_owned()));
+        }
+        self.request_provider_password(path, requested)
+    }
+
+    /// Consults the creation password provider when requested.
+    ///
+    /// This is the shared half of password resolution for formats that use a
+    /// typed password value (7z) instead of UTF-8 text (ZIP). It still rejects
+    /// an empty provider result and consumes the provider once.
+    pub fn request_provider_password(
+        &mut self,
+        path: &Path,
+        requested: bool,
+    ) -> Result<Option<String>, RnError> {
+        if !requested {
+            return Ok(None);
+        }
+        let Some(provider) = self.password_provider.take() else {
+            return Err(RnError::new(
+                ErrorCode::PasswordRequired,
+                "encryption was requested but no password provider was supplied",
+            ));
+        };
+        let password = provider.provide(&PasswordContext {
+            path,
+            purpose: PasswordPurpose::Create,
+        })?;
+        if password.is_empty() {
+            return Err(RnError::new(
+                ErrorCode::PasswordRequired,
+                "password provider returned an empty creation password",
+            ));
+        }
+        Ok(Some(password))
     }
 
     /// Reports a started event to the configured sink.
@@ -582,7 +643,7 @@ fn rename_candidate(path: &SafePath, attempt: u64) -> Option<SafePath> {
 
 #[cfg(test)]
 mod tests {
-    use super::Selection;
+    use super::{CreateControl, PasswordContext, PasswordProvider, PasswordPurpose, Selection};
 
     #[test]
     /// An empty selection matches every path and wildcard matching includes
@@ -606,5 +667,58 @@ mod tests {
         assert_eq!(error.code(), crate::ErrorCode::UsageError);
         let error = Selection::from_patterns(&[], &["".to_owned()]).expect_err("empty exclude");
         assert_eq!(error.code(), crate::ErrorCode::UsageError);
+    }
+
+    #[test]
+    /// Creation password resolution uses the provider only for a requested
+    /// encryption without an explicit password and consumes it once.
+    fn creation_password_provider_is_request_scoped() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Provider {
+            calls: Rc<Cell<u64>>,
+        }
+
+        impl PasswordProvider for Provider {
+            fn provide(&mut self, context: &PasswordContext<'_>) -> Result<String, crate::RnError> {
+                assert_eq!(context.purpose, PasswordPurpose::Create);
+                self.calls.set(self.calls.get() + 1);
+                Ok("secret".to_owned())
+            }
+        }
+
+        let calls = Rc::new(Cell::new(0));
+        let mut provider = Provider {
+            calls: Rc::clone(&calls),
+        };
+        let mut control = CreateControl::new();
+        control.password_provider = Some(&mut provider);
+        let path = std::path::Path::new("out.zip");
+        assert_eq!(
+            control
+                .resolve_create_password(path, Some("explicit"), true)
+                .expect("explicit password"),
+            Some("explicit".to_owned())
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            control
+                .resolve_create_password(path, None, false)
+                .expect("no request"),
+            None
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            control
+                .resolve_create_password(path, None, true)
+                .expect("provider password"),
+            Some("secret".to_owned())
+        );
+        assert_eq!(calls.get(), 1);
+        let error = control
+            .resolve_create_password(path, None, true)
+            .expect_err("provider consumed");
+        assert_eq!(error.code(), crate::ErrorCode::PasswordRequired);
     }
 }
