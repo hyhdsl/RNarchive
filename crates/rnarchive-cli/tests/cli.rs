@@ -1849,7 +1849,16 @@ fn extract_selection_conflict_progress_and_json() {
     assert!(created.status.success(), "{}", text(&created.stderr));
     let created_json = run_in(
         &work,
-        &["create", "-t", "tar", "-o", "../json.tar", "--json", "dir"],
+        &[
+            "create",
+            "-t",
+            "tar",
+            "-o",
+            "../json.tar",
+            "--progress",
+            "--json",
+            "dir",
+        ],
     );
     assert!(
         created_json.status.success(),
@@ -1859,6 +1868,9 @@ fn extract_selection_conflict_progress_and_json() {
     let created_json_text = text(&created_json.stdout);
     assert!(created_json_text.contains("\"operation\":\"create\""));
     assert!(created_json_text.contains("\"format\":\"tar\""));
+    let created_progress = text(&created_json.stderr);
+    assert!(created_progress.contains("create: started"));
+    assert!(created_progress.contains("create: finished"));
     let archive = temp.path().join("a.tar");
     let archive_text = archive.to_string_lossy().into_owned();
     let out_text = out.to_string_lossy().into_owned();
@@ -2140,4 +2152,48 @@ fn test_selection_and_progress_work_for_zip_and_sevenz() {
         assert!(progress.contains("test: started"));
         assert!(progress.contains("test: finished"));
     }
+}
+
+#[test]
+/// JSON progress uses newline-delimited objects on stderr; failures with
+/// --json use a JSON error envelope on stderr and preserve the exit code.
+fn json_progress_and_error_envelope() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    fs::create_dir_all(&work).expect("create work directory");
+    fs::write(work.join("a.txt"), b"alpha").expect("write a");
+    let created = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "zip",
+            "-o",
+            "../a.zip",
+            "--json-progress",
+            "--json",
+            "a.txt",
+        ],
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    assert!(text(&created.stdout).contains("\"operation\":\"create\""));
+    let progress = text(&created.stderr);
+    assert!(progress.contains("\"event\":\"started\""));
+    assert!(progress.contains("\"event\":\"entry_finished\""));
+    assert!(progress.contains("\"event\":\"finished\""));
+
+    let missing = run(&["extract", "--json", "missing-archive.zip"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(text(&missing.stderr).contains("\"error\""));
+    assert!(text(&missing.stderr).contains("\"code\":\"io-error\""));
+
+    let conflicting = run(&[
+        "extract",
+        "--json",
+        "--progress",
+        "--json-progress",
+        "a.zip",
+    ]);
+    assert_eq!(conflicting.status.code(), Some(2));
+    assert!(text(&conflicting.stderr).contains("\"code\":\"usage-error\""));
 }

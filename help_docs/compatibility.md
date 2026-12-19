@@ -42,15 +42,19 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
   `rename` chooses a unique sibling such as `name (1).ext`; `ask` prompts on
   standard error/input. Skips never follow or replace links, directories or
   special entries; overwrite remains restricted to regular files.
-- `extract --progress` emits start/entry/finish observations on standard error.
-  `test --progress` emits the same kind of observations for test. `--json`
-  emits one JSON object (create/extract/info/test) or array (list) on standard
-  output. `--json` is accepted by create, extract, list, info and test;
-  `--progress` is currently accepted by extract and test only (list/info reject
-  it).
-- JSON output is not a streaming protocol yet: progress remains human-readable
-  on stderr, and errors keep the stable bracket code on stderr. No JSON error
-  envelope is defined in this slice.
+- `create`, `extract` and `test` accept `--progress` for human-readable
+  start/entry/finish observations on standard error (`create:`, `extract:` or
+  `test:` prefix). `list` and `info` reject progress flags.
+- `--json-progress` emits newline-delimited JSON progress objects on standard
+  error (`{"event":"started",...}`, `entry_started`, `entry_finished`,
+  `finished`) for create/extract/test. It is mutually exclusive with
+  `--progress`; stdout remains the final result.
+- `--json` emits one JSON object (create/extract/info/test) or array (list) on
+  standard output. When `--json` is present, runtime and usage failures also
+  emit one JSON error envelope on standard error:
+  `{"error":{"code":"<stable-code>","message":"..."}}`; the exit code and
+  stderr channel are unchanged. Clap help/version output is not an error and is
+  not wrapped.
 - The core library exposes a synchronous `PasswordProvider` callback for
   extraction/test APIs. It has no CLI flag; the CLI keeps its existing
   `--password-file` and hidden prompt behavior. List/info/create provider wiring

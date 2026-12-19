@@ -65,7 +65,9 @@ use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pendi
 use crate::archive::zip_aes::{
     AES_EXTRA_ID, METHOD_AES, STRENGTH_256, ZipAesDecryptReader, ZipAesEncryptWriter, ZipAesInfo,
 };
-use crate::operation::{ExtractOptions, PasswordContext, PasswordPurpose, TestOptions};
+use crate::operation::{
+    CreateControl, ExtractOptions, PasswordContext, PasswordPurpose, TestOptions,
+};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 // Record signatures (little-endian four-byte values at the start of each record).
@@ -1316,6 +1318,28 @@ pub fn create_zip_with_password(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<CreateSummary, RnError> {
+    let mut control = CreateControl::new();
+    create_zip_with_password_and_control(
+        output,
+        sources,
+        options,
+        password,
+        &mut control,
+        cancel,
+        limits,
+    )
+}
+
+/// Creates a ZIP archive with optional progress reporting.
+pub fn create_zip_with_password_and_control(
+    output: &mut PendingFile,
+    sources: &[SourceEntry],
+    options: &ZipCreateOptions,
+    password: Option<&str>,
+    control: &mut CreateControl<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<CreateSummary, RnError> {
     if options.level > 9 {
         return Err(RnError::usage(
             "ZIP compression level must be between 0 and 9",
@@ -1335,8 +1359,16 @@ pub fn create_zip_with_password(
     let mut records: Vec<CentralRecord> = Vec::with_capacity(sources.len());
     let mut total_uncompressed = 0_u64;
     let mut total_compressed = 0_u64;
-    for source in sources {
+    let total_entries = u64::try_from(sources.len()).ok();
+    let total_bytes = sources
+        .iter()
+        .filter(|source| source.kind == EntryKind::File)
+        .try_fold(0_u64, |total, source| total.checked_add(source.size));
+    control.emit_started(total_entries, total_bytes);
+    for (index, source) in sources.iter().enumerate() {
         cancel.check()?;
+        let index = u64::try_from(index).map_err(|_| limit_error("ZIP entry index overflows"))?;
+        control.emit_entry_started(index, Path::new(&source.stored_path), source.kind);
         let time = ZipTime::from_system_time(source.modified, options.reproducible);
         let (dos_date, dos_time) = time.to_dos();
         let local_offset = output.stream_position()?;
@@ -1376,6 +1408,7 @@ pub fn create_zip_with_password(
                     zip64: false,
                     aes: None,
                 });
+                control.emit_entry_finished(index, Path::new(&source.stored_path), source.kind, 0);
             }
             EntryKind::File => {
                 let name = source.stored_path.clone();
@@ -1521,9 +1554,16 @@ pub fn create_zip_with_password(
                     zip64,
                     aes,
                 });
+                control.emit_entry_finished(
+                    index,
+                    Path::new(&source.stored_path),
+                    source.kind,
+                    source.size,
+                );
             }
         }
     }
+    control.emit_finished(sources.len() as u64);
 
     // Central directory starts after the last file payload. It is the first
     // byte that local-header data ranges must stay below.
@@ -1673,6 +1713,43 @@ pub fn create_zip_file_with_password(
     Ok(summary)
 }
 
+/// Creates a ZIP file with optional progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn create_zip_file_with_control(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &ZipCreateOptions,
+    password: Option<&str>,
+    control: &mut CreateControl<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<CreateSummary, RnError> {
+    validate_output_path(output_path, inputs)?;
+    let sources = collect_sources(inputs, limits)?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let safe_name = SafePath::parse(Path::new(file_name))?;
+    let target = TargetDir::open(parent)?;
+    let mut pending = target.create_file(&safe_name, overwrite)?;
+    let summary = create_zip_with_password_and_control(
+        &mut pending,
+        &sources,
+        options,
+        password,
+        control,
+        cancel,
+        limits,
+    )?;
+    pending.commit()?;
+    Ok(summary)
+}
+
 /// Creates a raw 7-Zip-style multi-volume ZIP archive.
 ///
 /// The complete archive (including WinZip AES metadata, salts and HMACs) is
@@ -1705,6 +1782,50 @@ pub fn create_zip_volumes_with_password(
     let mut scratch = target.create_scratch_file()?;
     let summary =
         create_zip_with_password(&mut scratch, &sources, options, password, cancel, limits)?;
+    split_pending_archive(
+        &target,
+        file_name,
+        &mut scratch,
+        volume_size,
+        overwrite,
+        cancel,
+    )?;
+    Ok(summary)
+}
+
+/// Creates a raw ZIP volume set with optional progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn create_zip_volumes_with_control(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &ZipCreateOptions,
+    password: Option<&str>,
+    volume_size: u64,
+    control: &mut CreateControl<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<CreateSummary, RnError> {
+    validate_output_path(output_path, inputs)?;
+    let sources = collect_sources(inputs, limits)?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let target = TargetDir::open(parent)?;
+    let mut scratch = target.create_scratch_file()?;
+    let summary = create_zip_with_password_and_control(
+        &mut scratch,
+        &sources,
+        options,
+        password,
+        control,
+        cancel,
+        limits,
+    )?;
     split_pending_archive(
         &target,
         file_name,
