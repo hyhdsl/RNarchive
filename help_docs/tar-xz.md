@@ -1,7 +1,7 @@
 # tar.xz Usage and Limits
 
 RNarchive supports tar archives wrapped in XZ (`.tar.xz` and `.txz`) alongside
-raw tar, tar.gz and tar.bz2. This is still an early preview; do not rely on it
+raw tar, tar.gz, tar.bz2 and [standalone XZ](xz.md). This is still an early preview; do not rely on it
 as a backup tool.
 
 ## Commands

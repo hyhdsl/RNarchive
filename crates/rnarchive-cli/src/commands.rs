@@ -15,6 +15,11 @@ use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 
+use rnarchive::archive::bzip2::{
+    Bzip2CreateOptions, bzip2_contains_tar, create_bzip2_file_with_control,
+    extract_bzip2_file_with_options, info_bzip2_file, list_bzip2_file,
+    test_bzip2_file_with_options,
+};
 use rnarchive::archive::gzip::{
     GzipCreateOptions, create_gzip_file_with_control, extract_gzip_file_with_options,
     gzip_contains_tar, info_gzip_file, list_gzip_file, test_gzip_file_with_options,
@@ -30,6 +35,11 @@ use rnarchive::archive::sevenz::{
 use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarStreamFormat, create_tar_file_with_control,
     extract_tar_file_with_options, list_tar_file_with_threads, test_tar_file_with_options,
+};
+use rnarchive::archive::xz::{
+    XzCreateOptions, create_xz_file_with_control, extract_xz_file_with_options,
+    info_xz_file_with_threads, list_xz_file_with_threads, test_xz_file_with_options,
+    xz_contains_tar,
 };
 use rnarchive::archive::zip::{
     ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_control,
@@ -66,6 +76,10 @@ enum ReadFormat {
     TarXz,
     /// Standalone single-file gzip.
     Gzip,
+    /// Standalone single-file bzip2.
+    Bzip2,
+    /// Standalone single-file XZ.
+    Xz,
     /// 7z whitelist container.
     SevenZ,
 }
@@ -74,7 +88,7 @@ impl ReadFormat {
     /// Returns the tar-family stream format, or `None` for non-tar formats.
     fn tar_stream_format(self) -> Option<TarStreamFormat> {
         match self {
-            Self::Zip | Self::SevenZ | Self::Gzip => None,
+            Self::Zip | Self::SevenZ | Self::Gzip | Self::Bzip2 | Self::Xz => None,
             Self::Tar => Some(TarStreamFormat::Tar),
             Self::TarGz => Some(TarStreamFormat::Gzip),
             Self::TarBz2 => Some(TarStreamFormat::Bzip2),
@@ -91,6 +105,8 @@ impl ReadFormat {
             Self::TarBz2 => "tar.bz2",
             Self::TarXz => "tar.xz",
             Self::Gzip => "gzip",
+            Self::Bzip2 => "bzip2",
+            Self::Xz => "xz",
             Self::SevenZ => "7z",
         }
     }
@@ -146,7 +162,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
              --7z-ppmd-memory and --encrypt-headers are only valid when creating 7z archives",
         ));
     }
-    if args.threads.is_some() && !matches!(format, Format::SevenZ | Format::TarXz) {
+    if args.threads.is_some() && !matches!(format, Format::SevenZ | Format::TarXz | Format::Xz) {
         return Err(RnError::usage(
             "--threads is supported only for 7z LZMA2 and tar.xz creation",
         ));
@@ -329,6 +345,43 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 bytes: summary.file_bytes,
             }
         }
+        Format::Bzip2 => {
+            let level = args.level.unwrap_or(9);
+            let options = Bzip2CreateOptions { level };
+            let summary = create_bzip2_file_with_control(
+                &args.output,
+                &args.inputs,
+                args.overwrite,
+                &options,
+                &mut control,
+                cancel,
+                &limits,
+            )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
+        }
+        Format::Xz => {
+            let level = args.level.unwrap_or(6);
+            let options = XzCreateOptions {
+                level,
+                threads: args.threads.unwrap_or(1),
+            };
+            let summary = create_xz_file_with_control(
+                &args.output,
+                &args.inputs,
+                args.overwrite,
+                &options,
+                &mut control,
+                cancel,
+                &limits,
+            )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
+        }
         Format::SevenZ => {
             let password =
                 resolve_create_password(args.addpassword, args.password_file.as_deref())?;
@@ -430,6 +483,8 @@ fn format_label(format: Format) -> &'static str {
         Format::TarBz2 => "tar.bz2",
         Format::TarXz => "tar.xz",
         Format::Gzip => "gzip",
+        Format::Bzip2 => "bzip2",
+        Format::Xz => "xz",
     }
 }
 
@@ -641,9 +696,9 @@ pub(crate) fn json_escape(value: &str) -> String {
 fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
-    if args.threads.is_some() && format != ReadFormat::TarXz {
+    if args.threads.is_some() && !matches!(format, ReadFormat::TarXz | ReadFormat::Xz) {
         return Err(RnError::usage(
-            "--threads for read/extract is supported only for tar.xz",
+            "--threads for read/extract is supported only for tar.xz or standalone XZ",
         ));
     }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
@@ -769,6 +824,26 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
             (summary.files, summary.bytes)
         }
+        ReadFormat::Bzip2 => {
+            let summary = extract_bzip2_file_with_options(
+                &args.archive,
+                &args.directory,
+                &mut extract_options,
+                cancel,
+                &limits,
+            )?;
+            (summary.files, summary.bytes)
+        }
+        ReadFormat::Xz => {
+            let summary = extract_xz_file_with_options(
+                &args.archive,
+                &args.directory,
+                &mut extract_options,
+                cancel,
+                &limits,
+            )?;
+            (summary.files, summary.bytes)
+        }
     };
     if args.json {
         println!(
@@ -795,9 +870,9 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     }
     let selection = Selection::from_patterns(&args.include, &args.exclude)?;
     let format = detect_read_format(&args.archive)?;
-    if args.threads.is_some() && format != ReadFormat::TarXz {
+    if args.threads.is_some() && !matches!(format, ReadFormat::TarXz | ReadFormat::Xz) {
         return Err(RnError::usage(
-            "--threads for read/extract is supported only for tar.xz",
+            "--threads for read/extract is supported only for tar.xz or standalone XZ",
         ));
     }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
@@ -898,6 +973,28 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 name: entry.name().to_owned(),
             })
             .collect(),
+        ReadFormat::Bzip2 => list_bzip2_file(&args.archive, cancel, &limits)?
+            .into_iter()
+            .filter(|entry| selection.matches(Path::new(entry.name())))
+            .map(|entry| ListRow {
+                size: entry.size(),
+                modified: None,
+                kind: EntryKind::File,
+                name: entry.name().to_owned(),
+            })
+            .collect(),
+        ReadFormat::Xz => {
+            list_xz_file_with_threads(&args.archive, cancel, &limits, args.threads.unwrap_or(1))?
+                .into_iter()
+                .filter(|entry| selection.matches(Path::new(entry.name())))
+                .map(|entry| ListRow {
+                    size: entry.size(),
+                    modified: None,
+                    kind: EntryKind::File,
+                    name: entry.name().to_owned(),
+                })
+                .collect()
+        }
     };
     if args.json {
         print_list_json(&rows);
@@ -956,9 +1053,9 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
         ));
     }
     let format = detect_read_format(&args.archive)?;
-    if args.threads.is_some() && format != ReadFormat::TarXz {
+    if args.threads.is_some() && !matches!(format, ReadFormat::TarXz | ReadFormat::Xz) {
         return Err(RnError::usage(
-            "--threads for read/extract is supported only for tar.xz",
+            "--threads for read/extract is supported only for tar.xz or standalone XZ",
         ));
     }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
@@ -1030,6 +1127,39 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 println!("Regular files: {}", info.files);
                 println!("Directories: {}", info.directories);
                 println!("Symbolic links: {}", info.symlinks);
+                println!("File bytes: {}", info.file_bytes);
+            }
+        }
+        ReadFormat::Bzip2 => {
+            let info = info_bzip2_file(&args.archive, cancel, &limits)?;
+            if args.json {
+                println!(
+                    "{{\"format\":\"bzip2\",\"entries\":{},\"files\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.file_bytes
+                );
+            } else {
+                println!("Format: bzip2");
+                println!("Entries: {}", info.entries);
+                println!("Regular files: {}", info.files);
+                println!("File bytes: {}", info.file_bytes);
+            }
+        }
+        ReadFormat::Xz => {
+            let info = info_xz_file_with_threads(
+                &args.archive,
+                cancel,
+                &limits,
+                args.threads.unwrap_or(1),
+            )?;
+            if args.json {
+                println!(
+                    "{{\"format\":\"xz\",\"entries\":{},\"files\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.file_bytes
+                );
+            } else {
+                println!("Format: xz");
+                println!("Entries: {}", info.entries);
+                println!("Regular files: {}", info.files);
                 println!("File bytes: {}", info.file_bytes);
             }
         }
@@ -1108,9 +1238,9 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
 fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
-    if args.threads.is_some() && format != ReadFormat::TarXz {
+    if args.threads.is_some() && !matches!(format, ReadFormat::TarXz | ReadFormat::Xz) {
         return Err(RnError::usage(
-            "--threads for read/extract is supported only for tar.xz",
+            "--threads for read/extract is supported only for tar.xz or standalone XZ",
         ));
     }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
@@ -1206,7 +1336,11 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 ReadFormat::TarGz => "gzip CRC verified; tar has no per-file checksum",
                 ReadFormat::TarBz2 => "bzip2 CRC verified; tar has no per-file checksum",
                 ReadFormat::TarXz => "xz stream validated; tar has no per-file checksum",
-                ReadFormat::Zip | ReadFormat::SevenZ | ReadFormat::Gzip => {
+                ReadFormat::Zip
+                | ReadFormat::SevenZ
+                | ReadFormat::Gzip
+                | ReadFormat::Bzip2
+                | ReadFormat::Xz => {
                     unreachable!("non-tar handled above")
                 }
             };
@@ -1216,6 +1350,16 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let summary =
                 test_gzip_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
             (summary.files, summary.bytes, "gzip CRC verified")
+        }
+        ReadFormat::Bzip2 => {
+            let summary =
+                test_bzip2_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
+            (summary.files, summary.bytes, "bzip2 CRC verified")
+        }
+        ReadFormat::Xz => {
+            let summary =
+                test_xz_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
+            (summary.files, summary.bytes, "xz stream validated")
         }
     };
     if args.json {
@@ -1492,10 +1636,28 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
         return Ok(ReadFormat::Gzip);
     }
     if magic.starts_with(b"BZh") {
-        return Ok(ReadFormat::TarBz2);
+        let probe = File::open(path).map_err(|error| {
+            RnError::new(
+                ErrorCode::IoError,
+                format!("failed to open archive '{}': {error}", path.display()),
+            )
+        })?;
+        if bzip2_contains_tar(probe)? || path_has_suffix(path, ".tar.bz2", ".tbz2") {
+            return Ok(ReadFormat::TarBz2);
+        }
+        return Ok(ReadFormat::Bzip2);
     }
     if magic.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
-        return Ok(ReadFormat::TarXz);
+        let probe = File::open(path).map_err(|error| {
+            RnError::new(
+                ErrorCode::IoError,
+                format!("failed to open archive '{}': {error}", path.display()),
+            )
+        })?;
+        if xz_contains_tar(probe)? || path_has_suffix(path, ".tar.xz", ".txz") {
+            return Ok(ReadFormat::TarXz);
+        }
+        return Ok(ReadFormat::Xz);
     }
     if magic.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
         return Ok(ReadFormat::SevenZ);
@@ -1536,6 +1698,12 @@ fn path_has_tar_gzip_suffix(path: &Path) -> bool {
     lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
 }
 
+/// Returns whether a filename ends with one of the given suffixes.
+fn path_has_suffix(path: &Path, suffix_a: &str, suffix_b: &str) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(suffix_a) || lower.ends_with(suffix_b)
+}
+
 /// Infers a creation format only from an unambiguous output extension.
 ///
 /// The documented suffix table is matched case-insensitively by lowercasing
@@ -1566,22 +1734,29 @@ fn infer_format(output: &Path) -> Result<Format, RnError> {
         }
         Some("gzip") => Ok(Format::Gzip),
         Some("tbz2") => Ok(Format::TarBz2),
-        Some("bz2")
+        Some("bz2") => {
             if output
                 .to_string_lossy()
                 .to_ascii_lowercase()
-                .ends_with(".tar.bz2") =>
-        {
-            Ok(Format::TarBz2)
+                .ends_with(".tar.bz2")
+            {
+                Ok(Format::TarBz2)
+            } else {
+                Ok(Format::Bzip2)
+            }
         }
+        Some("bzip2") => Ok(Format::Bzip2),
         Some("txz") => Ok(Format::TarXz),
-        Some("xz")
+        Some("xz") => {
             if output
                 .to_string_lossy()
                 .to_ascii_lowercase()
-                .ends_with(".tar.xz") =>
-        {
-            Ok(Format::TarXz)
+                .ends_with(".tar.xz")
+            {
+                Ok(Format::TarXz)
+            } else {
+                Ok(Format::Xz)
+            }
         }
         _ => Err(RnError::usage(
             "cannot infer archive format from output path; use --format <format>",

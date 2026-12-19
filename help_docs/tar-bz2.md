@@ -1,7 +1,7 @@
 # tar.bz2 Usage and Limits
 
 RNarchive supports tar archives wrapped in bzip2 (`.tar.bz2` and `.tbz2`)
-alongside raw tar, tar.gz and tar.xz. This is still an early preview; do not
+alongside raw tar, tar.gz, tar.xz and [standalone bzip2](bzip2.md). This is still an early preview; do not
 rely on it as a backup tool.
 
 ## Commands

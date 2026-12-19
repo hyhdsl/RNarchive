@@ -16,18 +16,24 @@
 //! are added as sibling modules with their own feature gate rather than by
 //! expanding the CLI match arms alone.
 
+/// Standalone single-file bzip2 support.
+pub mod bzip2;
 /// Legacy code page 437 filename decoding used by ZIP.
 mod cp437;
 /// Standalone single-file gzip support.
 pub mod gzip;
 /// 7z whitelist container and codec handling.
 pub mod sevenz;
+/// Shared standalone single-file helpers.
+mod single_file;
 /// Input collection and output-path containment checks shared by creators.
 pub mod source;
 /// Raw tar and gzip/bzip2/XZ-wrapped tar support.
 pub mod tar;
 /// Raw 7-Zip-style multi-volume discovery and splitting.
 mod volumes;
+/// Standalone single-file XZ support.
+pub mod xz;
 pub mod xz_container;
 /// ZIP container, Store/Deflate support and ZIP64 handling.
 pub mod zip;
@@ -36,6 +42,12 @@ mod zip_aes;
 
 pub use volumes::is_volume_path;
 
+pub use bzip2::{
+    Bzip2CreateOptions, Bzip2CreateSummary, Bzip2Entry, Bzip2ExtractSummary, Bzip2Info,
+    Bzip2TestSummary, bzip2_contains_tar, create_bzip2_file, create_bzip2_file_with_control,
+    extract_bzip2_file, extract_bzip2_file_with_options, info_bzip2_file, list_bzip2_file,
+    test_bzip2_file, test_bzip2_file_with_options,
+};
 pub use gzip::{
     GzipCreateOptions, GzipCreateSummary, GzipEntry, GzipExtractSummary, GzipInfo, GzipTestSummary,
     create_gzip_file, create_gzip_file_with_control, extract_gzip_file,
@@ -68,6 +80,12 @@ pub use tar::{
     list_tar_file_with_threads, test_tar_bz2_with_options, test_tar_file,
     test_tar_file_with_options, test_tar_gz_with_options, test_tar_with_options,
     test_tar_xz_with_options,
+};
+pub use xz::{
+    XzCreateOptions, XzCreateSummary, XzEntry, XzExtractSummary, XzInfo, XzTestSummary,
+    create_xz_file, create_xz_file_with_control, extract_xz_file, extract_xz_file_with_options,
+    info_xz_file, info_xz_file_with_threads, list_xz_file, list_xz_file_with_threads, test_xz_file,
+    test_xz_file_with_options, xz_contains_tar,
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipDeflateStrategy,

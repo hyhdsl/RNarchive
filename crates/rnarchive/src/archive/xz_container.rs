@@ -1447,7 +1447,7 @@ fn truncated_io(what: &str, error: io::Error) -> io::Error {
     }
 }
 
-fn map_reader_error(error: io::Error) -> RnError {
+pub(crate) fn map_reader_error(error: io::Error) -> RnError {
     match error.kind() {
         io::ErrorKind::Interrupted => RnError::new(ErrorCode::Interrupted, "operation cancelled"),
         io::ErrorKind::Unsupported => {

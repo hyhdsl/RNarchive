@@ -9,6 +9,8 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 - [tar.bz2 usage and limits](tar-bz2.md) — bzip2 levels, concatenated streams, CRCs and tar.bz2 creation/reading rules.
 - [tar.xz usage and limits](tar-xz.md) — XZ LZMA2 presets, check types, filters, memory limits and tar.xz creation/reading rules.
 - [standalone gzip usage and limits](gzip.md) — single-file `.gz` creation, concatenated members, fixed header and extraction naming rules.
+- [standalone bzip2 usage and limits](bzip2.md) — single-file `.bz2` creation, concatenated streams, CRC and trailing-data rules.
+- [standalone XZ usage and limits](xz.md) — single-file `.xz` creation, check/filter/memory rules and chunk threads.
 - [7z usage and limits](sevenz.md) — whitelist codecs/filters, COPY/LZMA2 creation, solid reading, limits and security rules.
 - [Format and metadata compatibility matrix](compatibility.md) — command matrix, read methods, rejected features and metadata restoration.
 - [Installing RNarchive](installation.md) — Windows MSI variants, Linux glibc/musl archives, checksum and build provenance guidance.

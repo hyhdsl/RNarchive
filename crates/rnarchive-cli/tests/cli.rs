@@ -1258,6 +1258,137 @@ fn standalone_gzip_commands_round_trip() {
 }
 
 #[test]
+/// Standalone bzip2 and XZ follow the same single-file surface while keeping
+/// their format-specific multi-stream, padding, thread and error rules.
+fn standalone_bzip2_and_xz_commands_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create input");
+    let payload = b"standalone bzip2 and xz payload ".repeat(150);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("second.txt"), b"second").expect("write second source");
+
+    for (format, suffix) in [("bz2", "bz2"), ("bzip2", "bz2"), ("xz", "xz")] {
+        let output = format!("../sample-{format}.{suffix}");
+        let created = run_in(
+            &work,
+            &["create", "-t", format, "-o", &output, "data/hello.txt"],
+        );
+        assert!(
+            created.status.success(),
+            "create {format} failed: {}",
+            text(&created.stderr)
+        );
+    }
+
+    let bz2 = temp.path().join("sample-bz2.bz2");
+    let bz2_bytes = fs::read(&bz2).expect("read bz2");
+    assert_eq!(&bz2_bytes[..3], b"BZh");
+    let xz = temp.path().join("sample-xz.xz");
+    let xz_bytes = fs::read(&xz).expect("read xz");
+    assert_eq!(&xz_bytes[..6], &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]);
+
+    for path in [&bz2, &xz] {
+        let path_text = path.to_string_lossy().into_owned();
+        let listed = run(&["list", &path_text]);
+        assert!(
+            listed.status.success(),
+            "list failed: {}",
+            text(&listed.stderr)
+        );
+        assert!(text(&listed.stdout).contains("sample-"));
+        let info = run(&["info", &path_text]);
+        assert!(info.status.success());
+        let tested = run(&["test", &path_text]);
+        assert!(tested.status.success());
+    }
+    assert!(text(&run(&["info", &bz2.to_string_lossy()]).stdout).contains("Format: bzip2"));
+    assert!(text(&run(&["info", &xz.to_string_lossy()]).stdout).contains("Format: xz"));
+
+    let out = temp.path().join("out");
+    fs::create_dir(&out).expect("create out");
+    let out_text = out.to_string_lossy().into_owned();
+    for (path, expected_name) in [(&bz2, "sample-bz2"), (&xz, "sample-xz")] {
+        let extracted = run(&["extract", "-C", &out_text, &path.to_string_lossy()]);
+        assert!(
+            extracted.status.success(),
+            "extract failed: {}",
+            text(&extracted.stderr)
+        );
+        assert_eq!(fs::read(out.join(expected_name)).unwrap(), payload);
+    }
+
+    // XZ accepts chunk threads and 4-byte stream padding.
+    let threaded = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "xz",
+            "--threads",
+            "2",
+            "-o",
+            "../threaded.xz",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        threaded.status.success(),
+        "threaded xz failed: {}",
+        text(&threaded.stderr)
+    );
+    let threaded_path = temp.path().join("threaded.xz");
+    let mut padded = fs::read(&threaded_path).unwrap();
+    padded.extend_from_slice(&[0_u8; 4]);
+    let padded_path = temp.path().join("padded.xz");
+    fs::write(&padded_path, padded).unwrap();
+    assert!(
+        run(&["test", &padded_path.to_string_lossy()])
+            .status
+            .success()
+    );
+    assert!(
+        run(&["test", "--threads", "2", &threaded_path.to_string_lossy()])
+            .status
+            .success()
+    );
+
+    // Bzip2 has no trailing padding and rejects concatenated-vs-garbage checks
+    // through its stream CRC rules.
+    let mut bz2_zero = fs::read(&bz2).unwrap();
+    bz2_zero.push(0);
+    let bz2_zero_path = temp.path().join("zero.bz2");
+    fs::write(&bz2_zero_path, bz2_zero).unwrap();
+    let failed = run(&["test", &bz2_zero_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let mut xz_junk = fs::read(&xz).unwrap();
+    xz_junk.extend_from_slice(b"junk");
+    let xz_junk_path = temp.path().join("junk.xz");
+    fs::write(&xz_junk_path, xz_junk).unwrap();
+    let failed = run(&["test", &xz_junk_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let multiple = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "bz2",
+            "-o",
+            "../multiple.bz2",
+            "data/hello.txt",
+            "data/second.txt",
+        ],
+    );
+    assert!(!multiple.status.success());
+    assert!(text(&multiple.stderr).contains("exactly one regular file"));
+}
+
+#[test]
 /// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
 /// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
 /// empty files/directories.
