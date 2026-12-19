@@ -10,7 +10,8 @@ CLI still rejects the features listed there with explicit errors.
 - Commands: `create`, `extract`, `list`, `info`, `test`.
 - ZIP: Store/Deflate, ZIP64, legacy name decoding via `--zip-name-encoding`.
 - 7z: non-solid LZMA2/COPY creation; documented codec/filter whitelist for
-  reading; no encrypted headers or archive encryption.
+  reading; optional solid blocks and BCJ/Delta filters for creation; no
+  encrypted headers or archive encryption.
 - tar family: raw tar and gzip/bzip2/XZ wrappers as documented in the format
   guides.
 - NASM CRC-32: x86-64 PCLMULQDQ folding with a scalar slicing-by-8 fallback and
@@ -33,8 +34,9 @@ These are planned, not implemented:
 - **Split volumes**: 7z `.7z.001` series and ZIP `.zip.001` series, with
   automatic discovery of contiguous volumes and rejection of missing or extra
   volumes. Recovery volumes are not planned.
-- **7z improvements**: solid creation, BCJ/Delta creation and additional
-  codecs (BZip2, Deflate, PPMd); hard-link metadata is deferred.
+- **7z improvements**: additional codecs (BZip2, Deflate, PPMd) and encryption;
+  solid creation and BCJ/Delta creation are available now; hard-link metadata
+  is deferred.
 - **NASM CRC-64/XZ integration**: the CRC64 kernel and the XZ check-layer work
   are still planned; CRC32 is available in the current build.
 - **Release**: v0.1.0 is delayed until the expanded scope and its security,

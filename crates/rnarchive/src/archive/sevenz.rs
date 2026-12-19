@@ -6,9 +6,10 @@
 //! `sevenz-rust2` crate, while enforcing RNarchive's profile before metadata is
 //! exposed or any payload is decoded. Supported read codecs are COPY, LZMA,
 //! LZMA2, Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V and BCJ2;
-//! creation uses only COPY or non-solid LZMA2. Encryption, header encryption,
-//! unsupported codecs/filters, links/special entries and unsafe names are
-//! rejected before extraction.
+//! creation supports COPY or LZMA2, optional solid blocks and optional
+//! BCJ/Delta filter chains. Encryption, header encryption, unsupported
+//! codecs/filters, links/special entries and unsafe names are rejected before
+//! extraction.
 //!
 //! Like ZIP, 7z is seek-based: the full header is parsed and validated once,
 //! then entries are decoded on demand. The adapter still uses the shared
@@ -24,10 +25,10 @@ use std::time::{Duration, SystemTime};
 
 use lzma_rust2::LzmaOptions;
 use rnarchive_io::{PendingFile, SafePath, TargetDir};
-use sevenz_rust2::encoder_options::Lzma2Options;
+use sevenz_rust2::encoder_options::{DeltaOptions, Lzma2Options};
 use sevenz_rust2::{
     Archive, ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
-    Error as SevenZError, NtTime, Password,
+    Error as SevenZError, NtTime, Password, SourceReader,
 };
 
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
@@ -61,13 +62,27 @@ const ALLOWED_CODER_IDS: &[&[u8]] = &[
 ];
 
 /// Options controlling 7z creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SevenZCreateOptions {
     /// Compression level: 0 is COPY; 1..=9 select tested LZMA2 quality presets
     /// with the profile's fixed 16 MiB dictionary.
     pub level: u8,
     /// Fixes timestamps to 1980-01-01T00:00:00Z for reproducible output.
     pub reproducible: bool,
+    /// Packs file payloads into one solid block instead of per-file blocks.
+    ///
+    /// Solid blocks usually compress better but make random access and
+    /// cancellation coarser: a cancel or error while writing a solid block
+    /// abandons the whole block rather than just one file. The default stays
+    /// non-solid so existing output and per-file behavior remain unchanged.
+    pub solid: bool,
+    /// Optional BCJ/Delta filter chain applied before the compressor.
+    ///
+    /// Filters are listed in data-flow order: the first filter is applied to
+    /// the input first. The encoder stores the compressor first and the filter
+    /// chain in reverse because 7z coder 0 is innermost and the final coder is
+    /// the folder's main output coder.
+    pub filters: Vec<SevenZFilter>,
 }
 
 impl Default for SevenZCreateOptions {
@@ -76,6 +91,58 @@ impl Default for SevenZCreateOptions {
         Self {
             level: 6,
             reproducible: false,
+            solid: false,
+            filters: Vec::new(),
+        }
+    }
+}
+
+/// BCJ/Delta filters supported by 7z creation (BCJ2 remains decode-only).
+///
+/// The values mirror the read-side whitelist in [`ALLOWED_CODER_IDS`]. The
+/// filter is applied before the LZMA2/COPY compressor and is recorded in the
+/// 7z folder coder chain. A filter chain is a data-flow list: for
+/// `[BcjX86, Delta]` the encoder applies BCJ x86 first and Delta second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SevenZFilter {
+    /// Delta filter with the backend's default distance.
+    Delta,
+    /// x86 BCJ filter.
+    BcjX86,
+    /// PowerPC BCJ filter.
+    BcjPpc,
+    /// IA64 BCJ filter.
+    BcjIa64,
+    /// ARM BCJ filter.
+    BcjArm,
+    /// ARM Thumb BCJ filter.
+    BcjArmThumb,
+    /// SPARC BCJ filter.
+    BcjSparc,
+    /// ARM64 BCJ filter.
+    BcjArm64,
+    /// RISC-V BCJ filter.
+    BcjRiscv,
+}
+
+impl SevenZFilter {
+    /// Converts one profile filter into the backend encoder configuration.
+    ///
+    /// BCJ filters have no options in this profile (start offset is fixed at
+    /// zero by `sevenz-rust2`); Delta uses the backend's default distance. The
+    /// method IDs and the read-side whitelist must stay in sync; if a new
+    /// filter is added here it must also be accepted by `ALLOWED_CODER_IDS`.
+    fn encoder_configuration(self) -> EncoderConfiguration {
+        match self {
+            Self::Delta => DeltaOptions::default().into(),
+            Self::BcjX86 => EncoderConfiguration::new(EncoderMethod::BCJ_X86_FILTER),
+            Self::BcjPpc => EncoderConfiguration::new(EncoderMethod::BCJ_PPC_FILTER),
+            Self::BcjIa64 => EncoderConfiguration::new(EncoderMethod::BCJ_IA64_FILTER),
+            Self::BcjArm => EncoderConfiguration::new(EncoderMethod::BCJ_ARM_FILTER),
+            Self::BcjArmThumb => EncoderConfiguration::new(EncoderMethod::BCJ_ARM_THUMB_FILTER),
+            Self::BcjSparc => EncoderConfiguration::new(EncoderMethod::BCJ_SPARC_FILTER),
+            Self::BcjArm64 => EncoderConfiguration::new(EncoderMethod::BCJ_ARM64_FILTER),
+            Self::BcjRiscv => EncoderConfiguration::new(EncoderMethod::BCJ_RISCV_FILTER),
         }
     }
 }
@@ -516,7 +583,17 @@ pub fn create_sevenz_file(
     }
     validate_output_path(output_path, inputs)?;
     let sources = collect_sources(inputs, limits)?;
-    let content_method = sevenz_content_method(options.level, limits)?;
+    // A repeated filter would produce a redundant coder chain and makes the
+    // intended order ambiguous; reject it as a usage error. The filter list is
+    // small (bounded by the enum), so a linear duplicate check is sufficient.
+    for (index, filter) in options.filters.iter().enumerate() {
+        if options.filters[..index].contains(filter) {
+            return Err(RnError::usage(
+                "the same --7z-filter may only be specified once",
+            ));
+        }
+    }
+    let content_methods = sevenz_content_methods(options.level, &options.filters, limits)?;
     let file_name = output_path
         .file_name()
         .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
@@ -535,35 +612,82 @@ pub fn create_sevenz_file(
         let mut writer = ArchiveWriter::new(&mut pending)
             .map_err(|error| sevenz_write_error("failed to create 7z archive", error))?;
         writer.set_encrypt_header(false);
-        writer.set_content_methods(vec![content_method]);
-        for source in &sources {
-            cancel.check()?;
-            let archive_entry = source_to_archive_entry(source, options.reproducible);
-            match source.kind {
-                EntryKind::Directory => {
-                    writer
-                        .push_archive_entry(archive_entry, None::<io::Empty>)
-                        .map_err(|error| sevenz_write_error("failed to add 7z directory", error))?;
+        writer.set_content_methods(content_methods);
+
+        // Solid mode uses one 7z folder for all payloads. The backend API takes
+        // a homogeneous reader type; `SolidSourceReader` supplies verified file
+        // readers and empty readers for directory entries, which carry no
+        // payload. A directory-only tree has no solid benefit and falls back
+        // to the ordinary per-entry loop, avoiding an empty packed block.
+        let use_solid =
+            options.solid && sources.iter().any(|source| source.kind == EntryKind::File);
+        if use_solid {
+            let mut solid_entries = Vec::with_capacity(sources.len());
+            let mut solid_readers = Vec::with_capacity(sources.len());
+            for source in &sources {
+                cancel.check()?;
+                let archive_entry = source_to_archive_entry(source, options.reproducible);
+                match source.kind {
+                    EntryKind::Directory => {
+                        solid_entries.push(archive_entry);
+                        solid_readers
+                            .push(SourceReader::new(SolidSourceReader::Directory(io::empty())));
+                    }
+                    EntryKind::File => {
+                        solid_entries.push(archive_entry);
+                        solid_readers.push(SourceReader::new(SolidSourceReader::File(
+                            VerifiedSourceReader::new(source, cancel)?,
+                        )));
+                        file_bytes = file_bytes
+                            .checked_add(source.size)
+                            .ok_or_else(|| limit_error("7z total file size overflows"))?;
+                    }
                 }
-                EntryKind::File => {
-                    let reader = VerifiedSourceReader::new(source, cancel)?;
-                    writer
-                        .push_archive_entry(archive_entry, Some(reader))
-                        .map_err(|error| {
-                            if cancel.is_cancelled() {
-                                RnError::new(ErrorCode::Interrupted, "operation cancelled")
-                            } else {
-                                sevenz_write_error("failed to add 7z file", error)
-                            }
-                        })?;
-                    file_bytes = file_bytes
-                        .checked_add(source.size)
-                        .ok_or_else(|| limit_error("7z total file size overflows"))?;
-                }
+                entries = entries
+                    .checked_add(1)
+                    .ok_or_else(|| limit_error("7z entry count overflows"))?;
             }
-            entries = entries
-                .checked_add(1)
-                .ok_or_else(|| limit_error("7z entry count overflows"))?;
+            writer
+                .push_archive_entries(solid_entries, solid_readers)
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        RnError::new(ErrorCode::Interrupted, "operation cancelled")
+                    } else {
+                        sevenz_write_error("failed to write solid 7z block", error)
+                    }
+                })?;
+        } else {
+            for source in &sources {
+                cancel.check()?;
+                let archive_entry = source_to_archive_entry(source, options.reproducible);
+                match source.kind {
+                    EntryKind::Directory => {
+                        writer
+                            .push_archive_entry(archive_entry, None::<io::Empty>)
+                            .map_err(|error| {
+                                sevenz_write_error("failed to add 7z directory", error)
+                            })?;
+                    }
+                    EntryKind::File => {
+                        let reader = VerifiedSourceReader::new(source, cancel)?;
+                        writer
+                            .push_archive_entry(archive_entry, Some(reader))
+                            .map_err(|error| {
+                                if cancel.is_cancelled() {
+                                    RnError::new(ErrorCode::Interrupted, "operation cancelled")
+                                } else {
+                                    sevenz_write_error("failed to add 7z file", error)
+                                }
+                            })?;
+                        file_bytes = file_bytes
+                            .checked_add(source.size)
+                            .ok_or_else(|| limit_error("7z total file size overflows"))?;
+                    }
+                }
+                entries = entries
+                    .checked_add(1)
+                    .ok_or_else(|| limit_error("7z entry count overflows"))?;
+            }
         }
         writer
             .finish()
@@ -576,21 +700,45 @@ pub fn create_sevenz_file(
     })
 }
 
-/// Builds the per-file encoder configuration and checks its memory estimate.
-fn sevenz_content_method(level: u8, limits: &Limits) -> Result<EncoderConfiguration, RnError> {
-    if level == 0 {
-        return Ok(EncoderConfiguration::new(EncoderMethod::COPY));
-    }
-    let mut estimate = LzmaOptions::with_preset(u32::from(level));
-    estimate.dict_size = SEVENZ_DICTIONARY_BYTES;
-    let memory_bytes = u64::from(estimate.get_memory_usage())
-        .checked_mul(1024)
-        .and_then(|bytes| bytes.checked_add(SEVENZ_WRAPPER_OVERHEAD_BYTES))
-        .ok_or_else(|| limit_error("7z encoder memory estimate overflows"))?;
-    limits.check_memory(memory_bytes)?;
-    let mut options = Lzma2Options::from_level(u32::from(level));
-    options.set_dictionary_size(SEVENZ_DICTIONARY_BYTES);
-    Ok(options.into())
+/// Builds the compressor/filter chain and checks the encoder memory estimate.
+///
+/// `methods[0]` is the compressor (COPY or LZMA2 with the fixed 16 MiB
+/// dictionary); the optional filters follow in reverse data-flow order. The
+/// backend's `create_writer` wraps each latter method around the previous
+/// output, so reversing the user-facing list makes the first listed filter run
+/// first. The header convention is coder 0 = innermost compressor and the
+/// final coder = main output coder, matching `sevenz-rust2`'s own encoder
+/// layout and its decoder's bind-pair walk.
+fn sevenz_content_methods(
+    level: u8,
+    filters: &[SevenZFilter],
+    limits: &Limits,
+) -> Result<Vec<EncoderConfiguration>, RnError> {
+    let compressor = if level == 0 {
+        EncoderConfiguration::new(EncoderMethod::COPY)
+    } else {
+        let mut estimate = LzmaOptions::with_preset(u32::from(level));
+        estimate.dict_size = SEVENZ_DICTIONARY_BYTES;
+        let memory_bytes = u64::from(estimate.get_memory_usage())
+            .checked_mul(1024)
+            .and_then(|bytes| bytes.checked_add(SEVENZ_WRAPPER_OVERHEAD_BYTES))
+            .ok_or_else(|| limit_error("7z encoder memory estimate overflows"))?;
+        limits.check_memory(memory_bytes)?;
+        let mut options = Lzma2Options::from_level(u32::from(level));
+        options.set_dictionary_size(SEVENZ_DICTIONARY_BYTES);
+        options.into()
+    };
+    let mut methods = Vec::with_capacity(1 + filters.len());
+    methods.push(compressor);
+    // See the function comment: the backend treats the last method as the
+    // folder's main coder, so reverse the data-flow list before appending.
+    methods.extend(
+        filters
+            .iter()
+            .rev()
+            .map(|filter| filter.encoder_configuration()),
+    );
+    Ok(methods)
 }
 
 /// Converts one collected source into 7z metadata and a safe platform mode.
@@ -677,6 +825,31 @@ impl Read for VerifiedSourceReader {
         verify_source_after_read(&self.source, &metadata, self.read)
             .map_err(|error| io::Error::other(error.message().to_owned()))?;
         Ok(0)
+    }
+}
+
+/// Homogeneous reader type for one solid 7z block.
+///
+/// `sevenz_rust2::ArchiveWriter::push_archive_entries` requires every entry in
+/// a solid block to expose the same reader type. Regular files keep their
+/// snapshot-checking/cancellation reader; directory entries carry no payload
+/// and use `io::Empty`, which contributes zero bytes to the concatenated solid
+/// stream. The `SourceReader` wrapper around this enum still computes the
+/// per-substream CRCs needed by the 7z header.
+enum SolidSourceReader {
+    /// A regular file that revalidates its source snapshot at EOF.
+    File(VerifiedSourceReader),
+    /// A directory (or another entry with no payload).
+    Directory(io::Empty),
+}
+
+impl Read for SolidSourceReader {
+    /// Forwards to the selected reader; the directory variant is always EOF.
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(reader) => reader.read(buffer),
+            Self::Directory(reader) => reader.read(buffer),
+        }
     }
 }
 
@@ -1013,14 +1186,34 @@ mod tests {
     /// profile dictionary and stays within the default memory budget.
     fn creation_levels_map_to_copy_or_fixed_dictionary_lzma2() {
         let limits = Limits::default();
-        let copy = sevenz_content_method(0, &limits).expect("COPY configuration");
+        let copy = sevenz_content_methods(0, &[], &limits).expect("COPY configuration");
+        assert_eq!(copy.len(), 1);
+        let copy = &copy[0];
         assert_eq!(copy.method, EncoderMethod::COPY);
         assert!(copy.options.is_none());
         for level in 1..=9 {
-            let configuration = sevenz_content_method(level, &limits).expect("LZMA2 configuration");
+            let methods = sevenz_content_methods(level, &[], &limits).expect("LZMA2 configuration");
+            assert_eq!(methods.len(), 1);
+            let configuration = &methods[0];
             assert_eq!(configuration.method, EncoderMethod::LZMA2);
             let options = configuration.options.as_ref().expect("LZMA2 options");
             assert_eq!(options.get_lzma_dict_size(), SEVENZ_DICTIONARY_BYTES);
         }
+    }
+
+    #[test]
+    /// Filters are stored after the compressor in reverse data-flow order so
+    /// the first user-listed filter is the first filter applied to input.
+    fn filter_chain_is_reversed_after_the_compressor() {
+        let methods = sevenz_content_methods(
+            6,
+            &[SevenZFilter::Delta, SevenZFilter::BcjX86],
+            &Limits::default(),
+        )
+        .expect("filter chain");
+        assert_eq!(methods.len(), 3);
+        assert_eq!(methods[0].method, EncoderMethod::LZMA2);
+        assert_eq!(methods[1].method, EncoderMethod::BCJ_X86_FILTER);
+        assert_eq!(methods[2].method, EncoderMethod::DELTA_FILTER);
     }
 }

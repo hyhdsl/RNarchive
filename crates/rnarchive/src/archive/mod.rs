@@ -29,8 +29,8 @@ pub mod zip;
 
 pub use sevenz::{
     SevenZArchive, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry, SevenZExtractSummary,
-    SevenZInfo, SevenZTestSummary, create_sevenz_file, extract_sevenz_file, list_sevenz_file,
-    test_sevenz_file,
+    SevenZFilter, SevenZInfo, SevenZTestSummary, create_sevenz_file, extract_sevenz_file,
+    list_sevenz_file, test_sevenz_file,
 };
 pub use source::{
     SourceEntry, TarSourceEntry, collect_sources, collect_tar_sources, validate_output_path,
