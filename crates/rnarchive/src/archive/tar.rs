@@ -64,7 +64,7 @@ use lzma_rust2::{XzOptions, XzReader, XzWriter};
 use rnarchive_io::{PendingFile, SafePath, TargetDir};
 
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
-use crate::operation::ExtractOptions;
+use crate::operation::{ExtractOptions, TestOptions};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 /// Tar records and payload padding are defined in 512-byte blocks.
@@ -2442,12 +2442,26 @@ pub fn test_tar_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarTestSummary, RnError> {
+    let mut options = TestOptions::new();
+    test_tar_file_with_options(path, format, &mut options, cancel, limits)
+}
+
+/// Tests a tar-family file with selection/progress options.
+pub fn test_tar_file_with_options(
+    path: &Path,
+    format: TarStreamFormat,
+    options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarTestSummary, RnError> {
     let file = open_archive_file(path)?;
     match format {
-        TarStreamFormat::Tar => test_from_source(PlainSource::new(file), cancel, limits),
-        TarStreamFormat::Gzip => test_from_source(GzipSource::new(file), cancel, limits),
-        TarStreamFormat::Bzip2 => test_from_source(Bzip2Source::new(file), cancel, limits),
-        TarStreamFormat::Xz => test_from_source(XzSource::new(file, limits), cancel, limits),
+        TarStreamFormat::Tar => test_from_source(PlainSource::new(file), options, cancel, limits),
+        TarStreamFormat::Gzip => test_from_source(GzipSource::new(file), options, cancel, limits),
+        TarStreamFormat::Bzip2 => test_from_source(Bzip2Source::new(file), options, cancel, limits),
+        TarStreamFormat::Xz => {
+            test_from_source(XzSource::new(file, limits), options, cancel, limits)
+        }
     }
 }
 
@@ -2552,7 +2566,18 @@ pub fn read_tar_xz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<Ta
 /// `TarTestSummary::bytes` counts declared regular-file payload bytes that the
 /// parser actually skipped/validated; it is not a content checksum.
 pub fn test_tar<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(PlainSource::new(reader), &CancelToken::new(), limits)
+    let mut options = TestOptions::new();
+    test_tar_with_options(reader, &mut options, &CancelToken::new(), limits)
+}
+
+/// Tests a raw tar stream with selection/progress options.
+pub fn test_tar_with_options<R: Read>(
+    reader: R,
+    options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarTestSummary, RnError> {
+    test_from_source(PlainSource::new(reader), options, cancel, limits)
 }
 
 /// Tests a tar.gz stream without writing output.
@@ -2560,7 +2585,18 @@ pub fn test_tar<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, R
 /// In addition to the raw-tar structural checks, the gzip wrapper validates
 /// each member's CRC32/ISIZE and rejects non-zero trailing data.
 pub fn test_tar_gz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(GzipSource::new(reader), &CancelToken::new(), limits)
+    let mut options = TestOptions::new();
+    test_tar_gz_with_options(reader, &mut options, &CancelToken::new(), limits)
+}
+
+/// Tests a tar.gz stream with selection/progress options.
+pub fn test_tar_gz_with_options<R: Read>(
+    reader: R,
+    options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarTestSummary, RnError> {
+    test_from_source(GzipSource::new(reader), options, cancel, limits)
 }
 
 /// Tests a tar.bz2 stream without writing output.
@@ -2568,7 +2604,18 @@ pub fn test_tar_gz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary
 /// In addition to the tar structural checks, every bzip2 member and its CRCs
 /// must validate through EOF; trailing non-stream data is rejected.
 pub fn test_tar_bz2<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(Bzip2Source::new(reader), &CancelToken::new(), limits)
+    let mut options = TestOptions::new();
+    test_tar_bz2_with_options(reader, &mut options, &CancelToken::new(), limits)
+}
+
+/// Tests a tar.bz2 stream with selection/progress options.
+pub fn test_tar_bz2_with_options<R: Read>(
+    reader: R,
+    options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarTestSummary, RnError> {
+    test_from_source(Bzip2Source::new(reader), options, cancel, limits)
 }
 
 /// Tests a tar.xz stream without writing output.
@@ -2578,7 +2625,18 @@ pub fn test_tar_bz2<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummar
 /// with the memory cap derived from `limits.max_memory_bytes` before any
 /// dictionary allocation.
 pub fn test_tar_xz<R: Read>(reader: R, limits: &Limits) -> Result<TarTestSummary, RnError> {
-    test_from_source(XzSource::new(reader, limits), &CancelToken::new(), limits)
+    let mut options = TestOptions::new();
+    test_tar_xz_with_options(reader, &mut options, &CancelToken::new(), limits)
+}
+
+/// Tests a tar.xz stream with selection/progress options.
+pub fn test_tar_xz_with_options<R: Read>(
+    reader: R,
+    options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarTestSummary, RnError> {
+    test_from_source(XzSource::new(reader, limits), options, cancel, limits)
 }
 
 /// Extracts a raw tar stream into an existing confined directory.
@@ -2720,25 +2778,51 @@ fn read_entries_from_source<S: ByteSource>(
 /// by `skip_data`/`next_entry`. No bytes are written to disk.
 fn test_from_source<S: ByteSource>(
     source: S,
+    options: &mut TestOptions<'_>,
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarTestSummary, RnError> {
     let mut reader = TarReader::new(source, limits);
     let mut files = 0_u64;
     let mut bytes = 0_u64;
+    let mut processed = 0_u64;
+    options.emit_started(None, None);
     let mut entries = Vec::new();
     while let Some(entry) = reader.next_entry()? {
         cancel.check()?;
-        if entry.kind == EntryKind::File {
-            files += 1;
-            bytes = bytes
-                .checked_add(entry.size)
-                .ok_or_else(|| limit_error("tar byte count overflows"))?;
+        let selected = options.selection.matches(entry.path.as_path());
+        if selected {
+            let index = processed;
+            options.emit_entry_started(index, entry.path.as_path(), entry.kind);
+            if entry.kind == EntryKind::File {
+                files += 1;
+                bytes = bytes
+                    .checked_add(entry.size)
+                    .ok_or_else(|| limit_error("tar byte count overflows"))?;
+            }
+            reader.skip_data()?;
+            options.emit_entry_finished(
+                index,
+                entry.path.as_path(),
+                entry.kind,
+                if entry.kind == EntryKind::File {
+                    entry.size
+                } else {
+                    0
+                },
+            );
+            processed = processed
+                .checked_add(1)
+                .ok_or_else(|| limit_error("tar verified entry count overflows"))?;
+        } else {
+            reader.skip_data()?;
         }
+        // Excluded entries are retained only for structural hard-link checks;
+        // they are not counted or reported as verified.
         entries.push(entry);
-        reader.skip_data()?;
     }
     validate_hard_link_targets(&entries)?;
+    options.emit_finished(processed);
     Ok(TarTestSummary { files, bytes })
 }
 

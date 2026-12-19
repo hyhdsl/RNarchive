@@ -2048,3 +2048,96 @@ fn extract_conflict_ask_reads_stdin() {
     assert_eq!(fs::read(out.join("a (1).txt")).unwrap(), b"new");
     assert!(text(&extracted.stderr).contains("destination exists"));
 }
+
+#[test]
+/// list and test apply the same include/exclude selection; test reports progress.
+fn list_and_test_apply_selection_and_test_progress() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    fs::create_dir_all(&work).expect("create work directory");
+    fs::write(work.join("a.txt"), b"alpha").expect("write a");
+    fs::write(work.join("b.bin"), b"binary").expect("write b");
+    let created = run_in(
+        &work,
+        &["create", "-t", "tar", "-o", "../a.tar", "a.txt", "b.bin"],
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let archive = temp.path().join("a.tar");
+    let archive_text = archive.to_string_lossy().into_owned();
+
+    let listed = run(&["list", "--json", "--include", "*.txt", &archive_text]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    let listed_text = text(&listed.stdout);
+    assert!(listed_text.contains("\"name\":\"a.txt\""));
+    assert!(!listed_text.contains("b.bin"));
+
+    let tested = run(&[
+        "test",
+        "--json",
+        "--progress",
+        "--include",
+        "*.txt",
+        &archive_text,
+    ]);
+    assert!(tested.status.success(), "{}", text(&tested.stderr));
+    let tested_text = text(&tested.stdout);
+    assert!(tested_text.contains("\"files\":1"));
+    let progress = text(&tested.stderr);
+    assert!(progress.contains("test: started"));
+    assert!(progress.contains("test: finished"));
+
+    let info = run(&["info", "--include", "*.txt", &archive_text]);
+    assert_eq!(info.status.code(), Some(2));
+    assert!(text(&info.stderr).contains("[usage-error]"));
+
+    let list_progress = run(&["list", "--progress", &archive_text]);
+    assert_eq!(list_progress.status.code(), Some(2));
+    assert!(text(&list_progress.stderr).contains("[usage-error]"));
+}
+
+#[test]
+/// ZIP and 7z test selection counts only selected entries and emits progress.
+fn test_selection_and_progress_work_for_zip_and_sevenz() {
+    for format in ["zip", "7z"] {
+        let temp = TempDir::new();
+        let work = temp.path().join("work");
+        fs::create_dir_all(&work).expect("create work directory");
+        fs::write(work.join("a.txt"), b"alpha").expect("write a");
+        fs::write(work.join("b.bin"), b"binary").expect("write b");
+        let created = run_in(
+            &work,
+            &[
+                "create",
+                "-t",
+                format,
+                "-o",
+                &format!("../a.{format}"),
+                "a.txt",
+                "b.bin",
+            ],
+        );
+        assert!(
+            created.status.success(),
+            "{format} create: {}",
+            text(&created.stderr)
+        );
+        let archive = temp.path().join(format!("a.{format}"));
+        let tested = run(&[
+            "test",
+            "--json",
+            "--progress",
+            "--include",
+            "*.txt",
+            &archive.to_string_lossy(),
+        ]);
+        assert!(
+            tested.status.success(),
+            "{format} test: {}",
+            text(&tested.stderr)
+        );
+        assert!(text(&tested.stdout).contains("\"files\":1"));
+        let progress = text(&tested.stderr);
+        assert!(progress.contains("test: started"));
+        assert!(progress.contains("test: finished"));
+    }
+}

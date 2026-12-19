@@ -234,6 +234,15 @@ pub struct ReadArgs {
     /// unencrypted archives and metadata-only reads never prompt.
     #[arg(long = "password-file", value_name = "PATH")]
     pub password_file: Option<PathBuf>,
+    /// Include entries matching a wildcard pattern; repeat for multiple patterns.
+    #[arg(long = "include", value_name = "GLOB", action = clap::ArgAction::Append)]
+    pub include: Vec<String>,
+    /// Exclude entries matching a wildcard pattern; repeat for multiple patterns.
+    #[arg(long = "exclude", value_name = "GLOB", action = clap::ArgAction::Append)]
+    pub exclude: Vec<String>,
+    /// Report test progress to standard error; valid for `test` only.
+    #[arg(long)]
+    pub progress: bool,
     /// Emit one JSON object/array on standard output instead of human text.
     #[arg(long)]
     pub json: bool,

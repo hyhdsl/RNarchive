@@ -13,10 +13,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rnarchive::archive::zip::{
-    ZipArchive, ZipNameEncoding, ZipReadOptions, extract_zip_file, extract_zip_file_with_options,
+    ZipArchive, ZipNameEncoding, ZipReadOptions, extract_zip_file,
+    extract_zip_file_with_extract_options, extract_zip_file_with_options,
     extract_zip_file_with_options_and_password,
 };
-use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits};
+use rnarchive::{
+    CancelToken, EntryKind, ErrorCode, ExtractOptions, Limits, PasswordContext, PasswordProvider,
+    PasswordPurpose,
+};
 use rnarchive_io::TargetDir;
 use rnarchive_kernels::crc32;
 
@@ -737,4 +741,46 @@ fn winzip_aes_fixture_extraction_round_trip() {
     .unwrap_err();
     assert_eq!(error.code(), ErrorCode::BadPassword);
     assert!(!wrong_out.join("plain.bin").exists());
+}
+
+#[test]
+/// PasswordProvider supplies the missing password when extraction opens an
+/// encrypted ZIP; an unencrypted archive does not invoke it.
+fn password_provider_supplies_encrypted_zip_password() {
+    struct Provider {
+        calls: u64,
+    }
+
+    impl PasswordProvider for Provider {
+        fn provide(&mut self, context: &PasswordContext<'_>) -> Result<String, rnarchive::RnError> {
+            assert_eq!(context.purpose, PasswordPurpose::Read);
+            self.calls += 1;
+            Ok("secret".to_owned())
+        }
+    }
+
+    let temp = TempDir::new();
+    let archive_path = temp.path().join("aes.zip");
+    fs::write(&archive_path, AES_256_AE2).expect("write fixture");
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create output");
+    let mut provider = Provider { calls: 0 };
+    let mut options = ExtractOptions::new();
+    options.password_provider = Some(&mut provider);
+    let summary = extract_zip_file_with_extract_options(
+        &archive_path,
+        &out,
+        &ZipReadOptions::default(),
+        "",
+        &mut options,
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract with provider");
+    assert_eq!(summary.files, 1);
+    assert_eq!(provider.calls, 1);
+    assert_eq!(
+        fs::read(out.join("plain.bin")).expect("read extracted"),
+        "Hello WinZip AES ".repeat(100).as_bytes()
+    );
 }

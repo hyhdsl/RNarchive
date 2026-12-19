@@ -21,21 +21,23 @@ use rnarchive::archive::sevenz::{
     create_sevenz_file_with_password, create_sevenz_volumes_with_password,
     extract_sevenz_file_with_extract_options, extract_sevenz_volumes_with_extract_options,
     info_sevenz_volumes_with_password, list_sevenz_volumes_with_password,
-    test_sevenz_volumes_with_password,
+    test_sevenz_file_with_test_options, test_sevenz_volumes_with_test_options,
 };
 use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarStreamFormat, create_tar_file,
-    extract_tar_file_with_options, list_tar_file, test_tar_file,
+    extract_tar_file_with_options, list_tar_file, test_tar_file_with_options,
 };
 use rnarchive::archive::zip::{
     ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_password,
     create_zip_volumes_with_password, extract_zip_file_with_extract_options,
     extract_zip_volumes_with_extract_options, info_zip_volumes_with_options_and_password,
-    list_zip_volumes_with_options_and_password, test_zip_volumes_with_options_and_password,
+    list_zip_volumes_with_options_and_password, test_zip_file_with_test_options,
+    test_zip_volumes_with_test_options,
 };
 use rnarchive::{
     CancelToken, ConflictContext, ConflictDecision, ConflictPolicy, ConflictResolver, EntryKind,
     ErrorCode, ExtractOptions, Limits, ProgressEvent, ProgressSink, RnError, Selection,
+    TestOptions,
 };
 
 use crate::cli::{Command, ConflictArg, CreateArgs, ExtractArgs, Format, ReadArgs};
@@ -389,7 +391,17 @@ impl ConflictResolver for AskConflictResolver {
 /// It writes one line per selected entry to standard error. The sink is
 /// deliberately human-readable only; the future structured/JSON surface will
 /// use the library event types instead of parsing these lines.
-struct CliProgress;
+struct CliProgress {
+    /// Operation label printed before progress lines.
+    prefix: &'static str,
+}
+
+impl CliProgress {
+    /// Creates a progress sink for one operation label.
+    fn new(prefix: &'static str) -> Self {
+        Self { prefix }
+    }
+}
 
 impl ProgressSink for CliProgress {
     fn report(&mut self, event: &ProgressEvent) {
@@ -399,7 +411,8 @@ impl ProgressSink for CliProgress {
                 total_bytes,
                 ..
             } => eprintln!(
-                "extract: started (entries={}, bytes={})",
+                "{}: started (entries={}, bytes={})",
+                self.prefix,
                 total_entries
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "?".to_owned()),
@@ -409,7 +422,8 @@ impl ProgressSink for CliProgress {
             ),
             ProgressEvent::EntryStarted { index, path, kind } => {
                 eprintln!(
-                    "extract: [{index}] {} {}",
+                    "{}: [{index}] {} {}",
+                    self.prefix,
                     entry_kind_label(*kind),
                     display_progress_path(path)
                 );
@@ -418,12 +432,13 @@ impl ProgressSink for CliProgress {
                 index, bytes, path, ..
             } => {
                 eprintln!(
-                    "extract: [{index}] finished {bytes} bytes ({})",
+                    "{}: [{index}] finished {bytes} bytes ({})",
+                    self.prefix,
                     display_progress_path(path)
                 );
             }
             ProgressEvent::Finished { entries } => {
-                eprintln!("extract: finished ({entries} entries)");
+                eprintln!("{}: finished ({entries} entries)", self.prefix);
             }
         }
     }
@@ -499,7 +514,7 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     };
     let selection = Selection::from_patterns(&args.include, &args.exclude)?;
     let mut ask_resolver = AskConflictResolver;
-    let mut progress = CliProgress;
+    let mut progress = CliProgress::new("extract");
     let mut extract_options = ExtractOptions::new();
     extract_options.selection = selection;
     extract_options.conflict = conflict;
@@ -609,6 +624,12 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
 /// `display_name` before printing.
 fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
+    if args.progress {
+        return Err(RnError::usage(
+            "--progress is supported by extract, test and create, not list",
+        ));
+    }
+    let selection = Selection::from_patterns(&args.include, &args.exclude)?;
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
@@ -640,6 +661,7 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             };
             entries
                 .iter()
+                .filter(|entry| selection.matches(entry.safe_path().as_path()))
                 .map(|entry| ListRow {
                     size: entry.uncompressed_size(),
                     modified: entry.modified().map(|time| time.to_string()),
@@ -666,6 +688,7 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             };
             entries
                 .iter()
+                .filter(|entry| selection.matches(entry.safe_path().as_path()))
                 .map(|entry| ListRow {
                     size: entry.size(),
                     modified: entry.modified().map(|time| time.to_string()),
@@ -681,6 +704,7 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let entries = list_tar_file(&args.archive, stream_format, cancel, &limits)?;
             entries
                 .into_iter()
+                .filter(|entry| selection.matches(entry.safe_path().as_path()))
                 .map(|entry| ListRow {
                     size: entry.size(),
                     modified: entry.modified().map(|time| time.to_string()),
@@ -741,6 +765,11 @@ fn print_list_json(rows: &[ListRow]) {
 /// stable enough for tests but is not a JSON/machine-readable API.
 fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
+    if args.progress || !args.include.is_empty() || !args.exclude.is_empty() {
+        return Err(RnError::usage(
+            "--include/--exclude/--progress are not valid for info",
+        ));
+    }
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
@@ -865,17 +894,25 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
+    let selection = Selection::from_patterns(&args.include, &args.exclude)?;
+    let mut progress = CliProgress::new("test");
+    let mut test_options = TestOptions::new();
+    test_options.selection = selection;
+    if args.progress {
+        test_options.progress = Some(&mut progress);
+    }
     let (files, bytes, note) = match format {
         ReadFormat::Zip => {
+            let options = ZipReadOptions {
+                name_encoding: args.zip_name_encoding,
+            };
             let summary = if is_volume_path(&args.archive) {
-                let options = ZipReadOptions {
-                    name_encoding: args.zip_name_encoding,
-                };
                 run_with_optional_password(args.password_file.as_deref(), |password| {
-                    test_zip_volumes_with_options_and_password(
+                    test_zip_volumes_with_test_options(
                         &args.archive,
                         &options,
                         password,
+                        &mut test_options,
                         cancel,
                         &limits,
                     )
@@ -887,9 +924,14 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     args.password_file.as_deref(),
                     true,
                 )?;
-                let mut archive =
-                    open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?;
-                archive.test(cancel)?
+                test_zip_file_with_test_options(
+                    &args.archive,
+                    &options,
+                    &password,
+                    &mut test_options,
+                    cancel,
+                    &limits,
+                )?
             };
             (summary.files, summary.bytes, "zip crc/size verified")
         }
@@ -897,7 +939,13 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let summary = if is_volume_path(&args.archive) {
                 run_with_optional_password(args.password_file.as_deref(), |password| {
                     let password = Password::from(password);
-                    test_sevenz_volumes_with_password(&args.archive, &password, cancel, &limits)
+                    test_sevenz_volumes_with_test_options(
+                        &args.archive,
+                        &password,
+                        &mut test_options,
+                        cancel,
+                        &limits,
+                    )
                 })?
             } else {
                 let password = resolve_sevenz_read_password(
@@ -905,8 +953,14 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     args.password_file.as_deref(),
                     true,
                 )?;
-                let mut archive = open_sevenz_with_password(&args.archive, &password)?;
-                archive.test(cancel)?
+                let password = Password::from(password.as_str());
+                test_sevenz_file_with_test_options(
+                    &args.archive,
+                    &password,
+                    &mut test_options,
+                    cancel,
+                    &limits,
+                )?
             };
             (summary.files, summary.bytes, "7z crc/size verified")
         }
@@ -914,7 +968,13 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
-            let summary = test_tar_file(&args.archive, stream_format, cancel, &limits)?;
+            let summary = test_tar_file_with_options(
+                &args.archive,
+                stream_format,
+                &mut test_options,
+                cancel,
+                &limits,
+            )?;
             let note = match format {
                 ReadFormat::Tar => "tar has no per-file checksum",
                 ReadFormat::TarGz => "gzip CRC verified; tar has no per-file checksum",

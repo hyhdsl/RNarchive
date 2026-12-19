@@ -65,7 +65,7 @@ use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pendi
 use crate::archive::zip_aes::{
     AES_EXTRA_ID, METHOD_AES, STRENGTH_256, ZipAesDecryptReader, ZipAesEncryptWriter, ZipAesInfo,
 };
-use crate::operation::ExtractOptions;
+use crate::operation::{ExtractOptions, PasswordContext, PasswordPurpose, TestOptions};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 // Record signatures (little-endian four-byte values at the start of each record).
@@ -1068,6 +1068,20 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// The archive reader is left at an unspecified position; `extract` seeks
     /// to each entry explicitly, so a test can be followed by extraction.
     pub fn test(&mut self, cancel: &CancelToken) -> Result<TestSummary, RnError> {
+        let mut options = TestOptions::new();
+        self.test_with_options(&mut options, cancel)
+    }
+
+    /// Verifies selected entries, optionally reporting progress.
+    ///
+    /// Unselected entries are skipped without decoding in this seek-based ZIP
+    /// reader; selecting no entries verifies nothing. The destination is never
+    /// touched and a password is only needed for selected encrypted entries.
+    pub fn test_with_options(
+        &mut self,
+        options: &mut TestOptions<'_>,
+        cancel: &CancelToken,
+    ) -> Result<TestSummary, RnError> {
         let Self {
             reader,
             entries,
@@ -1076,9 +1090,24 @@ impl<R: Read + Seek> ZipArchive<R> {
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
+        let mut processed = 0_u64;
+        let selected: Vec<&ZipEntry> = entries
+            .iter()
+            .filter(|entry| options.selection.matches(entry.path.as_path()))
+            .collect();
+        let total_entries = u64::try_from(selected.len()).ok();
+        let total_bytes = selected
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .try_fold(0_u64, |total, entry| {
+                total.checked_add(entry.uncompressed_size)
+            });
+        options.emit_started(total_entries, total_bytes);
         let mut sink = io::sink();
-        for entry in entries.iter() {
+        for entry in selected {
             cancel.check()?;
+            let index = processed;
+            options.emit_entry_started(index, entry.path.as_path(), entry.kind);
             if entry.kind == EntryKind::File {
                 copy_entry(reader, entry, &mut sink, cancel, password)?;
                 files += 1;
@@ -1086,7 +1115,21 @@ impl<R: Read + Seek> ZipArchive<R> {
                     .checked_add(entry.uncompressed_size)
                     .ok_or_else(|| limit_error("verified byte count overflows"))?;
             }
+            options.emit_entry_finished(
+                index,
+                entry.path.as_path(),
+                entry.kind,
+                if entry.kind == EntryKind::File {
+                    entry.uncompressed_size
+                } else {
+                    0
+                },
+            );
+            processed = processed
+                .checked_add(1)
+                .ok_or_else(|| limit_error("ZIP verified entry count overflows"))?;
         }
+        options.emit_finished(processed);
         Ok(TestSummary { files, bytes })
     }
 
@@ -1763,16 +1806,39 @@ pub fn extract_zip_file_with_extract_options(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<ExtractSummary, RnError> {
+    let mut effective_password = password.to_owned();
+    let mut archive =
+        open_zip_file_with_password(archive_path, read_options, &effective_password, limits)?;
+    let mut password_provider = extract_options.password_provider.take();
+    if effective_password.is_empty()
+        && archive.requires_password_for_content()
+        && let Some(provider) = password_provider.as_mut()
+    {
+        effective_password = provider.provide(&PasswordContext {
+            path: archive_path,
+            purpose: PasswordPurpose::Read,
+        })?;
+        archive =
+            open_zip_file_with_password(archive_path, read_options, &effective_password, limits)?;
+    }
+    let target = TargetDir::open(destination)?;
+    archive.extract_with_options(&target, extract_options, cancel)
+}
+
+/// Opens one ZIP file with an explicit UTF-8 password and contextual errors.
+fn open_zip_file_with_password(
+    archive_path: &Path,
+    read_options: &ZipReadOptions,
+    password: &str,
+    limits: &Limits,
+) -> Result<ZipArchive<File>, RnError> {
     let file = File::open(archive_path).map_err(|error| {
         io_failure(
             &format!("failed to open archive '{}'", archive_path.display()),
             error,
         )
     })?;
-    let mut archive =
-        ZipArchive::open_with_options_and_password(file, read_options, password, limits)?;
-    let target = TargetDir::open(destination)?;
-    archive.extract_with_options(&target, extract_options, cancel)
+    ZipArchive::open_with_options_and_password(file, read_options, password, limits)
 }
 
 /// Opens a `.zip.001` multi-volume stream with optional name-encoding options.
@@ -1820,6 +1886,58 @@ pub fn test_zip_volumes_with_options_and_password(
     archive.test(cancel)
 }
 
+/// Tests a ZIP file with selection/progress/password-provider options.
+pub fn test_zip_file_with_test_options(
+    archive_path: &Path,
+    read_options: &ZipReadOptions,
+    password: &str,
+    test_options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TestSummary, RnError> {
+    let mut effective_password = password.to_owned();
+    let mut archive =
+        open_zip_file_with_password(archive_path, read_options, &effective_password, limits)?;
+    let mut password_provider = test_options.password_provider.take();
+    if effective_password.is_empty()
+        && archive.requires_password_for_content()
+        && let Some(provider) = password_provider.as_mut()
+    {
+        effective_password = provider.provide(&PasswordContext {
+            path: archive_path,
+            purpose: PasswordPurpose::Read,
+        })?;
+        archive =
+            open_zip_file_with_password(archive_path, read_options, &effective_password, limits)?;
+    }
+    archive.test_with_options(test_options, cancel)
+}
+
+/// Tests a `.zip.001` multi-volume set with test options.
+pub fn test_zip_volumes_with_test_options(
+    first: &Path,
+    read_options: &ZipReadOptions,
+    password: &str,
+    test_options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TestSummary, RnError> {
+    let mut effective_password = password.to_owned();
+    let mut archive = open_zip_volume_archive(first, read_options, &effective_password, limits)?;
+    let mut password_provider = test_options.password_provider.take();
+    if effective_password.is_empty()
+        && archive.requires_password_for_content()
+        && let Some(provider) = password_provider.as_mut()
+    {
+        effective_password = provider.provide(&PasswordContext {
+            path: first,
+            purpose: PasswordPurpose::Read,
+        })?;
+        archive = open_zip_volume_archive(first, read_options, &effective_password, limits)?;
+    }
+    archive.test_with_options(test_options, cancel)
+}
+
 /// Extracts a `.zip.001` multi-volume set into an existing directory.
 pub fn extract_zip_volumes_with_options_and_password(
     first: &Path,
@@ -1845,7 +1963,19 @@ pub fn extract_zip_volumes_with_extract_options(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<ExtractSummary, RnError> {
-    let mut archive = open_zip_volume_archive(first, read_options, password, limits)?;
+    let mut effective_password = password.to_owned();
+    let mut archive = open_zip_volume_archive(first, read_options, &effective_password, limits)?;
+    let mut password_provider = extract_options.password_provider.take();
+    if effective_password.is_empty()
+        && archive.requires_password_for_content()
+        && let Some(provider) = password_provider.as_mut()
+    {
+        effective_password = provider.provide(&PasswordContext {
+            path: first,
+            purpose: PasswordPurpose::Read,
+        })?;
+        archive = open_zip_volume_archive(first, read_options, &effective_password, limits)?;
+    }
     let target = TargetDir::open(destination)?;
     archive.extract_with_options(&target, extract_options, cancel)
 }

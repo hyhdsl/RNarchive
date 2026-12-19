@@ -44,7 +44,8 @@ pub use error::{ErrorCode, RnError};
 pub use limit::Limits;
 pub use operation::{
     ConflictContext, ConflictDecision, ConflictPolicy, ConflictResolver, ExtractOptions,
-    ResolvedDestination, Selection,
+    PasswordContext, PasswordProvider, PasswordPurpose, ResolvedDestination, Selection,
+    TestOptions,
 };
 pub use progress::{NoProgress, Operation, ProgressEvent, ProgressSink};
 

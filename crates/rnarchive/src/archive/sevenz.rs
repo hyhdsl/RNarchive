@@ -43,7 +43,9 @@ pub use sevenz_rust2::Password;
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
 use crate::archive::tar::TarTime;
 use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pending_archive};
-use crate::operation::ExtractOptions;
+use crate::operation::{
+    ExtractOptions, PasswordContext, PasswordProvider, PasswordPurpose, TestOptions,
+};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 /// Fixed dictionary size for 7z LZMA2 creation (profile default).
@@ -404,6 +406,20 @@ impl<R: Read + Seek> SevenZArchive<R> {
 
     /// Decodes every entry without writing files, checking CRCs and limits.
     pub fn test(&mut self, cancel: &CancelToken) -> Result<SevenZTestSummary, RnError> {
+        let mut options = TestOptions::new();
+        self.test_with_options(&mut options, cancel)
+    }
+
+    /// Decodes selected entries and checks their declared CRCs, with progress.
+    ///
+    /// 7z solid folders require draining unselected entries too; they are
+    /// decoded to `io::sink()` and counted only when selected. A skipped
+    /// entry is never exposed as verified bytes.
+    pub fn test_with_options(
+        &mut self,
+        options: &mut TestOptions<'_>,
+        cancel: &CancelToken,
+    ) -> Result<SevenZTestSummary, RnError> {
         let Self {
             reader,
             entries,
@@ -414,14 +430,41 @@ impl<R: Read + Seek> SevenZArchive<R> {
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
+        let mut processed = 0_u64;
         let mut failure: Option<RnError> = None;
+        let selected: Vec<&SevenZEntry> = entries
+            .iter()
+            .filter(|entry| options.selection.matches(entry.path.as_path()))
+            .collect();
+        let total_entries = u64::try_from(selected.len()).ok();
+        let total_bytes = selected
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .try_fold(0_u64, |total, entry| total.checked_add(entry.size));
+        options.emit_started(total_entries, total_bytes);
         let result = reader.for_each_entries(|archive_entry, entry_reader| {
             let Some(&index) = by_name.get(&archive_entry.name) else {
                 failure = Some(internal_error("7z entry is missing from validated index"));
                 return Err(callback_abort());
             };
             let entry = &entries[index];
+            if !options.selection.matches(entry.path.as_path()) {
+                let mut sink = io::sink();
+                if let Err(error) = drain_entry(entry_reader, entry.size, &mut sink, cancel)
+                    .map_err(|error| {
+                        map_encrypted_decode_error(error, *encrypted_content, *password_present)
+                    })
+                {
+                    failure = Some(incomplete_extraction(error, files));
+                    return Err(callback_abort());
+                }
+                return Ok(true);
+            }
+            let event_index = processed;
+            options.emit_entry_started(event_index, entry.path.as_path(), entry.kind);
             if entry.kind == EntryKind::Directory {
+                options.emit_entry_finished(event_index, entry.path.as_path(), entry.kind, 0);
+                processed = processed.saturating_add(1);
                 return Ok(true);
             }
             let mut sink = io::sink();
@@ -431,6 +474,13 @@ impl<R: Read + Seek> SevenZArchive<R> {
                 Ok(written) => {
                     files = files.saturating_add(1);
                     bytes = bytes.saturating_add(written);
+                    options.emit_entry_finished(
+                        event_index,
+                        entry.path.as_path(),
+                        entry.kind,
+                        written,
+                    );
+                    processed = processed.saturating_add(1);
                     Ok(true)
                 }
                 Err(error) => {
@@ -445,6 +495,7 @@ impl<R: Read + Seek> SevenZArchive<R> {
         result.map_err(map_sevenz_error).map_err(|error| {
             map_encrypted_decode_error(error, *encrypted_content, *password_present)
         })?;
+        options.emit_finished(processed);
         Ok(SevenZTestSummary { files, bytes })
     }
 
@@ -1378,6 +1429,32 @@ pub fn test_sevenz_file_with_password(
     archive.test(cancel)
 }
 
+/// Tests a 7z file with selection/progress/password-provider options.
+pub fn test_sevenz_file_with_test_options(
+    path: &Path,
+    password: &Password,
+    test_options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZTestSummary, RnError> {
+    let provider = test_options.password_provider.take();
+    let mut archive = open_sevenz_with_provider(path, password, provider, limits)?;
+    archive.test_with_options(test_options, cancel)
+}
+
+/// Tests a `.7z.001` multi-volume set with test options.
+pub fn test_sevenz_volumes_with_test_options(
+    first: &Path,
+    password: &Password,
+    test_options: &mut TestOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZTestSummary, RnError> {
+    let provider = test_options.password_provider.take();
+    let mut archive = open_sevenz_volume_with_provider(first, password, provider, limits)?;
+    archive.test_with_options(test_options, cancel)
+}
+
 /// Extracts a 7z file into an existing confined directory.
 pub fn extract_sevenz_file(
     archive_path: &Path,
@@ -1424,10 +1501,62 @@ pub fn extract_sevenz_file_with_extract_options(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZExtractSummary, RnError> {
-    let mut archive =
-        SevenZArchive::open_with_password(open_archive_file(archive_path)?, password, limits)?;
+    let provider = extract_options.password_provider.take();
+    let mut archive = open_sevenz_with_provider(archive_path, password, provider, limits)?;
     let target = TargetDir::open(destination)?;
     archive.extract_with_options(&target, extract_options, cancel)
+}
+
+/// Opens a 7z file, consulting the extraction options' password provider only
+/// when the archive actually needs a password.
+fn open_sevenz_with_provider(
+    archive_path: &Path,
+    password: &Password,
+    mut provider: Option<&mut dyn PasswordProvider>,
+    limits: &Limits,
+) -> Result<SevenZArchive<File>, RnError> {
+    let mut archive =
+        match SevenZArchive::open_with_password(open_archive_file(archive_path)?, password, limits)
+        {
+            Ok(archive) => archive,
+            Err(error)
+                if password.is_empty()
+                    && matches!(
+                        error.code(),
+                        ErrorCode::PasswordRequired | ErrorCode::BadPassword
+                    ) =>
+            {
+                let Some(provider) = provider.as_deref_mut() else {
+                    return Err(error);
+                };
+                let provided = provider.provide(&PasswordContext {
+                    path: archive_path,
+                    purpose: PasswordPurpose::Read,
+                })?;
+                let provided = Password::from(provided.as_str());
+                return SevenZArchive::open_with_password(
+                    open_archive_file(archive_path)?,
+                    &provided,
+                    limits,
+                );
+            }
+            Err(error) => return Err(error),
+        };
+    if password.is_empty()
+        && archive.requires_password_for_content()
+        && let Some(provider) = provider.as_mut()
+    {
+        let provided = provider.provide(&PasswordContext {
+            path: archive_path,
+            purpose: PasswordPurpose::Read,
+        })?;
+        archive = SevenZArchive::open_with_password(
+            open_archive_file(archive_path)?,
+            &Password::from(provided.as_str()),
+            limits,
+        )?;
+    }
+    Ok(archive)
 }
 
 /// Extracts a `.7z.001` multi-volume set with explicit controls.
@@ -1439,9 +1568,52 @@ pub fn extract_sevenz_volumes_with_extract_options(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZExtractSummary, RnError> {
-    let mut archive = open_sevenz_volume_archive(first, password, limits)?;
+    let provider = extract_options.password_provider.take();
+    let mut archive = open_sevenz_volume_with_provider(first, password, provider, limits)?;
     let target = TargetDir::open(destination)?;
     archive.extract_with_options(&target, extract_options, cancel)
+}
+
+/// Opens a 7z volume set, consulting the extraction options' password provider
+/// only when the archive actually needs a password.
+fn open_sevenz_volume_with_provider(
+    first: &Path,
+    password: &Password,
+    mut provider: Option<&mut dyn PasswordProvider>,
+    limits: &Limits,
+) -> Result<SevenZArchive<MultiVolumeReader>, RnError> {
+    let mut archive = match open_sevenz_volume_archive(first, password, limits) {
+        Ok(archive) => archive,
+        Err(error)
+            if password.is_empty()
+                && matches!(
+                    error.code(),
+                    ErrorCode::PasswordRequired | ErrorCode::BadPassword
+                ) =>
+        {
+            let Some(provider) = provider.as_deref_mut() else {
+                return Err(error);
+            };
+            let provided = provider.provide(&PasswordContext {
+                path: first,
+                purpose: PasswordPurpose::Read,
+            })?;
+            let provided = Password::from(provided.as_str());
+            return open_sevenz_volume_archive(first, &provided, limits);
+        }
+        Err(error) => return Err(error),
+    };
+    if password.is_empty()
+        && archive.requires_password_for_content()
+        && let Some(provider) = provider.as_mut()
+    {
+        let provided = provider.provide(&PasswordContext {
+            path: first,
+            purpose: PasswordPurpose::Read,
+        })?;
+        archive = open_sevenz_volume_archive(first, &Password::from(provided.as_str()), limits)?;
+    }
+    Ok(archive)
 }
 
 /// Opens an archive file with an `io-error` context on failure.
