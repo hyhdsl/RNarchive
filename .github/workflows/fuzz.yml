@@ -1,0 +1,39 @@
+name: Fuzz
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz-xz:
+    name: fuzz (xz smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install pinned NASM 3.02
+        run: |
+          curl -fsSL "https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz" -o /tmp/nasm.tar.xz
+          echo "87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  /tmp/nasm.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/nasm.tar.xz -C /tmp
+          cd /tmp/nasm-3.02
+          ./configure --prefix="$RUNNER_TEMP/nasm-3.02" >/dev/null
+          make -j"$(nproc)" >/dev/null
+          make install >/dev/null
+          echo "$RUNNER_TEMP/nasm-3.02/bin" >> "$GITHUB_PATH"
+
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Run xz fuzz smoke
+        run: |
+          cargo +nightly fuzz run xz -- -max_total_time=30 -rss_limit_mb=2048
