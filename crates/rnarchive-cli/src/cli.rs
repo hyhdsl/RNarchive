@@ -217,6 +217,13 @@ pub struct ExtractArgs {
     /// Exclude entries matching a wildcard pattern; repeat for multiple patterns.
     #[arg(long = "exclude", value_name = "GLOB", action = clap::ArgAction::Append)]
     pub exclude: Vec<String>,
+    /// tar.xz decompression worker threads (1..=256); other formats reject it.
+    #[arg(
+        long = "threads",
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=256)
+    )]
+    pub threads: Option<u32>,
     /// Report extraction progress to standard error.
     #[arg(long)]
     pub progress: bool,
@@ -285,6 +292,13 @@ pub struct ReadArgs {
     /// Exclude entries matching a wildcard pattern; repeat for multiple patterns.
     #[arg(long = "exclude", value_name = "GLOB", action = clap::ArgAction::Append)]
     pub exclude: Vec<String>,
+    /// tar.xz decompression worker threads (1..=256); other formats reject it.
+    #[arg(
+        long = "threads",
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=256)
+    )]
+    pub threads: Option<u32>,
     /// Report test progress to standard error; valid for `test` only.
     #[arg(long)]
     pub progress: bool,

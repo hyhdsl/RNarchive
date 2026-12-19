@@ -733,9 +733,9 @@ struct XzSource<R: Read> {
 
 impl<R: Read> XzSource<R> {
     /// Creates an XZ multistream decoder with a memory cap and cancellation.
-    fn new(inner: R, limits: &Limits, cancel: &CancelToken) -> Self {
+    fn new(inner: R, limits: &Limits, cancel: &CancelToken, threads: u32) -> Self {
         Self {
-            inner: XzReader::new(inner, limits, true, cancel),
+            inner: XzReader::new(inner, limits, true, cancel).with_threads(threads),
         }
     }
 }
@@ -2459,13 +2459,24 @@ pub fn list_tar_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<Vec<TarEntry>, RnError> {
+    list_tar_file_with_threads(path, format, cancel, limits, 1)
+}
+
+/// Lists entries with an explicit tar.xz decompression worker count.
+pub fn list_tar_file_with_threads(
+    path: &Path,
+    format: TarStreamFormat,
+    cancel: &CancelToken,
+    limits: &Limits,
+    threads: u32,
+) -> Result<Vec<TarEntry>, RnError> {
     let file = open_archive_file(path)?;
     match format {
         TarStreamFormat::Tar => read_entries_from_source(PlainSource::new(file), cancel, limits),
         TarStreamFormat::Gzip => read_entries_from_source(GzipSource::new(file), cancel, limits),
         TarStreamFormat::Bzip2 => read_entries_from_source(Bzip2Source::new(file), cancel, limits),
         TarStreamFormat::Xz => {
-            read_entries_from_source(XzSource::new(file, limits, cancel), cancel, limits)
+            read_entries_from_source(XzSource::new(file, limits, cancel, threads), cancel, limits)
         }
     }
 }
@@ -2501,9 +2512,12 @@ pub fn test_tar_file_with_options(
         TarStreamFormat::Tar => test_from_source(PlainSource::new(file), options, cancel, limits),
         TarStreamFormat::Gzip => test_from_source(GzipSource::new(file), options, cancel, limits),
         TarStreamFormat::Bzip2 => test_from_source(Bzip2Source::new(file), options, cancel, limits),
-        TarStreamFormat::Xz => {
-            test_from_source(XzSource::new(file, limits, cancel), options, cancel, limits)
-        }
+        TarStreamFormat::Xz => test_from_source(
+            XzSource::new(file, limits, cancel, options.threads),
+            options,
+            cancel,
+            limits,
+        ),
     }
 }
 
@@ -2555,7 +2569,7 @@ pub fn extract_tar_file_with_options(
             extract_from_source(Bzip2Source::new(file), &target, options, cancel, limits)
         }
         TarStreamFormat::Xz => extract_from_source(
-            XzSource::new(file, limits, cancel),
+            XzSource::new(file, limits, cancel, options.threads),
             &target,
             options,
             cancel,
@@ -2601,7 +2615,7 @@ pub fn read_tar_bz2_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<T
 /// `unsupported-feature`.
 pub fn read_tar_xz_entries<R: Read>(reader: R, limits: &Limits) -> Result<Vec<TarEntry>, RnError> {
     read_entries_from_source(
-        XzSource::new(reader, limits, &CancelToken::new()),
+        XzSource::new(reader, limits, &CancelToken::new(), 1),
         &CancelToken::new(),
         limits,
     )
@@ -2683,7 +2697,7 @@ pub fn test_tar_xz_with_options<R: Read>(
     limits: &Limits,
 ) -> Result<TarTestSummary, RnError> {
     test_from_source(
-        XzSource::new(reader, limits, cancel),
+        XzSource::new(reader, limits, cancel, options.threads),
         options,
         cancel,
         limits,
@@ -2795,7 +2809,7 @@ pub fn extract_tar_xz_with_options<R: Read>(
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
     extract_from_source(
-        XzSource::new(reader, limits, cancel),
+        XzSource::new(reader, limits, cancel, options.threads),
         target,
         options,
         cancel,

@@ -25,7 +25,7 @@ use rnarchive::archive::sevenz::{
 };
 use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarStreamFormat, create_tar_file_with_control,
-    extract_tar_file_with_options, list_tar_file, test_tar_file_with_options,
+    extract_tar_file_with_options, list_tar_file_with_threads, test_tar_file_with_options,
 };
 use rnarchive::archive::zip::{
     ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_control,
@@ -616,6 +616,11 @@ pub(crate) fn json_escape(value: &str) -> String {
 fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
+    if args.threads.is_some() && format != ReadFormat::TarXz {
+        return Err(RnError::usage(
+            "--threads for read/extract is supported only for tar.xz",
+        ));
+    }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
@@ -639,6 +644,7 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let mut extract_options = ExtractOptions::new();
     extract_options.selection = selection;
     extract_options.conflict = conflict;
+    extract_options.threads = args.threads.unwrap_or(1);
     if conflict == ConflictPolicy::Ask {
         extract_options.conflict_resolver = Some(&mut ask_resolver);
     }
@@ -754,6 +760,11 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     }
     let selection = Selection::from_patterns(&args.include, &args.exclude)?;
     let format = detect_read_format(&args.archive)?;
+    if args.threads.is_some() && format != ReadFormat::TarXz {
+        return Err(RnError::usage(
+            "--threads for read/extract is supported only for tar.xz",
+        ));
+    }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
@@ -824,7 +835,13 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
-            let entries = list_tar_file(&args.archive, stream_format, cancel, &limits)?;
+            let entries = list_tar_file_with_threads(
+                &args.archive,
+                stream_format,
+                cancel,
+                &limits,
+                args.threads.unwrap_or(1),
+            )?;
             entries
                 .into_iter()
                 .filter(|entry| selection.matches(entry.safe_path().as_path()))
@@ -894,6 +911,11 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
         ));
     }
     let format = detect_read_format(&args.archive)?;
+    if args.threads.is_some() && format != ReadFormat::TarXz {
+        return Err(RnError::usage(
+            "--threads for read/extract is supported only for tar.xz",
+        ));
+    }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
@@ -970,7 +992,13 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
-            let entries = list_tar_file(&args.archive, stream_format, cancel, &limits)?;
+            let entries = list_tar_file_with_threads(
+                &args.archive,
+                stream_format,
+                cancel,
+                &limits,
+                args.threads.unwrap_or(1),
+            )?;
             let files = entries
                 .iter()
                 .filter(|entry| entry.kind() == EntryKind::File)
@@ -1021,6 +1049,11 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
 fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
+    if args.threads.is_some() && format != ReadFormat::TarXz {
+        return Err(RnError::usage(
+            "--threads for read/extract is supported only for tar.xz",
+        ));
+    }
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
@@ -1029,6 +1062,7 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let mut json_progress = JsonProgress::new("test");
     let mut test_options = TestOptions::new();
     test_options.selection = selection;
+    test_options.threads = args.threads.unwrap_or(1);
     if args.progress {
         test_options.progress = Some(&mut progress);
     } else if args.json_progress {

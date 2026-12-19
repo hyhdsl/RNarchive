@@ -8,10 +8,10 @@ as a backup tool.
 
 ```text
 rnarchive create [-t tar.xz] -o ../out.tar.xz [-l 0..9] [--threads N] [--reproducible] [--overwrite] <inputs...>
-rnarchive list    ../out.tar.xz
-rnarchive info    ../out.tar.xz
-rnarchive test    ../out.tar.xz
-rnarchive extract [-C <dir>] [--overwrite] ../out.tar.xz
+rnarchive list    [--threads N] ../out.tar.xz
+rnarchive info    [--threads N] ../out.tar.xz
+rnarchive test    [--threads N] ../out.tar.xz
+rnarchive extract [-C <dir>] [--threads N] [--overwrite] ../out.tar.xz
 ```
 
 The reader detects XZ by its `fd 37 7a 58 5a 00` magic. Creation uses
@@ -59,6 +59,10 @@ when the tar layer parses it.
   shared memory budget **before allocation**; an oversized dictionary fails
   with `limit-exceeded`. The default writer budget note above applies to
   compression; decompression only needs the per-block decoder memory.
+- `--threads N` on read/list/info/test/extract applies to tar.xz LZMA2
+  decompression and uses the parallel LZMA2 reader for multi-chunk streams.
+  Per-worker memory is counted against the shared memory budget. Non-tar.xz
+  read commands reject the option.
 - `test` validates XZ stream/check integrity and the tar structure/length. Raw
   tar has no per-entry checksum, so an individual tar file payload is not
   covered by a per-file checksum. The XZ check is not an authenticity

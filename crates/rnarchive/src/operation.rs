@@ -244,6 +244,8 @@ pub struct ExtractOptions<'a> {
     pub progress: Option<&'a mut dyn ProgressSink>,
     /// Optional callback used when a read operation first needs a password.
     pub password_provider: Option<&'a mut dyn PasswordProvider>,
+    /// Optional tar.xz decompression worker count (1..=256).
+    pub threads: u32,
 }
 
 impl<'a> ExtractOptions<'a> {
@@ -255,6 +257,7 @@ impl<'a> ExtractOptions<'a> {
             conflict_resolver: None,
             progress: None,
             password_provider: None,
+            threads: 1,
         }
     }
 
@@ -411,6 +414,8 @@ pub struct TestOptions<'a> {
     pub progress: Option<&'a mut dyn ProgressSink>,
     /// Optional callback used when a read operation first needs a password.
     pub password_provider: Option<&'a mut dyn PasswordProvider>,
+    /// Optional tar.xz decompression worker count (1..=256).
+    pub threads: u32,
 }
 
 impl<'a> TestOptions<'a> {
@@ -420,6 +425,7 @@ impl<'a> TestOptions<'a> {
             selection: Selection::all(),
             progress: None,
             password_provider: None,
+            threads: 1,
         }
     }
 

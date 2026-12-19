@@ -1037,6 +1037,30 @@ fn tuning_options_round_trip() {
         );
     }
 
+    let xz_path = temp.path().join("tuned-xz.tar.xz");
+    let xz_text = xz_path.to_string_lossy().into_owned();
+    let tested = run(&["test", "--threads", "2", &xz_text]);
+    assert!(
+        tested.status.success(),
+        "threaded test failed: {}",
+        text(&tested.stderr)
+    );
+    let listed = run(&["list", "--threads", "2", &xz_text]);
+    assert!(
+        listed.status.success(),
+        "threaded list failed: {}",
+        text(&listed.stderr)
+    );
+    let extract_dir = temp.path().join("extract");
+    fs::create_dir(&extract_dir).expect("create extract destination");
+    let extract_text = extract_dir.to_string_lossy().into_owned();
+    let extracted = run(&["extract", "--threads", "2", "-C", &extract_text, &xz_text]);
+    assert!(
+        extracted.status.success(),
+        "threaded extract failed: {}",
+        text(&extracted.stderr)
+    );
+
     let store = fs::read(temp.path().join("tuned-store.zip")).expect("read store ZIP");
     assert_eq!(
         u16::from_le_bytes([store[8], store[9]]),
