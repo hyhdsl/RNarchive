@@ -143,6 +143,19 @@ fn version_and_help_succeed_on_stdout() {
     for command in ["create", "extract", "list", "info", "test"] {
         assert!(help_text.contains(command), "help should mention {command}");
     }
+    assert!(
+        help_text.contains("x86-64"),
+        "help should advertise the current x86-64 target"
+    );
+    for command in ["extract", "list", "info", "test"] {
+        let sub_help = run(&[command, "--help"]);
+        assert!(sub_help.status.success());
+        assert!(
+            !text(&sub_help.stdout).contains("--unrar"),
+            "{command} help should hide the deferred --unrar placeholder"
+        );
+        assert!(sub_help.stderr.is_empty());
+    }
     assert!(help.stderr.is_empty());
 }
 
