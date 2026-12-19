@@ -5,8 +5,8 @@
 //! Read support covers ustar, the tested PAX metadata subset, GNU long names,
 //! regular files, directories, standard hard links and symbolic links (typeflag
 //! `2`, strict relative target). Write support uses a finite PAX profile and
-//! falls back to ustar whenever every field fits; it writes hard links but not
-//! symbolic-link source entries yet. Special entries, GNU sparse entries,
+//! falls back to ustar whenever every field fits; it writes hard links and
+//! symbolic-link source entries (strict relative targets). Special entries, GNU sparse entries,
 //! unknown metadata, non-zero trailing data and truncated streams are rejected.
 //!
 //! # Architecture
@@ -43,7 +43,7 @@
 //! `write_tar_stream` writes ustar headers for all fields that fit. It adds a
 //! PAX `x` record only for a path that cannot be split into ustar name/prefix,
 //! a size beyond octal ustar range, or a negative/out-of-range/sub-second
-//! mtime. It never writes GNU long-name records, symbolic links or sparse entries.
+//! mtime. It never writes GNU long-name records, special entries or sparse entries.
 //! Every entry is padded to 512 bytes and the archive ends with two zero
 //! blocks. `tar.gz`, `tar.bz2` and `tar.xz` wrap the same stream in their
 //! respective encoders (fixed-header gzip, bzip2 block encoder, XZ with LZMA2
@@ -2048,10 +2048,22 @@ fn write_tar_stream<W: Write>(
             name.push(b'/');
         }
         let hard_link_target = source.hard_link_target.as_deref();
+        let symbolic_link_target = source.symlink_target.as_deref();
         let hard_link = hard_link_target.is_some();
+        let symbolic_link = symbolic_link_target.is_some();
+        if hard_link && symbolic_link {
+            return Err(policy_error(
+                "tar source cannot be both a hard link and a symbolic link",
+            ));
+        }
+        let link_target = hard_link_target.or(symbolic_link_target);
         // A hard-link entry carries only metadata; the primary entry already
         // contributes the payload bytes. Tar requires size zero for type `1`.
-        let payload_size = if hard_link { 0 } else { source.size };
+        let payload_size = if hard_link || symbolic_link {
+            0
+        } else {
+            source.size
+        };
         // Reproducible mode uses the fixed profile timestamp. Default mode keeps
         // the source time to nanoseconds; a missing/invalid SystemTime falls
         // back to the Unix epoch rather than failing an otherwise valid file.
@@ -2069,9 +2081,7 @@ fn write_tar_stream<W: Write>(
             EntryKind::Directory => 0o755,
             EntryKind::File if source.executable => 0o755,
             EntryKind::File => 0o644,
-            EntryKind::Symlink => {
-                return Err(policy_error("tar creation does not support symbolic links"));
-            }
+            EntryKind::Symlink => 0o755,
         };
         // Decide which fields need PAX. Path PAX is the only option when the
         // raw name cannot fit ustar; make_pax_payload enforces UTF-8 for it.
@@ -2080,8 +2090,8 @@ fn write_tar_stream<W: Write>(
         let needs_size = payload_size > USTAR_OCTAL_MAX;
         // ustar has no prefix field for linkname; only a <=100-byte raw target
         // fits the header. Longer targets use PAX `linkpath`.
-        let ustar_link = hard_link_target.filter(|link| link.len() <= 100);
-        let needs_linkpath = hard_link_target.is_some() && ustar_link.is_none();
+        let ustar_link = link_target.filter(|link| link.len() <= 100);
+        let needs_linkpath = link_target.is_some() && ustar_link.is_none();
         let linkname_field = ustar_link.unwrap_or(&[]);
         let needs_mtime = time.seconds < 0
             || u64::try_from(time.seconds).is_ok_and(|value| value > USTAR_OCTAL_MAX)
@@ -2097,7 +2107,7 @@ fn write_tar_stream<W: Write>(
             needs_path,
             needs_size,
             needs_mtime,
-            hard_link_target.unwrap_or(&[]),
+            link_target.unwrap_or(&[]),
             needs_linkpath,
         )?;
         if let Some(payload) = &pax_payload {
@@ -2144,6 +2154,8 @@ fn write_tar_stream<W: Write>(
                         TYPE_DIRECTORY
                     } else if hard_link {
                         TYPE_HARD_LINK
+                    } else if symbolic_link {
+                        TYPE_SYMBOLIC_LINK
                     } else {
                         TYPE_REGULAR
                     },
@@ -2152,13 +2164,13 @@ fn write_tar_stream<W: Write>(
                 writer
                     .write_all(&header)
                     .map_err(|error| write_failure("failed to write tar header", error))?;
-                if !hard_link {
+                if !hard_link && !symbolic_link {
                     write_source_entry(writer, source, cancel)?;
                 }
                 entries = entries
                     .checked_add(1)
                     .ok_or_else(|| limit_error("tar entry count overflows"))?;
-                if source.kind == EntryKind::File && !hard_link {
+                if source.kind == EntryKind::File && !hard_link && !symbolic_link {
                     file_bytes = file_bytes
                         .checked_add(source.size)
                         .ok_or_else(|| limit_error("tar file byte count overflows"))?;
@@ -2181,6 +2193,8 @@ fn write_tar_stream<W: Write>(
                 TYPE_DIRECTORY
             } else if hard_link {
                 TYPE_HARD_LINK
+            } else if symbolic_link {
+                TYPE_SYMBOLIC_LINK
             } else {
                 TYPE_REGULAR
             },
@@ -2189,13 +2203,13 @@ fn write_tar_stream<W: Write>(
         writer
             .write_all(&header)
             .map_err(|error| write_failure("failed to write tar header", error))?;
-        if !hard_link {
+        if !hard_link && !symbolic_link {
             write_source_entry(writer, source, cancel)?;
         }
         entries = entries
             .checked_add(1)
             .ok_or_else(|| limit_error("tar entry count overflows"))?;
-        if source.kind == EntryKind::File && !hard_link {
+        if source.kind == EntryKind::File && !hard_link && !symbolic_link {
             file_bytes = file_bytes
                 .checked_add(source.size)
                 .ok_or_else(|| limit_error("tar file byte count overflows"))?;

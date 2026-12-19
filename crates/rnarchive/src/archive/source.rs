@@ -19,7 +19,9 @@
 //!   traversals independent of `read_dir` order. Inputs themselves are kept in
 //!   caller order.
 //! - Entries are collected with `symlink_metadata`; a symbolic link at any
-//!   visited path is rejected rather than followed. Special files are rejected.
+//!   visited path is never followed. ZIP/7z reject symlink inputs; tar accepts
+//!   them as Symlink entries only when their target is relative and has no
+//!   `..`/absolute component. Special files are rejected.
 //!   Regular files with more than one hard link are rejected for ZIP/7z on both
 //!   Unix (`nlink`) and Windows (`GetFileInformationByHandle` through the
 //!   `winx` compatibility dependency). Tar collection instead groups them by
@@ -94,7 +96,7 @@ impl SourceEntry {
 pub struct TarSourceEntry {
     /// Normalized archive path bytes without a trailing slash.
     pub(crate) stored_path: Vec<u8>,
-    /// Whether this is a regular file or a directory.
+    /// Whether this is a regular file, directory or symbolic link.
     pub(crate) kind: EntryKind,
     /// Host filesystem path used to reopen/read the source.
     pub(crate) fs_path: PathBuf,
@@ -109,6 +111,9 @@ pub struct TarSourceEntry {
     /// entry (or an ordinary non-hard-linked file). Only tar creation populates
     /// this; ZIP and 7z still reject hard-linked inputs.
     pub(crate) hard_link_target: Option<Vec<u8>>,
+    /// Relative symbolic-link target bytes, normalized without `.` segments.
+    /// Only tar creation populates this; it is absent for other entries.
+    pub(crate) symlink_target: Option<Vec<u8>>,
 }
 
 impl TarSourceEntry {
@@ -144,6 +149,8 @@ struct RawSourceEntry {
     /// `None` means the file is not hard-linked or the host offers no stable
     /// identity. We only need identities to group multiply linked tar inputs.
     hard_link_identity: Option<FileIdentity>,
+    /// Normalized relative symbolic-link target, only for Symlink entries.
+    symlink_target: Option<Vec<u8>>,
 }
 
 /// Stable host identity for grouping hard-linked regular files.
@@ -189,7 +196,7 @@ enum NamePolicy {
 /// for duplicate stored paths, `limit-exceeded` for resource limits, and
 /// `io-error` when reading filesystem metadata or directories fails.
 pub fn collect_sources(inputs: &[PathBuf], limits: &Limits) -> Result<Vec<SourceEntry>, RnError> {
-    let raw = collect_raw(inputs, limits, NamePolicy::ZipUtf8, false)?;
+    let raw = collect_raw(inputs, limits, NamePolicy::ZipUtf8, false, false)?;
     raw.into_iter()
         .map(|entry| {
             let stored_path = String::from_utf8(entry.stored_path).map_err(|_| {
@@ -214,16 +221,18 @@ pub fn collect_sources(inputs: &[PathBuf], limits: &Limits) -> Result<Vec<Source
 ///
 /// On Unix, raw filename bytes are retained. On Windows, names must be valid
 /// UTF-8. Control characters, NUL, and path separators inside components are
-/// rejected. Hidden files, empty directories, symbolic links, special files,
-/// duplicate paths, and output-path safety follow the same rules as
-/// [`collect_sources`]. Multiply linked regular files are accepted here: the
-/// first archive-order occurrence is the primary, later occurrences carry its
-/// stored path in `hard_link_target`.
+/// rejected. Hidden files, empty directories, special files, duplicate paths,
+/// and output-path safety follow the same rules as [`collect_sources`].
+/// Symbolic links are accepted as `Symlink` entries when their target is
+/// relative and contains no `..`/absolute component; their targets are
+/// normalized but never followed. Multiply linked regular files are accepted
+/// here: the first archive-order occurrence is the primary, later occurrences
+/// carry its stored path in `hard_link_target`.
 pub fn collect_tar_sources(
     inputs: &[PathBuf],
     limits: &Limits,
 ) -> Result<Vec<TarSourceEntry>, RnError> {
-    let raw = collect_raw(inputs, limits, NamePolicy::TarRaw, true)?;
+    let raw = collect_raw(inputs, limits, NamePolicy::TarRaw, true, true)?;
     // The first archive-order occurrence of a multiply linked inode/identity
     // becomes the primary regular file; later occurrences become tar hard-link
     // entries pointing at that stored path. A hard-linked file included alone
@@ -252,6 +261,7 @@ pub fn collect_tar_sources(
             modified: entry.modified,
             executable: entry.executable,
             hard_link_target,
+            symlink_target: entry.symlink_target,
         });
     }
     Ok(entries)
@@ -267,6 +277,7 @@ fn collect_raw(
     limits: &Limits,
     policy: NamePolicy,
     allow_hard_links: bool,
+    allow_symlinks: bool,
 ) -> Result<Vec<RawSourceEntry>, RnError> {
     let cwd = std::env::current_dir().map_err(|error| {
         RnError::new(
@@ -288,6 +299,7 @@ fn collect_raw(
             limits,
             policy,
             allow_hard_links,
+            allow_symlinks,
             &mut entries,
             &mut seen,
         )?;
@@ -295,12 +307,50 @@ fn collect_raw(
     Ok(entries)
 }
 
+/// Normalizes a host symbolic-link target for tar storage.
+///
+/// The target is intentionally restricted to a relative path with only normal
+/// components. Absolute roots, Windows prefixes, parent components and empty
+/// targets are rejected at collection time so a produced archive cannot carry
+/// a link that the strict extraction policy would refuse.
+fn normalize_symlink_target(target: &Path, policy: NamePolicy) -> Result<Vec<u8>, RnError> {
+    let mut normalized = Vec::new();
+    for component in target.components() {
+        match component {
+            Component::Normal(part) => {
+                let bytes = os_str_to_bytes(part, policy)?;
+                validate_component(&bytes, policy)?;
+                if !normalized.is_empty() {
+                    normalized.push(b'/');
+                }
+                normalized.extend_from_slice(&bytes);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RnError::new(
+                    ErrorCode::PolicyDenied,
+                    "symbolic-link targets must be relative and must not contain '..'",
+                ));
+            }
+        }
+    }
+    if normalized.is_empty() {
+        return Err(RnError::new(
+            ErrorCode::PolicyDenied,
+            "symbolic-link target must not be empty",
+        ));
+    }
+    Ok(normalized)
+}
+
 /// Ensures an output archive path is not inside an input directory and does
 /// not overwrite an input file.
 ///
 /// The output's parent directory must exist. The output file itself may or may
 /// not exist. Path comparisons use canonicalized input paths and the
-/// canonicalized output parent, with case folding on Windows.
+/// canonicalized output parent, with case folding on Windows. Symbolic-link
+/// inputs are compared by the link path itself, never by their target, so
+/// dangling links can be archived without being followed here.
 ///
 /// This prevents the output archive from being collected as one of its own
 /// inputs (a self-including archive that grows forever) and prevents an
@@ -338,16 +388,7 @@ pub fn validate_output_path(output: &Path, inputs: &[PathBuf]) -> Result<(), RnE
     let target_key = comparison_key(&target);
 
     for input in inputs {
-        let canonical_input = fs::canonicalize(input).map_err(|error| {
-            RnError::new(
-                ErrorCode::IoError,
-                format!(
-                    "failed to resolve input path '{}': {error}",
-                    input.display()
-                ),
-            )
-        })?;
-        let metadata = fs::metadata(&canonical_input).map_err(|error| {
+        let link_metadata = fs::symlink_metadata(input).map_err(|error| {
             RnError::new(
                 ErrorCode::IoError,
                 format!(
@@ -356,7 +397,39 @@ pub fn validate_output_path(output: &Path, inputs: &[PathBuf]) -> Result<(), RnE
                 ),
             )
         })?;
-        if metadata.is_dir() {
+        let canonical_input = if link_metadata.file_type().is_symlink() {
+            let input_parent = input
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let input_parent = fs::canonicalize(input_parent).map_err(|error| {
+                RnError::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "failed to resolve input parent path '{}': {error}",
+                        input.display()
+                    ),
+                )
+            })?;
+            let name = input.file_name().ok_or_else(|| {
+                RnError::new(
+                    ErrorCode::PolicyDenied,
+                    "input path must name a file, directory or symbolic link",
+                )
+            })?;
+            input_parent.join(name)
+        } else {
+            fs::canonicalize(input).map_err(|error| {
+                RnError::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "failed to resolve input path '{}': {error}",
+                        input.display()
+                    ),
+                )
+            })?
+        };
+        if link_metadata.is_dir() {
             let mut prefix = comparison_key(&canonical_input);
             if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
                 prefix.push(std::path::MAIN_SEPARATOR);
@@ -553,12 +626,14 @@ fn validate_component(bytes: &[u8], policy: NamePolicy) -> Result<(), RnError> {
 /// than followed. `read_dir` names are sorted by raw bytes for a deterministic
 /// archive regardless of filesystem enumeration order. Metadata is a snapshot
 /// for later writer revalidation.
+#[allow(clippy::too_many_arguments)]
 fn collect_path(
     fs_path: &Path,
     stored: Option<&[u8]>,
     limits: &Limits,
     policy: NamePolicy,
     allow_hard_links: bool,
+    allow_symlinks: bool,
     entries: &mut Vec<RawSourceEntry>,
     seen: &mut HashSet<Vec<u8>>,
 ) -> Result<(), RnError> {
@@ -570,10 +645,43 @@ fn collect_path(
     })?;
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
-        return Err(RnError::new(
-            ErrorCode::PolicyDenied,
-            "symbolic links are not accepted as archive inputs",
-        ));
+        if !allow_symlinks {
+            return Err(RnError::new(
+                ErrorCode::PolicyDenied,
+                "symbolic links are not accepted as archive inputs",
+            ));
+        }
+        let stored = stored.ok_or_else(|| {
+            RnError::new(
+                ErrorCode::PolicyDenied,
+                "input path must name a file, directory or symbolic link",
+            )
+        })?;
+        let target = fs::read_link(fs_path).map_err(|error| {
+            RnError::new(
+                ErrorCode::IoError,
+                format!(
+                    "failed to read symbolic-link target '{}': {error}",
+                    fs_path.display()
+                ),
+            )
+        })?;
+        let symlink_target = normalize_symlink_target(&target, policy)?;
+        return add_entry(
+            RawSourceEntry {
+                stored_path: stored.to_vec(),
+                kind: EntryKind::Symlink,
+                fs_path: fs_path.to_path_buf(),
+                size: 0,
+                modified: metadata.modified().ok(),
+                executable: false,
+                hard_link_identity: None,
+                symlink_target: Some(symlink_target),
+            },
+            limits,
+            entries,
+            seen,
+        );
     }
     if file_type.is_dir() {
         if let Some(stored) = stored {
@@ -586,6 +694,7 @@ fn collect_path(
                     modified: metadata.modified().ok(),
                     executable: false,
                     hard_link_identity: None,
+                    symlink_target: None,
                 },
                 limits,
                 entries,
@@ -632,6 +741,7 @@ fn collect_path(
                 limits,
                 policy,
                 allow_hard_links,
+                allow_symlinks,
                 entries,
                 seen,
             )?;
@@ -668,6 +778,7 @@ fn collect_path(
             modified,
             executable,
             hard_link_identity,
+            symlink_target: None,
         },
         limits,
         entries,

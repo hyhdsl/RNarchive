@@ -1772,6 +1772,65 @@ fn hard_linked_inputs_are_tar_preserved_and_zip7z_rejected() {
 }
 
 #[test]
+#[cfg(unix)]
+/// Tar accepts relative host symlinks and preserves typeflag 2; unsafe targets
+/// are rejected and ZIP/7z continue to reject symbolic-link inputs.
+fn tar_symlink_inputs_round_trip_and_unsafe_targets_fail() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    fs::create_dir_all(&work).expect("create work directory");
+    fs::write(work.join("a.txt"), b"symlink payload").expect("write source");
+    symlink("a.txt", work.join("link")).expect("create symlink");
+
+    let zip = run_in(&work, &["create", "-t", "zip", "-o", "../link.zip", "link"]);
+    assert_eq!(zip.status.code(), Some(1));
+    assert!(text(&zip.stderr).contains("[policy-denied]"));
+    assert!(!temp.path().join("link.zip").exists());
+
+    let created = run_in(
+        &work,
+        &["create", "-t", "tar", "-o", "../link.tar", "a.txt", "link"],
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let tar_path = temp.path().join("link.tar");
+    let tar_text = tar_path.to_string_lossy().into_owned();
+    let listed = run(&["list", &tar_text]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert!(text(&listed.stdout).contains("link -> a.txt"));
+
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create output directory");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run(&["extract", "-C", &out_text, &tar_text]);
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    assert!(
+        fs::symlink_metadata(out.join("link"))
+            .expect("symlink metadata")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(out.join("link")).expect("read link"),
+        PathBuf::from("a.txt")
+    );
+    assert_eq!(
+        fs::read(out.join("link")).expect("follow link"),
+        b"symlink payload"
+    );
+
+    symlink("../outside", work.join("escape")).expect("create escaping symlink");
+    let unsafe_created = run_in(
+        &work,
+        &["create", "-t", "tar", "-o", "../escape.tar", "escape"],
+    );
+    assert_eq!(unsafe_created.status.code(), Some(1));
+    assert!(text(&unsafe_created.stderr).contains("[policy-denied]"));
+    assert!(!temp.path().join("escape.tar").exists());
+}
+
+#[test]
 /// An executable/self-extracting prefix is rejected before ZIP or 7z parsing.
 fn self_extracting_prefix_is_rejected() {
     let temp = TempDir::new();
