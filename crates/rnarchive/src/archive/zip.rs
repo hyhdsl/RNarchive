@@ -4,10 +4,12 @@
 //!
 //! Supported: Store, raw Deflate, ZIP64, UTF-8 names, CP437 name fallback,
 //! explicit legacy-name encodings on read (ADR-0005), regular files,
-//! directories, per-entry CRC-32 verification, and WinZip AES AE-1/AE-2
-//! encryption (AES-128/192/256 read; AES-256 AE-2 creation).
+//! directories, Unix symbolic links (read/extract), per-entry CRC-32
+//! verification, and WinZip AES AE-1/AE-2 encryption (AES-128/192/256 read;
+//! AES-256 AE-2 creation).
 //! Unsupported: multi-disk archives, prefixed/SFX archives, Deflate64 and
-//! other methods, links and special entries, and ZipCrypto/strong encryption.
+//! other methods, special entries, ZIP symbolic-link creation, and
+//! ZipCrypto/strong encryption.
 //!
 //! # Reader trust model
 //!
@@ -56,7 +58,7 @@ use encoding_rs::{BIG5, EUC_KR, Encoding, GB18030, GBK, SHIFT_JIS, UTF_8, WINDOW
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use rnarchive_io::{PendingFile, SafePath, TargetDir};
+use rnarchive_io::{PendingFile, SafePath, SymlinkKind, TargetDir};
 use rnarchive_kernels::Crc32;
 
 use crate::archive::cp437;
@@ -478,7 +480,8 @@ pub struct ZipEntry {
     name_bytes: Vec<u8>,
     /// Host-validated normalized path used for extraction.
     path: SafePath,
-    /// File/directory classification (links/special types were rejected).
+    /// File, directory or symbolic-link classification. Special types were
+    /// rejected; a symbolic link's target is stored in the entry payload.
     kind: EntryKind,
     /// Whitelisted compression method (`STORE` or `DEFLATE`).
     method: u16,
@@ -514,7 +517,7 @@ impl ZipEntry {
         &self.path
     }
 
-    /// Returns whether this is a regular file or directory.
+    /// Returns whether this is a regular file, directory or symbolic link.
     pub const fn kind(&self) -> EntryKind {
         self.kind
     }
@@ -599,6 +602,9 @@ pub struct ZipArchive<R> {
     password: String,
     /// Whether `password` was non-empty.
     password_present: bool,
+    /// Resource limits captured at open time for lazy payload checks (notably
+    /// symbolic-link targets, which are stored as payload bytes).
+    limits: Limits,
 }
 
 impl<R> fmt::Debug for ZipArchive<R> {
@@ -610,6 +616,7 @@ impl<R> fmt::Debug for ZipArchive<R> {
             .field("zip64", &self.zip64)
             .field("comment_length", &self.comment_length)
             .field("password_present", &self.password_present)
+            .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
 }
@@ -792,6 +799,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                 comment_length,
                 password: password.to_owned(),
                 password_present: !password.is_empty(),
+                limits: *limits,
             });
         }
 
@@ -942,7 +950,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                 ));
             }
 
-            let (unix_mode, is_directory) =
+            let (unix_mode, kind) =
                 classify_attributes(version_made_by, external_attributes, name.ends_with('/'))?;
             // Directory names conventionally end in `/`. Strip only that
             // marker for path validation; preserve raw name for display.
@@ -963,7 +971,13 @@ impl<R: Read + Seek> ZipArchive<R> {
             limits.check_name_bytes(name_len_u64)?;
             limits.check_path(path_len, path.component_count())?;
             limits.check_entry_size(uncompressed_size)?;
-            if !is_directory {
+            if kind == EntryKind::Symlink {
+                if uncompressed_size == 0 {
+                    return Err(corrupt("ZIP symbolic-link entry has an empty target"));
+                }
+                limits.check_path(uncompressed_size, 1)?;
+            }
+            if kind == EntryKind::File {
                 total_uncompressed = total_uncompressed
                     .checked_add(uncompressed_size)
                     .ok_or_else(|| limit_error("total uncompressed size overflows"))?;
@@ -979,11 +993,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                 name,
                 name_bytes,
                 path,
-                kind: if is_directory {
-                    EntryKind::Directory
-                } else {
-                    EntryKind::File
-                },
+                kind,
                 method,
                 flags,
                 crc32: crc,
@@ -1018,6 +1028,7 @@ impl<R: Read + Seek> ZipArchive<R> {
             comment_length,
             password: password.to_owned(),
             password_present: !password.is_empty(),
+            limits: *limits,
         })
     }
 
@@ -1062,7 +1073,8 @@ impl<R: Read + Seek> ZipArchive<R> {
         }
     }
 
-    /// Verifies every regular file without writing extracted output.
+    /// Verifies every selected regular file and symbolic-link target without
+    /// writing extracted output.
     ///
     /// Each payload is fully decoded into `io::sink()` through the same
     /// size/CRC path used for extraction, checking cancellation between entries
@@ -1088,6 +1100,7 @@ impl<R: Read + Seek> ZipArchive<R> {
             reader,
             entries,
             password,
+            limits,
             ..
         } = self;
         let mut files = 0_u64;
@@ -1116,6 +1129,8 @@ impl<R: Read + Seek> ZipArchive<R> {
                 bytes = bytes
                     .checked_add(entry.uncompressed_size)
                     .ok_or_else(|| limit_error("verified byte count overflows"))?;
+            } else if entry.kind == EntryKind::Symlink {
+                read_symlink_target(reader, entry, limits, cancel, password)?;
             }
             options.emit_entry_finished(
                 index,
@@ -1174,6 +1189,7 @@ impl<R: Read + Seek> ZipArchive<R> {
             reader,
             entries,
             password,
+            limits,
             ..
         } = self;
         let mut files = 0_u64;
@@ -1191,6 +1207,10 @@ impl<R: Read + Seek> ZipArchive<R> {
             });
         options.emit_started(total_entries, total_bytes);
         let mut processed = 0_u64;
+        // Symlinks are deferred until regular files exist: Windows needs the
+        // target type to choose a file/directory reparse point. The reserved
+        // progress index is emitted when the link is actually materialized.
+        let mut pending_symlinks: Vec<(&ZipEntry, u64)> = Vec::new();
         for entry in selected {
             let result = (|| -> Result<(), RnError> {
                 cancel.check()?;
@@ -1225,7 +1245,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                         );
                     }
                     EntryKind::Symlink => {
-                        return Err(policy_error("symbolic-link ZIP entries are not supported"));
+                        pending_symlinks.push((entry, index));
                     }
                 }
                 Ok(())
@@ -1245,6 +1265,59 @@ impl<R: Read + Seek> ZipArchive<R> {
             processed = processed
                 .checked_add(1)
                 .ok_or_else(|| limit_error("ZIP processed entry count overflows"))?;
+        }
+        for (entry, index) in pending_symlinks {
+            let result = (|| -> Result<(), RnError> {
+                let Some(destination) =
+                    options.resolve_file_destination(target, &entry.path, EntryKind::Symlink)?
+                else {
+                    options.emit_entry_started(index, entry.path.as_path(), EntryKind::Symlink);
+                    options.emit_entry_finished(index, entry.path.as_path(), EntryKind::Symlink, 0);
+                    return Ok(());
+                };
+                let link_target = read_symlink_target(reader, entry, limits, cancel, password)?;
+                #[cfg(windows)]
+                let kind = {
+                    let parent = entry
+                        .path
+                        .as_path()
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""));
+                    let resolved = SafePath::parse(parent.join(link_target.as_path()))?;
+                    match target.destination_status(&resolved)? {
+                        rnarchive_io::DestinationStatus::File => SymlinkKind::File,
+                        rnarchive_io::DestinationStatus::Directory => SymlinkKind::Directory,
+                        _ => {
+                            return Err(policy_error(
+                                "Windows ZIP symbolic-link target type is unavailable or not a file/directory",
+                            ));
+                        }
+                    }
+                };
+                #[cfg(not(windows))]
+                let kind = SymlinkKind::File;
+                target.symlink(
+                    link_target.as_path(),
+                    &destination.path,
+                    destination.overwrite,
+                    kind,
+                )?;
+                options.emit_entry_started(index, entry.path.as_path(), EntryKind::Symlink);
+                options.emit_entry_finished(index, entry.path.as_path(), EntryKind::Symlink, 0);
+                Ok(())
+            })();
+            if let Err(error) = result {
+                if files == 0 {
+                    return Err(error);
+                }
+                return Err(RnError::new(
+                    error.code(),
+                    format!(
+                        "extraction incomplete after {files} committed files: {}",
+                        error.message()
+                    ),
+                ));
+            }
         }
         for entry in entries.iter() {
             if entry.kind != EntryKind::Directory
@@ -2630,27 +2703,33 @@ fn escape_display(name: &str) -> String {
 /// Classifies Unix attributes and directory hints from central-directory fields.
 ///
 /// Only a Unix host's high-16-bit mode is interpreted as a file type:
-/// symlinks and all non-regular/non-directory types are rejected, while a zero
-/// type means "type not recorded" and a regular/directory type is accepted. A
-/// directory is recognized by a trailing slash, Unix `S_IFDIR`, or the DOS
-/// directory bit 0x10. Returning `unix_mode` lets extraction preserve only
-/// executable bits; the stored mode itself is never blindly restored.
+/// symbolic links are classified as `EntryKind::Symlink` (the target is read
+/// from payload), other non-regular/non-directory types are rejected, and a
+/// zero type means "type not recorded". A directory is recognized by a
+/// trailing slash, Unix `S_IFDIR`, or the DOS directory bit 0x10; a symlink
+/// whose name/attributes also mark it as a directory is rejected. Returning
+/// `unix_mode` lets extraction preserve only executable bits for regular
+/// files; the stored mode itself is never blindly restored.
 fn classify_attributes(
     version_made_by: u16,
     external_attributes: u32,
     trailing_slash: bool,
-) -> Result<(Option<u32>, bool), RnError> {
+) -> Result<(Option<u32>, EntryKind), RnError> {
     let host = (version_made_by >> 8) as u8;
     let mut unix_mode = None;
     let mut unix_directory = false;
+    let mut unix_symlink = false;
     if host == UNIX_HOST {
         let mode = (external_attributes >> 16) & 0xFFFF;
         if mode != 0 {
             let file_type = mode & FILE_TYPE_MASK;
             if file_type == FILE_TYPE_SYMLINK {
-                return Err(policy_error("symbolic-link entries are not supported"));
+                unix_symlink = true;
             }
-            if file_type != 0 && file_type != FILE_TYPE_REGULAR && file_type != FILE_TYPE_DIRECTORY
+            if !unix_symlink
+                && file_type != 0
+                && file_type != FILE_TYPE_REGULAR
+                && file_type != FILE_TYPE_DIRECTORY
             {
                 return Err(policy_error("special-file entries are not supported"));
             }
@@ -2659,7 +2738,22 @@ fn classify_attributes(
         }
     }
     let is_directory = trailing_slash || unix_directory || (external_attributes & 0x10) != 0;
-    Ok((unix_mode, is_directory))
+    if unix_symlink {
+        if is_directory {
+            return Err(policy_error(
+                "symbolic-link ZIP entry name or attributes mark it as a directory",
+            ));
+        }
+        return Ok((unix_mode, EntryKind::Symlink));
+    }
+    Ok((
+        unix_mode,
+        if is_directory {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+    ))
 }
 
 /// ZIP64 values extracted from one extra-field block.
@@ -3202,6 +3296,41 @@ fn copy_entry<R: Read + Seek, W: Write>(
         ));
     }
     Ok(())
+}
+
+/// Decodes and validates a ZIP symbolic-link target.
+///
+/// Unix ZIPs store the target as the entry payload, not in a separate link
+/// field. The payload is decoded with the same size/CRC/encryption path as a
+/// regular file, then strictly validated as a relative path: UTF-8, no `..`,
+/// no absolute root, and bounded by `limits.max_path_bytes`. The target is
+/// never followed here; extraction passes it to `TargetDir::symlink`.
+fn read_symlink_target<R: Read + Seek>(
+    reader: &mut R,
+    entry: &ZipEntry,
+    limits: &Limits,
+    cancel: &CancelToken,
+    password: &str,
+) -> Result<SafePath, RnError> {
+    if entry.uncompressed_size == 0 {
+        return Err(corrupt("ZIP symbolic-link entry has an empty target"));
+    }
+    limits.check_path(entry.uncompressed_size, 1)?;
+    let size = usize::try_from(entry.uncompressed_size)
+        .map_err(|_| limit_error("ZIP symbolic-link target is too large for this platform"))?;
+    let mut bytes = Vec::with_capacity(size);
+    copy_entry(reader, entry, &mut bytes, cancel, password)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| policy_error("ZIP symbolic-link target must be valid UTF-8"))?;
+    if text.is_empty() {
+        return Err(corrupt("ZIP symbolic-link entry has an empty target"));
+    }
+    let target = SafePath::parse(Path::new(text))?;
+    if target.as_path().is_absolute() {
+        return Err(policy_error("ZIP symbolic-link target must be relative"));
+    }
+    limits.check_path(text.len() as u64, target.component_count())?;
+    Ok(target)
 }
 
 /// Applies the profile's safe metadata to the temporary file before commit.
