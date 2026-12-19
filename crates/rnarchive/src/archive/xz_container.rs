@@ -6,15 +6,18 @@
 //! and footer framing. LZMA2/filter compression itself is delegated to
 //! `lzma-rust2`'s public writer primitives; no fork or private API is used.
 //! Checks use the project kernels (`rnarchive-kernels` CRC32/CRC64) and
-//! RustCrypto SHA-256. The existing `tar.xz` path is intentionally not wired
-//! to this module until the container pair is validated against the old
-//! reader/writer and reference tools.
+//! RustCrypto SHA-256. `tar.xz` production reads/writes use this container
+//! layer; old `lzma-rust2` XZ readers/writers remain only as differential test
+//! references.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::num::NonZeroU64;
 
 use lzma_rust2::filter::bcj::{BcjReader, BcjWriter};
 use lzma_rust2::filter::delta::{DeltaReader, DeltaWriter};
-use lzma_rust2::{FilterConfig, FilterType, Lzma2Options, Lzma2Reader, Lzma2Writer, LzmaOptions};
+use lzma_rust2::{
+    FilterConfig, FilterType, Lzma2Options, Lzma2Reader, Lzma2Writer, Lzma2WriterMt, LzmaOptions,
+};
 use rnarchive_kernels::{Crc32, Crc64, crc32};
 use sha2::{Digest, Sha256};
 
@@ -83,6 +86,8 @@ pub struct XzWriteOptions {
     pub lzma: Lzma2Options,
     /// Optional uncompressed block size; `None` writes one block per stream.
     pub block_size: Option<u64>,
+    /// LZMA2 compression worker threads (1..=256).
+    pub threads: u32,
 }
 
 impl Default for XzWriteOptions {
@@ -99,6 +104,7 @@ impl XzWriteOptions {
             filters: Vec::new(),
             lzma: Lzma2Options::with_preset(preset),
             block_size: None,
+            threads: 1,
         }
     }
 }
@@ -289,6 +295,7 @@ impl<W: Write> XzWriter<W> {
             CountingWriter::new(inner),
             &filters,
             &self.options.lzma.lzma_options,
+            self.options.threads,
         )?;
         self.chain = Some(chain);
         Ok(())
@@ -314,6 +321,7 @@ impl<W: Write> Write for XzWriter<W> {
 enum FilterWriter<W: Write> {
     Counting(CountingWriter<W>),
     Lzma2(Box<Lzma2Writer<Box<FilterWriter<W>>>>),
+    Lzma2Mt(Box<Lzma2WriterMt<Box<FilterWriter<W>>>>),
     Delta(Box<DeltaWriter<Box<FilterWriter<W>>>>),
     Bcj(Box<BcjWriter<Box<FilterWriter<W>>>>),
 }
@@ -323,6 +331,7 @@ impl<W: Write> FilterWriter<W> {
         inner: CountingWriter<W>,
         filters: &[FilterConfig],
         lzma: &LzmaOptions,
+        threads: u32,
     ) -> Result<Self, RnError> {
         let mut chain = Self::Counting(inner);
         for config in filters.iter().rev() {
@@ -363,6 +372,21 @@ impl<W: Write> FilterWriter<W> {
                     Box::new(chain),
                     config.property as usize,
                 ))),
+                FilterType::Lzma2 if threads > 1 => {
+                    let mut options = Lzma2Options {
+                        lzma_options: lzma.clone(),
+                        ..Default::default()
+                    };
+                    options.chunk_size = NonZeroU64::new(u64::from(lzma.dict_size));
+                    Self::Lzma2Mt(Box::new(
+                        Lzma2WriterMt::new(Box::new(chain), options, threads).map_err(|error| {
+                            RnError::new(
+                                ErrorCode::IoError,
+                                format!("failed to create XZ LZMA2 MT writer: {error}"),
+                            )
+                        })?,
+                    ))
+                }
                 FilterType::Lzma2 => Self::Lzma2(Box::new(Lzma2Writer::new(
                     Box::new(chain),
                     Lzma2Options {
@@ -383,6 +407,15 @@ impl<W: Write> FilterWriter<W> {
                     RnError::new(
                         ErrorCode::IoError,
                         format!("failed to finish XZ LZMA2 stream: {error}"),
+                    )
+                })?;
+                (*inner).finish()
+            }
+            Self::Lzma2Mt(writer) => {
+                let inner = writer.finish().map_err(|error| {
+                    RnError::new(
+                        ErrorCode::IoError,
+                        format!("failed to finish XZ LZMA2 MT stream: {error}"),
                     )
                 })?;
                 (*inner).finish()
@@ -409,6 +442,7 @@ impl<W: Write> Write for FilterWriter<W> {
         match self {
             Self::Counting(writer) => writer.write(buffer),
             Self::Lzma2(writer) => writer.write(buffer),
+            Self::Lzma2Mt(writer) => writer.write(buffer),
             Self::Delta(writer) => writer.write(buffer),
             Self::Bcj(writer) => writer.write(buffer),
         }
@@ -418,6 +452,7 @@ impl<W: Write> Write for FilterWriter<W> {
         match self {
             Self::Counting(writer) => writer.flush(),
             Self::Lzma2(writer) => writer.flush(),
+            Self::Lzma2Mt(writer) => writer.flush(),
             Self::Delta(writer) => writer.flush(),
             Self::Bcj(writer) => writer.flush(),
         }
@@ -488,6 +523,12 @@ fn validate_options(options: &XzWriteOptions) -> Result<(), RnError> {
         return Err(RnError::new(
             ErrorCode::UsageError,
             "XZ block size must be greater than zero",
+        ));
+    }
+    if !(1..=256).contains(&options.threads) {
+        return Err(RnError::new(
+            ErrorCode::UsageError,
+            "XZ worker threads must be between 1 and 256",
         ));
     }
     if options.filters.len() > 3 {
@@ -1454,6 +1495,18 @@ mod tests {
     }
 
     #[test]
+    /// Multi-threaded LZMA2 output remains a valid single XZ stream.
+    fn multithreaded_writer_round_trips() {
+        let data: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+        let mut options = XzWriteOptions::with_preset(1);
+        options.threads = 2;
+        let mut writer = XzWriter::new(Vec::new(), options).expect("writer");
+        writer.write_data(&data).expect("write");
+        let bytes = writer.finish().expect("finish");
+        assert_eq!(decode(bytes), data);
+    }
+
+    #[test]
     /// Reusing the returned writer to append a second stream produces valid
     /// concatenated XZ streams for the project reader.
     fn concatenated_writer_streams_round_trip() {
@@ -1597,5 +1650,47 @@ mod tests {
             .read_data(&mut [0_u8; 16])
             .expect_err("corrupt header must fail");
         assert_eq!(error.code(), ErrorCode::CorruptData);
+    }
+
+    #[test]
+    /// Truncations and representative byte mutations never panic and always
+    /// terminate through the reader state machine.
+    fn reader_handles_truncation_and_mutation_matrix() {
+        let data = b"mutation matrix payload ".repeat(40);
+        let bytes = our_stream(&data, XzCheck::Crc64);
+        for length in 0..bytes.len() {
+            let mut reader = XzReader::new(
+                Cursor::new(bytes[..length].to_vec()),
+                &Limits::default(),
+                true,
+                &CancelToken::new(),
+            );
+            let mut output = Vec::new();
+            let _ = reader.read_to_end(&mut output);
+        }
+        for index in [
+            0,
+            5,
+            6,
+            7,
+            8,
+            11,
+            12,
+            13,
+            16,
+            bytes.len() / 2,
+            bytes.len() - 1,
+        ] {
+            let mut mutated = bytes.clone();
+            mutated[index] ^= 0x55;
+            let mut reader = XzReader::new(
+                Cursor::new(mutated),
+                &Limits::default(),
+                true,
+                &CancelToken::new(),
+            );
+            let mut output = Vec::new();
+            let _ = reader.read_to_end(&mut output);
+        }
     }
 }

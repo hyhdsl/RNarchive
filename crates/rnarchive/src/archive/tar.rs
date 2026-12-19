@@ -358,12 +358,24 @@ pub enum TarStreamFormat {
 }
 
 /// Options controlling tar/tar.gz/tar.bz2/tar.xz creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TarCreateOptions {
     /// Fixes timestamps and optional header fields for reproducible output.
     pub reproducible: bool,
     /// Compression wrapper and level; defaults to raw tar.
     pub compression: TarCompression,
+    /// XZ LZMA2 compression worker threads (1..=256); ignored otherwise.
+    pub threads: u32,
+}
+
+impl Default for TarCreateOptions {
+    fn default() -> Self {
+        Self {
+            reproducible: false,
+            compression: TarCompression::None,
+            threads: 1,
+        }
+    }
 }
 
 /// Summary of completed tar-family creation (tar/tar.gz/tar.bz2/tar.xz).
@@ -2306,13 +2318,16 @@ fn validate_tar_compression(options: &TarCreateOptions) -> Result<(), RnError> {
 /// fail with `limit-exceeded` rather than silently reducing the dictionary or
 /// level. With the default 256 MiB budget, presets 0..=7 fit and presets
 /// 8/9 are rejected (see the M5 profile notes for measured values).
-fn xz_options(level: u8, limits: &Limits) -> Result<XzWriteOptions, RnError> {
-    let options = XzWriteOptions::with_preset(u32::from(level));
+fn xz_options(level: u8, limits: &Limits, threads: u32) -> Result<XzWriteOptions, RnError> {
+    let mut options = XzWriteOptions::with_preset(u32::from(level));
+    let threads = threads.max(1);
     let memory_bytes = u64::from(options.lzma.lzma_options.get_memory_usage())
-        .checked_mul(1024)
+        .checked_mul(u64::from(threads))
+        .and_then(|bytes| bytes.checked_mul(1024))
         .and_then(|bytes| bytes.checked_add(XZ_WRAPPER_OVERHEAD_BYTES))
         .ok_or_else(|| limit_error("xz encoder memory estimate overflows"))?;
     limits.check_memory(memory_bytes)?;
+    options.threads = threads;
     Ok(options)
 }
 
@@ -2373,7 +2388,7 @@ pub fn create_tar_file_with_control(
     // Validate/estimate XZ memory before opening the output, so an over-budget
     // preset fails without leaving even a temporary output file behind.
     let xz_options = match options.compression {
-        TarCompression::Xz(level) => Some(xz_options(level, limits)?),
+        TarCompression::Xz(level) => Some(xz_options(level, limits, options.threads)?),
         _ => None,
     };
     let file_name = output_path

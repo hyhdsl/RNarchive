@@ -939,6 +939,119 @@ fn tar_bz2_and_tar_xz_commands_round_trip() {
 }
 
 #[test]
+/// Tuning flags are accepted by the formats that own them and the resulting
+/// archives still verify.
+fn tuning_options_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create input");
+    fs::write(input.join("payload.txt"), b"tuning payload ".repeat(200)).expect("write source");
+
+    let cases = [
+        (
+            "tuned-xz.tar.xz",
+            vec![
+                "create",
+                "-t",
+                "tar.xz",
+                "--threads",
+                "2",
+                "-o",
+                "../tuned-xz.tar.xz",
+                "data/payload.txt",
+            ],
+        ),
+        (
+            "tuned.7z",
+            vec![
+                "create",
+                "-t",
+                "7z",
+                "--threads",
+                "2",
+                "--7z-dict-size",
+                "4K",
+                "-o",
+                "../tuned.7z",
+                "data/payload.txt",
+            ],
+        ),
+        (
+            "tuned-ppmd.7z",
+            vec![
+                "create",
+                "-t",
+                "7z",
+                "--7z-codec",
+                "ppmd",
+                "--7z-ppmd-order",
+                "6",
+                "--7z-ppmd-memory",
+                "1M",
+                "-o",
+                "../tuned-ppmd.7z",
+                "data/payload.txt",
+            ],
+        ),
+        (
+            "tuned-store.zip",
+            vec![
+                "create",
+                "-t",
+                "zip",
+                "--zip-strategy",
+                "store",
+                "-o",
+                "../tuned-store.zip",
+                "data/payload.txt",
+            ],
+        ),
+        (
+            "tuned-deflate.zip",
+            vec![
+                "create",
+                "-t",
+                "zip",
+                "--zip-strategy",
+                "deflate",
+                "-o",
+                "../tuned-deflate.zip",
+                "data/payload.txt",
+            ],
+        ),
+    ];
+
+    for (output, args) in cases {
+        let created = run_in(&work, &args);
+        assert!(
+            created.status.success(),
+            "create {output} failed: {}",
+            text(&created.stderr)
+        );
+        let tested = run(&["test", &temp.path().join(output).to_string_lossy()]);
+        assert!(
+            tested.status.success(),
+            "test {output} failed: {}",
+            text(&tested.stderr)
+        );
+    }
+
+    let store = fs::read(temp.path().join("tuned-store.zip")).expect("read store ZIP");
+    assert_eq!(
+        u16::from_le_bytes([store[8], store[9]]),
+        0,
+        "--zip-strategy store must write Store entries"
+    );
+    let deflate = fs::read(temp.path().join("tuned-deflate.zip")).expect("read deflate ZIP");
+    assert_eq!(
+        u16::from_le_bytes([deflate[8], deflate[9]]),
+        8,
+        "--zip-strategy deflate must write Deflate entries"
+    );
+}
+
+#[test]
 /// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
 /// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
 /// empty files/directories.

@@ -129,11 +129,24 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
         && (args.solid
             || args.sevenz_codec.is_some()
             || !args.sevenz_filters.is_empty()
-            || args.encrypt_headers)
+            || args.encrypt_headers
+            || args.sevenz_dict_size.is_some()
+            || args.sevenz_ppmd_order.is_some()
+            || args.sevenz_ppmd_memory.is_some())
     {
         return Err(RnError::usage(
-            "--solid, --7z-codec, --7z-filter and --encrypt-headers are only valid when \
-             creating 7z archives",
+            "--solid, --7z-codec, --7z-filter, --7z-dict-size, --7z-ppmd-order, \
+             --7z-ppmd-memory and --encrypt-headers are only valid when creating 7z archives",
+        ));
+    }
+    if args.threads.is_some() && !matches!(format, Format::SevenZ | Format::TarXz) {
+        return Err(RnError::usage(
+            "--threads is supported only for 7z LZMA2 and tar.xz creation",
+        ));
+    }
+    if args.zip_strategy.is_some() && format != Format::Zip {
+        return Err(RnError::usage(
+            "--zip-strategy is supported only for ZIP creation",
         ));
     }
     if !matches!(format, Format::SevenZ | Format::Zip)
@@ -164,6 +177,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let options = ZipCreateOptions {
                 level: args.level.unwrap_or(6),
                 reproducible: args.reproducible,
+                strategy: args.zip_strategy.map(Into::into).unwrap_or_default(),
             };
             let summary = if let Some(volume_size) = args.volume_size {
                 create_zip_volumes_with_control(
@@ -205,6 +219,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let options = TarCreateOptions {
                 reproducible: args.reproducible,
                 compression: TarCompression::None,
+                threads: 1,
             };
             let summary = create_tar_file_with_control(
                 &args.output,
@@ -227,6 +242,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let options = TarCreateOptions {
                 reproducible: args.reproducible,
                 compression: TarCompression::Gzip(level),
+                threads: 1,
             };
             let summary = create_tar_file_with_control(
                 &args.output,
@@ -249,6 +265,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let options = TarCreateOptions {
                 reproducible: args.reproducible,
                 compression: TarCompression::Bzip2(level),
+                threads: 1,
             };
             let summary = create_tar_file_with_control(
                 &args.output,
@@ -272,6 +289,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let options = TarCreateOptions {
                 reproducible: args.reproducible,
                 compression: TarCompression::Xz(level),
+                threads: args.threads.unwrap_or(1),
             };
             let summary = create_tar_file_with_control(
                 &args.output,
@@ -305,6 +323,19 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 .sevenz_codec
                 .map(Into::into)
                 .unwrap_or(SevenZCodec::Lzma2);
+            let lzma_dict_size = args
+                .sevenz_dict_size
+                .map(|value| {
+                    u32::try_from(value).map_err(|_| RnError::usage("--7z-dict-size is too large"))
+                })
+                .transpose()?;
+            let ppmd_memory = args
+                .sevenz_ppmd_memory
+                .map(|value| {
+                    u32::try_from(value)
+                        .map_err(|_| RnError::usage("--7z-ppmd-memory is too large"))
+                })
+                .transpose()?;
             let options = SevenZCreateOptions {
                 level: args.level.unwrap_or(6),
                 reproducible: args.reproducible,
@@ -312,6 +343,10 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 solid: args.solid,
                 encrypt_headers: args.encrypt_headers,
                 filters,
+                lzma_dict_size,
+                threads: args.threads.unwrap_or(1),
+                ppmd_order: args.sevenz_ppmd_order,
+                ppmd_memory,
             };
             let sevenz_password = password.as_deref().map(Password::from);
             let summary = if let Some(volume_size) = args.volume_size {

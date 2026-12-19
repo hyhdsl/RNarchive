@@ -11,7 +11,7 @@ tar family. This is still an early preview; do not rely on it as a backup tool.
 ## Commands
 
 ```sh
-rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--7z-codec CODEC] [--solid] [--7z-filter FILTER]... [--addpassword | --password-file PATH] [--encrypt-headers] [--volume-size SIZE] [--reproducible] [--overwrite] <inputs...>
+rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--7z-codec CODEC] [--solid] [--7z-filter FILTER]... [--threads N] [--7z-dict-size SIZE] [--7z-ppmd-order N] [--7z-ppmd-memory SIZE] [--addpassword | --password-file PATH] [--encrypt-headers] [--volume-size SIZE] [--reproducible] [--overwrite] <inputs...>
 rnarchive extract [-C destination] [--overwrite] [--password-file PATH] <archive.7z>
 rnarchive list <archive.7z> [--password-file PATH]
 rnarchive info <archive.7z> [--password-file PATH]
@@ -23,9 +23,17 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
 
 ## Create
 
-- Default creates a **non-solid** archive with **LZMA2 level 6** and a fixed
-  **16 MiB dictionary**. `--level 0` uses COPY (no compression); levels `1..9`
-  select LZMA2 quality presets while keeping the fixed dictionary size.
+- Default creates a **non-solid** archive with **LZMA2 level 6** and a
+  **16 MiB dictionary**. `--level 0` uses COPY (no compression); levels `1..=9`
+  select LZMA2 quality presets. `--7z-dict-size SIZE` overrides the LZMA2
+  dictionary (bytes or K/M/G/T binary suffixes) and is checked against the
+  shared memory budget.
+- `--threads N` (1..=256, default 1) selects the LZMA2 multi-threaded encoder
+  for LZMA2 levels 1..=9; it is rejected for COPY and non-LZMA2 codecs.
+  Per-worker memory is included in the budget check. Threads may create
+  independent LZMA2 chunks, trading compression ratio for throughput. With
+  the default 16 MiB dictionary, level 6 and 2 threads exceed the default
+  256 MiB budget; lower the dictionary or level, or use one thread.
 - `--solid` packs file payloads into one solid block. The default stays
   non-solid so existing per-file behavior and random access are unchanged.
   Directory-only input falls back to the ordinary per-entry layout. Cancellation
@@ -38,10 +46,11 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   is a usage error, and `--solid`/`--7z-filter` are rejected for non-7z output.
 - `--7z-codec CODEC` selects the compressor: `lzma2` (default), `bzip2`,
   `deflate` or `ppmd`. LZMA2 keeps the level-0 COPY fallback; BZip2 maps level
-  0 to legal level 1; Deflate uses its 0..9 levels; PPMd uses safe fixed
-  order/memory presets selected by the level and remains within the shared
-  memory budget (level 9 is rejected as over budget). There are no separate
-  PPMd order/memory options yet.
+  0 to legal level 1; Deflate uses its 0..9 levels; PPMd uses level-selected
+  order/memory presets within the shared memory budget. `--7z-ppmd-order`
+  (2..=64) and `--7z-ppmd-memory SIZE` override the PPMd order and model
+  memory; both are valid only with the PPMd codec and are checked against the
+  memory budget.
 - Encryption uses AES-256 with a SHA-256-derived key. `--addpassword` prompts
   twice with hidden input (no argv password) and requires matching non-empty
   entries before any output/temporary file is opened. `--password-file PATH`
