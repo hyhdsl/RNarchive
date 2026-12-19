@@ -26,6 +26,7 @@ pub mod source;
 pub mod tar;
 /// Raw 7-Zip-style multi-volume discovery and splitting.
 mod volumes;
+pub mod xz_container;
 /// ZIP container, Store/Deflate support and ZIP64 handling.
 pub mod zip;
 /// WinZip AES AE-1/AE-2 cryptography used by the ZIP adapter.

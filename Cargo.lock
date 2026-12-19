@@ -676,6 +676,7 @@ dependencies = [
  "rnarchive-kernels",
  "sevenz-rust2",
  "sha1",
+ "sha2",
  "winx",
 ]
 
