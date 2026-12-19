@@ -5,6 +5,11 @@ The followings
 tables summarize the implemented CLI surface; format-specific details remain in
 the linked guides.
 
+> **Scope status:** v0.1.0 is delayed while encryption, split volumes, further 7z
+> support and NASM kernels are developed. Those features are **not implemented
+> yet**; the tables below describe the current implementation. See the
+> [roadmap](roadmap.md).
+
 ## Commands by format
 
 | Format | create | extract | list | info | test | Creation defaults and boundaries |

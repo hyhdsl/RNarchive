@@ -1,5 +1,10 @@
 # 7z Usage and Limits
 
+> **Planned, not yet available:** AES-256 encryption, solid creation,
+> BCJ/Delta creation and additional codecs (BZip2, Deflate, PPMd) are planned for
+> the delayed v0.1.0 scope. This guide describes current behavior; see the
+> [roadmap](roadmap.md).
+
 RNarchive supports a bounded, whitelist-based 7z profile alongside ZIP and the
 tar family. This is still an early preview; do not rely on it as a backup tool.
 

@@ -6,7 +6,7 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 64-bit x86 systems on Windows and Linux, uses NASM for selected x86-64 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early preview.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are now available through the CLI on Windows and Linux x86-64. RAR is deferred out of the v0.1.0 scope to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
+> **Status: early preview; v0.1.0 release delayed.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are available through the CLI on Windows and Linux x86-64. v0.1.0 development continues with an expanded scope (encryption, split volumes, stronger 7z support and NASM kernels; see [roadmap](help_docs/roadmap.md)). Those additions are not available yet. RAR is deferred to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
 
 ## Current and planned v0.1.0 scope
 
@@ -20,10 +20,10 @@ RNarchive is an in-progress Rust project for creating, extracting, and inspectin
 **Release and remaining v0.1.0 work:**
 
 - release packages include Windows static/dynamic CRT MSIs and portable SFX EXEs, Linux glibc/musl tar archives, DEB/RPM packages and an AppImage, with SHA-256 and GitHub build provenance; no stable v0.1.0 Release has been published yet;
-- remaining release hardening includes quality/compliance work (performance/fuzz baselines, SBOM and documentation checks);
+- v0.1.0 is intentionally delayed while the expanded scope is implemented: password-protected 7z/ZIP, split volumes, additional 7z solid/filter/codec support, and NASM CRC kernels; see [roadmap](help_docs/roadmap.md) for current status;
 - the reusable core library and thin CLI are already in use, but the public Rust API is not yet stable.
 
-Encryption, split/multi-volume archives, in-place archive modification, and RAR creation are outside the v0.1.0 scope.
+Encryption and split/multi-volume archives are **not available in the current implementation** but are planned for the expanded v0.1.0 scope. In-place archive modification and RAR creation remain outside v0.1.0.
 
 RAR is deferred out of the v0.1.0 scope and listed only as a future candidate. No RAR backend is included; RAR input currently returns `unsupported-feature` and does not enter the v0.1.0 release gate.
 
@@ -86,6 +86,7 @@ rnarchive extract -C ../extracted-7z ../bundle.7z
 ## Documentation
 
 - [Documentation index](help_docs/README.md)
+- [Roadmap and current scope status](help_docs/roadmap.md)
 - [Format and metadata compatibility](help_docs/compatibility.md)
 - [Installing RNarchive](help_docs/installation.md)
 - [Third-party licenses](THIRD_PARTY_LICENSES.md)

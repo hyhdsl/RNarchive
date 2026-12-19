@@ -1,5 +1,9 @@
 # ZIP Usage and Limits
 
+> **Planned, not yet available:** WinZip AES AE-2 encryption and split ZIP
+> volumes (`.zip.001` series) are planned for the delayed v0.1.0 scope. This
+> guide describes current behavior; see the [roadmap](roadmap.md).
+
 RNarchive supports ZIP archives alongside 7z and the tar family. This is an early preview slice, not a complete archive manager.
 
 ## Commands
