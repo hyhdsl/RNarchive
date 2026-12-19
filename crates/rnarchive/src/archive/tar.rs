@@ -2972,6 +2972,8 @@ fn extract_from_source<S: ByteSource>(
     let mut bytes = 0_u64;
     let mut processed = 0_u64;
     let mut directory_times: Vec<(SafePath, TarTime)> = Vec::new();
+    #[cfg(unix)]
+    let mut directory_modes: Vec<(SafePath, u32)> = Vec::new();
     // Maps the archive path to the actual path chosen by conflict handling.
     // Hard links resolve through this map so a renamed regular target and
     // chains of hard links still point at the materialized file.
@@ -3007,6 +3009,8 @@ fn extract_from_source<S: ByteSource>(
                     if let Some(modified) = entry.modified {
                         directory_times.push((entry.path.clone(), modified));
                     }
+                    #[cfg(unix)]
+                    directory_modes.push((entry.path.clone(), entry.mode));
                     options.emit_entry_finished(index, entry.path.as_path(), entry.kind, 0);
                 }
                 EntryKind::File => {
@@ -3198,6 +3202,13 @@ fn extract_from_source<S: ByteSource>(
             continue;
         };
         if let Err(error) = target.set_dir_modified_time(&path, modified) {
+            return Err(incomplete_extraction(error.into(), files));
+        }
+    }
+    #[cfg(unix)]
+    for (path, mode) in directory_modes {
+        let safe_mode = 0o700 | (mode & 0o111);
+        if let Err(error) = target.set_dir_permissions(&path, safe_mode) {
             return Err(incomplete_extraction(error.into(), files));
         }
     }
