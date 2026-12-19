@@ -31,6 +31,24 @@ CLI still rejects the features listed there with explicit errors.
 The detailed compatibility tables and limitations remain in
 [compatibility.md](compatibility.md) and the per-format guides.
 
+## Performance candidates (not commitments)
+
+These are tracked performance candidates, not promised v0.1.0 support. They
+need a Rust reference baseline, a measured profile, CPU feature detection and a
+fallback before any NASM path is enabled.
+
+- **CRC-64 PCLMULQDQ**: evaluate after the format work closes; implement only
+  if end-to-end XZ CRC-64 or whole-volume verification shows a meaningful
+  gain. Current CRC-64 remains NASM scalar slicing-by-8.
+- **CRC-32/CRC-64 wider kernels** (VPCLMULQDQ/AVX-512): only if large-block
+  checksums become a measured bottleneck.
+- **XXH32/XXH64**: not scheduled while Zstd/LZ4 checksum calculation remains
+  inside their codec dependencies.
+- **Scan/path SIMD**: low priority; only driven by real archive-parsing
+  profiles.
+- **Cryptography and codec bodies**: not a NASM expansion target; they require
+  separate security, licensing and interoperability decisions.
+
 ## Planned for the delayed v0.1.0
 
 These are planned, not implemented:
