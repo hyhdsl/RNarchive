@@ -1389,6 +1389,216 @@ fn standalone_bzip2_and_xz_commands_round_trip() {
 }
 
 #[test]
+/// Standalone LZ4 Frame: fixed profile flags, concatenated standard frames,
+/// checksum/limits behavior and rejection of legacy/skippable frames.
+fn standalone_lz4_commands_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create input");
+    let payload = b"standalone LZ4 frame payload ".repeat(150);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("second.txt"), b"second LZ4 payload").expect("write second");
+    fs::write(input.join("empty.txt"), b"").expect("write empty");
+
+    let created = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "lz4",
+            "-o",
+            "../sample.lz4",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        created.status.success(),
+        "LZ4 create failed: {}",
+        text(&created.stderr)
+    );
+    let sample = temp.path().join("sample.lz4");
+    let bytes = fs::read(&sample).expect("read LZ4");
+    assert_eq!(&bytes[..4], &[0x04, 0x22, 0x4D, 0x18]);
+    assert_eq!(
+        bytes[4], 0x6C,
+        "LZ4 FLG must select version, independent blocks, content size and content checksum"
+    );
+    assert_eq!(bytes[5], 0x70, "LZ4 BD must select the 4 MiB block maximum");
+
+    let listed = run_in(&work, &["list", "../sample.lz4"]);
+    assert!(
+        listed.status.success(),
+        "LZ4 list failed: {}",
+        text(&listed.stderr)
+    );
+    assert!(text(&listed.stdout).contains("sample"));
+    let info = run_in(&work, &["info", "../sample.lz4"]);
+    assert!(info.status.success());
+    assert!(text(&info.stdout).contains("Format: lz4"));
+    assert!(text(&info.stdout).contains(&format!("File bytes: {}", payload.len())));
+    let tested = run_in(&work, &["test", "../sample.lz4"]);
+    assert!(
+        tested.status.success(),
+        "LZ4 test failed: {}",
+        text(&tested.stderr)
+    );
+    assert!(text(&tested.stdout).contains("lz4 frame validated"));
+
+    let out = temp.path().join("out");
+    fs::create_dir(&out).expect("create output");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run_in(&work, &["extract", "-C", &out_text, "../sample.lz4"]);
+    assert!(
+        extracted.status.success(),
+        "LZ4 extract failed: {}",
+        text(&extracted.stderr)
+    );
+    assert_eq!(fs::read(out.join("sample")).unwrap(), payload);
+
+    let inferred = run_in(
+        &work,
+        &["create", "-o", "../inferred.lz4", "data/hello.txt"],
+    );
+    assert!(
+        inferred.status.success(),
+        "LZ4 inference failed: {}",
+        text(&inferred.stderr)
+    );
+
+    let empty = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "lz4",
+            "-o",
+            "../empty.lz4",
+            "data/empty.txt",
+        ],
+    );
+    assert!(
+        empty.status.success(),
+        "empty LZ4 failed: {}",
+        text(&empty.stderr)
+    );
+    let empty_test = run_in(&work, &["test", "../empty.lz4"]);
+    assert!(
+        empty_test.status.success(),
+        "empty LZ4 test failed: {}",
+        text(&empty_test.stderr)
+    );
+    let empty_info = run_in(&work, &["info", "../empty.lz4"]);
+    assert!(empty_info.status.success());
+    assert!(text(&empty_info.stdout).contains("File bytes: 0"));
+
+    let first = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "lz4",
+            "-o",
+            "../first.lz4",
+            "data/hello.txt",
+        ],
+    );
+    let second = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "lz4",
+            "-o",
+            "../second.lz4",
+            "data/second.txt",
+        ],
+    );
+    assert!(first.status.success() && second.status.success());
+    let mut concatenated = fs::read(temp.path().join("first.lz4")).unwrap();
+    concatenated.extend_from_slice(&fs::read(temp.path().join("second.lz4")).unwrap());
+    let concatenated_path = temp.path().join("concatenated.lz4");
+    fs::write(&concatenated_path, &concatenated).unwrap();
+    let concatenated_text = concatenated_path.to_string_lossy().into_owned();
+    let tested_concat = run(&["test", &concatenated_text]);
+    assert!(
+        tested_concat.status.success(),
+        "concatenated LZ4 failed: {}",
+        text(&tested_concat.stderr)
+    );
+    let extracted_concat = run(&["extract", "-C", &out_text, &concatenated_text]);
+    assert!(extracted_concat.status.success());
+    let mut expected = payload.clone();
+    expected.extend_from_slice(b"second LZ4 payload");
+    assert_eq!(fs::read(out.join("concatenated")).unwrap(), expected);
+
+    let mut garbage = fs::read(&sample).unwrap();
+    garbage.extend_from_slice(b"junk");
+    let garbage_path = temp.path().join("garbage.lz4");
+    fs::write(&garbage_path, garbage).unwrap();
+    let failed = run(&["test", &garbage_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let mut truncated = fs::read(&sample).unwrap();
+    truncated.pop();
+    let truncated_path = temp.path().join("truncated.lz4");
+    fs::write(&truncated_path, truncated).unwrap();
+    let failed = run(&["test", &truncated_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[corrupt-data]"));
+
+    let legacy_path = temp.path().join("legacy.lz4");
+    fs::write(&legacy_path, [0x02, 0x21, 0x4C, 0x18, 0, 0, 0, 0]).unwrap();
+    let failed = run(&["list", &legacy_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[unsupported-feature]"));
+
+    let mut skippable = fs::read(&sample).unwrap();
+    skippable.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0]);
+    let skippable_path = temp.path().join("skippable.lz4");
+    fs::write(&skippable_path, skippable).unwrap();
+    let failed = run(&["test", &skippable_path.to_string_lossy()]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(text(&failed.stderr).contains("[unsupported-feature]"));
+
+    let bad_level = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "lz4",
+            "-l",
+            "1",
+            "-o",
+            "../bad.lz4",
+            "data/hello.txt",
+        ],
+    );
+    assert_eq!(bad_level.status.code(), Some(2));
+    assert!(text(&bad_level.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad.lz4").exists());
+
+    let multiple = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "lz4",
+            "-o",
+            "../multiple.lz4",
+            "data/hello.txt",
+            "data/second.txt",
+        ],
+    );
+    assert!(!multiple.status.success());
+    assert!(text(&multiple.stderr).contains("exactly one regular file"));
+    let directory = run_in(&work, &["create", "-t", "lz4", "-o", "../dir.lz4", "data"]);
+    assert!(!directory.status.success());
+    assert!(text(&directory.stderr).contains("exactly one regular file"));
+}
+
+#[test]
 /// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
 /// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
 /// empty files/directories.

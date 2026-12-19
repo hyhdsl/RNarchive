@@ -25,6 +25,10 @@ use rnarchive::archive::gzip::{
     gzip_contains_tar, info_gzip_file, list_gzip_file, test_gzip_file_with_options,
 };
 use rnarchive::archive::is_volume_path;
+use rnarchive::archive::lz4::{
+    Lz4CreateOptions, create_lz4_file_with_control, extract_lz4_file_with_options, info_lz4_file,
+    list_lz4_file, test_lz4_file_with_options,
+};
 use rnarchive::archive::sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZFilter,
     create_sevenz_file_with_control, create_sevenz_volumes_with_control,
@@ -80,6 +84,8 @@ enum ReadFormat {
     Bzip2,
     /// Standalone single-file XZ.
     Xz,
+    /// Standalone single-file LZ4 Frame.
+    Lz4,
     /// 7z whitelist container.
     SevenZ,
 }
@@ -88,7 +94,7 @@ impl ReadFormat {
     /// Returns the tar-family stream format, or `None` for non-tar formats.
     fn tar_stream_format(self) -> Option<TarStreamFormat> {
         match self {
-            Self::Zip | Self::SevenZ | Self::Gzip | Self::Bzip2 | Self::Xz => None,
+            Self::Zip | Self::SevenZ | Self::Gzip | Self::Bzip2 | Self::Xz | Self::Lz4 => None,
             Self::Tar => Some(TarStreamFormat::Tar),
             Self::TarGz => Some(TarStreamFormat::Gzip),
             Self::TarBz2 => Some(TarStreamFormat::Bzip2),
@@ -107,6 +113,7 @@ impl ReadFormat {
             Self::Gzip => "gzip",
             Self::Bzip2 => "bzip2",
             Self::Xz => "xz",
+            Self::Lz4 => "lz4",
             Self::SevenZ => "7z",
         }
     }
@@ -165,7 +172,12 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
     }
     if args.threads.is_some() && !matches!(format, Format::SevenZ | Format::TarXz | Format::Xz) {
         return Err(RnError::usage(
-            "--threads is supported only for 7z LZMA2 and tar.xz creation",
+            "--threads is supported only for 7z LZMA2, tar.xz and standalone XZ creation",
+        ));
+    }
+    if format == Format::Lz4 && args.level.is_some() {
+        return Err(RnError::usage(
+            "compression level is not valid for standalone LZ4; omit --level",
         ));
     }
     if args.zip_strategy.is_some() && format != Format::Zip {
@@ -383,6 +395,21 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 bytes: summary.file_bytes,
             }
         }
+        Format::Lz4 => {
+            let summary = create_lz4_file_with_control(
+                &args.output,
+                &args.inputs,
+                args.overwrite,
+                &Lz4CreateOptions,
+                &mut control,
+                cancel,
+                &limits,
+            )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
+        }
         Format::SevenZ => {
             let password =
                 resolve_create_password(args.addpassword, args.password_file.as_deref())?;
@@ -486,6 +513,7 @@ fn format_label(format: Format) -> &'static str {
         Format::Gzip => "gzip",
         Format::Bzip2 => "bzip2",
         Format::Xz => "xz",
+        Format::Lz4 => "lz4",
     }
 }
 
@@ -845,6 +873,16 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
             (summary.files, summary.bytes)
         }
+        ReadFormat::Lz4 => {
+            let summary = extract_lz4_file_with_options(
+                &args.archive,
+                &args.directory,
+                &mut extract_options,
+                cancel,
+                &limits,
+            )?;
+            (summary.files, summary.bytes)
+        }
     };
     if args.json {
         println!(
@@ -996,6 +1034,16 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 })
                 .collect()
         }
+        ReadFormat::Lz4 => list_lz4_file(&args.archive, cancel, &limits)?
+            .into_iter()
+            .filter(|entry| selection.matches(Path::new(entry.name())))
+            .map(|entry| ListRow {
+                size: entry.size(),
+                modified: None,
+                kind: EntryKind::File,
+                name: entry.name().to_owned(),
+            })
+            .collect(),
     };
     if args.json {
         print_list_json(&rows);
@@ -1159,6 +1207,20 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 );
             } else {
                 println!("Format: xz");
+                println!("Entries: {}", info.entries);
+                println!("Regular files: {}", info.files);
+                println!("File bytes: {}", info.file_bytes);
+            }
+        }
+        ReadFormat::Lz4 => {
+            let info = info_lz4_file(&args.archive, cancel, &limits)?;
+            if args.json {
+                println!(
+                    "{{\"format\":\"lz4\",\"entries\":{},\"files\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.file_bytes
+                );
+            } else {
+                println!("Format: lz4");
                 println!("Entries: {}", info.entries);
                 println!("Regular files: {}", info.files);
                 println!("File bytes: {}", info.file_bytes);
@@ -1341,7 +1403,8 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 | ReadFormat::SevenZ
                 | ReadFormat::Gzip
                 | ReadFormat::Bzip2
-                | ReadFormat::Xz => {
+                | ReadFormat::Xz
+                | ReadFormat::Lz4 => {
                     unreachable!("non-tar handled above")
                 }
             };
@@ -1361,6 +1424,11 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             let summary =
                 test_xz_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
             (summary.files, summary.bytes, "xz stream validated")
+        }
+        ReadFormat::Lz4 => {
+            let summary =
+                test_lz4_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
+            (summary.files, summary.bytes, "lz4 frame validated")
         }
     };
     if args.json {
@@ -1660,6 +1728,19 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
         }
         return Ok(ReadFormat::Xz);
     }
+    if magic.starts_with(&[0x04, 0x22, 0x4D, 0x18]) {
+        return Ok(ReadFormat::Lz4);
+    }
+    if magic.starts_with(&[0x02, 0x21, 0x4C, 0x18])
+        || (magic.len() >= 4
+            && (0x50..=0x5F).contains(&magic[0])
+            && magic[1..4] == [0x2A, 0x4D, 0x18])
+    {
+        return Err(RnError::new(
+            ErrorCode::UnsupportedFeature,
+            "only standard LZ4 frames are supported (legacy and skippable frames are rejected)",
+        ));
+    }
     if magic.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
         return Ok(ReadFormat::SevenZ);
     }
@@ -1679,7 +1760,7 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     if recognized_unsupported_format(magic) {
         return Err(RnError::new(
             ErrorCode::UnsupportedFeature,
-            "only ZIP, 7z, tar, tar.gz, tar.bz2, tar.xz and standalone gzip archives are supported in this milestone",
+            "only ZIP, 7z, tar, tar.gz, tar.bz2, tar.xz and standalone gzip/bzip2/XZ/LZ4 archives are supported in this milestone",
         ));
     }
     Ok(ReadFormat::Tar)
@@ -1759,6 +1840,7 @@ fn infer_format(output: &Path) -> Result<Format, RnError> {
                 Ok(Format::Xz)
             }
         }
+        Some("lz4") => Ok(Format::Lz4),
         _ => Err(RnError::usage(
             "cannot infer archive format from output path; use --format <format>",
         )),

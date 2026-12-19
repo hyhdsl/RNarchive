@@ -343,6 +343,9 @@ pub enum Format {
     /// Standalone single-file XZ.
     #[value(name = "xz")]
     Xz,
+    /// Standalone single-file LZ4 Frame.
+    #[value(name = "lz4")]
+    Lz4,
 }
 
 /// Existing-destination policy accepted by `extract --conflict`.
