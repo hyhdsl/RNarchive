@@ -6,7 +6,7 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 64-bit x86 systems on Windows and Linux, uses NASM for selected x86-64 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early preview; v0.1.0 release delayed.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are available through the CLI on Windows and Linux x86-64. Expanded-scope work is in progress: NASM CRC-32, 7z solid/BCJ/Delta/BZip2/Deflate/PPMd/AES-256 creation and ZIP WinZip AES AE-2 are available now, while split volumes, further 7z work and CRC64/XZ remain planned (see [roadmap](help_docs/roadmap.md)). RAR is deferred to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
+> **Status: early preview; v0.1.0 release delayed.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are available through the CLI on Windows and Linux x86-64. Expanded-scope work is in progress: NASM CRC-32, 7z solid/BCJ/Delta/BZip2/Deflate/PPMd/AES-256 creation, ZIP WinZip AES AE-2 and 7z/ZIP split volumes are available now, while further 7z work and final hardening remain and CRC64/XZ is deferred (see [roadmap](help_docs/roadmap.md)). RAR is deferred to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
 
 ## Current and planned v0.1.0 scope
 
@@ -15,15 +15,15 @@ RNarchive is an in-progress Rust project for creating, extracting, and inspectin
 - create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names (and an explicit legacy-name encoding option for unmarked ZIPs), CRC-32 verification, safe file commits, and WinZip AES AE-2 encryption (`--addpassword`/`--password-file`; AE-1/AE-2 and AES-128/192/256 read). See [ZIP usage](help_docs/zip.md) for the exact limits.
 - create, extract, list, inspect, and test raw tar and tar.gz archives using ustar, a bounded PAX subset, and GNU long names; gzip defaults to level 6 with fixed headers. See [tar and gzip usage](help_docs/tar-gzip.md) for the exact limits.
 - create, extract, list, inspect, and test tar.bz2 and tar.xz archives. bzip2 defaults to block level 9 and supports concatenated streams; XZ defaults to LZMA2 preset 6 with CRC64. See [tar.bz2 usage](help_docs/tar-bz2.md) and [tar.xz usage](help_docs/tar-xz.md) for levels, checks, filters and memory limits.
-- create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2/BZip2/Deflate/PPMd, BCJ/Delta filters and BCJ2 decoding; LZMA2 creation defaults to level 6 with a 16 MiB dictionary, `--7z-codec` selects other codecs, `--solid` plus repeatable BCJ/Delta `--7z-filter` chains are optional, and AES-256 encryption uses `--addpassword` or `--password-file` with optional `--encrypt-headers`. See [7z usage](help_docs/sevenz.md) for the exact whitelist, password, memory and security rules.
+- create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2/BZip2/Deflate/PPMd, BCJ/Delta filters and BCJ2 decoding; LZMA2 creation defaults to level 6 with a 16 MiB dictionary, `--7z-codec` selects other codecs, `--solid` plus repeatable BCJ/Delta `--7z-filter` chains are optional, and AES-256 encryption uses `--addpassword` or `--password-file` with optional `--encrypt-headers`. `--volume-size` creates `.7z.001`/`.zip.001` raw volume sets, and read commands accept the `.001` first volume with contiguous discovery. See [7z usage](help_docs/sevenz.md) for the exact whitelist, password, memory and security rules.
 
 **Release and remaining v0.1.0 work:**
 
 - release packages include Windows static/dynamic CRT MSIs and portable SFX EXEs, Linux glibc/musl tar archives, DEB/RPM packages and an AppImage, with SHA-256 and GitHub build provenance; no stable v0.1.0 Release has been published yet;
-- v0.1.0 is intentionally delayed while the expanded scope is implemented: ZIP AES AE-2, split volumes, further 7z support and NASM kernels; see [roadmap](help_docs/roadmap.md) for current status;
+- v0.1.0 is intentionally delayed while the remaining expanded scope is implemented: further 7z support, NASM kernels and final release hardening; CRC64/XZ is deferred; see [roadmap](help_docs/roadmap.md) for current status;
 - the reusable core library and thin CLI are already in use, but the public Rust API is not yet stable.
 
-7z AES-256 and ZIP WinZip AES encryption are available now. Split/multi-volume archives are **not available in the current implementation** but are planned for the expanded v0.1.0 scope. In-place archive modification and RAR creation remain outside v0.1.0.
+7z AES-256, ZIP WinZip AES encryption and 7z/ZIP split volumes are available now. In-place archive modification and RAR creation remain outside v0.1.0.
 
 RAR is deferred out of the v0.1.0 scope and listed only as a future candidate. No RAR backend is included; RAR input currently returns `unsupported-feature` and does not enter the v0.1.0 release gate.
 

@@ -10,12 +10,13 @@ CLI still rejects the features listed there with explicit errors.
 - Commands: `create`, `extract`, `list`, `info`, `test`.
 - ZIP: Store/Deflate, ZIP64, legacy name decoding via `--zip-name-encoding`;
   WinZip AES AE-2 creation (AES-256) and AE-1/AE-2 read (AES-128/192/256),
-  payload-only encryption with visible names, per-entry salts.
+  payload-only encryption with visible names, per-entry salts; raw
+  `.zip.001` split volumes.
 - 7z: LZMA2/COPY plus BZip2/Deflate/PPMd creation via `--7z-codec`; AES-256
   payload encryption and optional header encryption via
   `--addpassword`/`--password-file`; documented
   codec/filter whitelist for reading; optional solid blocks and BCJ/Delta
-  filters for creation.
+  filters for creation; raw `.7z.001` split volumes.
 - tar family: raw tar and gzip/bzip2/XZ wrappers as documented in the format
   guides.
 - NASM CRC-32: x86-64 PCLMULQDQ folding with a scalar slicing-by-8 fallback and
@@ -30,9 +31,6 @@ The detailed compatibility tables and limitations remain in
 
 These are planned, not implemented:
 
-- **Split volumes**: 7z `.7z.001` series and ZIP `.zip.001` series, with
-  automatic discovery of contiguous volumes and rejection of missing or extra
-  volumes. Recovery volumes are not planned.
 - **7z hard-link metadata**: deferred because the selected pure-Rust backend
   exposes no hard-link metadata field.
 - **NASM CRC-64/XZ integration**: deferred until `lzma-rust2` exposes a usable

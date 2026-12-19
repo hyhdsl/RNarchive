@@ -42,6 +42,7 @@ pub use sevenz_rust2::Password;
 
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
 use crate::archive::tar::TarTime;
+use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pending_archive};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 /// Fixed dictionary size for 7z LZMA2 creation (profile default).
@@ -706,66 +707,20 @@ pub fn create_sevenz_file(
 /// Each source file is reopened and checked against its collection snapshot
 /// before and after the payload is consumed. Encoder memory is estimated before
 /// opening the output; over-budget levels fail with `limit-exceeded`.
-pub fn create_sevenz_file_with_password(
-    output_path: &Path,
-    inputs: &[PathBuf],
-    overwrite: bool,
+fn write_sevenz_archive(
+    output: &mut PendingFile,
+    sources: &[SourceEntry],
     options: &SevenZCreateOptions,
     password: Option<&Password>,
+    content_methods: Vec<EncoderConfiguration>,
     cancel: &CancelToken,
-    limits: &Limits,
 ) -> Result<SevenZCreateSummary, RnError> {
-    if options.level > 9 {
-        return Err(RnError::usage(
-            "7z compression level must be between 0 and 9",
-        ));
-    }
-    if options.encrypt_headers && password.is_none_or(Password::is_empty) {
-        return Err(password_required(
-            "7z header encryption requires a non-empty password",
-        ));
-    }
-    if options.reproducible && password.is_some_and(|password| !password.is_empty()) {
-        return Err(RnError::usage(
-            "--reproducible cannot be combined with 7z encryption because AES salt/IV are random",
-        ));
-    }
-    validate_output_path(output_path, inputs)?;
-    let sources = collect_sources(inputs, limits)?;
-    // A repeated filter would produce a redundant coder chain and makes the
-    // intended order ambiguous; reject it as a usage error. The filter list is
-    // small (bounded by the enum), so a linear duplicate check is sufficient.
-    for (index, filter) in options.filters.iter().enumerate() {
-        if options.filters[..index].contains(filter) {
-            return Err(RnError::usage(
-                "the same --7z-filter may only be specified once",
-            ));
-        }
-    }
-    let mut content_methods =
-        sevenz_content_methods(options.codec, options.level, &options.filters, limits)?;
-    if let Some(password) = password.filter(|password| !password.is_empty()) {
-        // The backend's own encrypted writer uses [AES, compressor]; adding
-        // AES at the front keeps the destination-facing coder first. With
-        // filters the effective data flow is filter -> compressor -> AES.
-        content_methods.insert(0, AesEncoderOptions::new(password.clone()).into());
-    }
-    let file_name = output_path
-        .file_name()
-        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
-    let parent = output_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let safe_name = SafePath::parse(Path::new(file_name))?;
-    let target = TargetDir::open(parent)?;
-    let mut pending = target.create_file(&safe_name, overwrite)?;
-    pending.truncate(0)?;
-    pending.seek(SeekFrom::Start(0))?;
+    output.truncate(0)?;
+    output.seek(SeekFrom::Start(0))?;
     let mut entries = 0_u64;
     let mut file_bytes = 0_u64;
     {
-        let mut writer = ArchiveWriter::new(&mut pending)
+        let mut writer = ArchiveWriter::new(&mut *output)
             .map_err(|error| sevenz_write_error("failed to create 7z archive", error))?;
         writer.set_encrypt_header(
             options.encrypt_headers && password.is_some_and(|password| !password.is_empty()),
@@ -782,7 +737,7 @@ pub fn create_sevenz_file_with_password(
         if use_solid {
             let mut solid_entries = Vec::with_capacity(sources.len());
             let mut solid_readers = Vec::with_capacity(sources.len());
-            for source in &sources {
+            for source in sources {
                 cancel.check()?;
                 let archive_entry = source_to_archive_entry(source, options.reproducible);
                 match source.kind {
@@ -815,7 +770,7 @@ pub fn create_sevenz_file_with_password(
                     }
                 })?;
         } else {
-            for source in &sources {
+            for source in sources {
                 cancel.check()?;
                 let archive_entry = source_to_archive_entry(source, options.reproducible);
                 match source.kind {
@@ -851,11 +806,142 @@ pub fn create_sevenz_file_with_password(
             .finish()
             .map_err(|error| io_failure("failed to finish 7z archive", error))?;
     }
-    pending.commit()?;
     Ok(SevenZCreateSummary {
         entries,
         file_bytes,
     })
+}
+
+/// Validates 7z creation options and builds the compressor/filter chain.
+///
+/// This shared preflight runs before opening any output or scratch file, so
+/// invalid levels, repeated filters, invalid encryption combinations and
+/// memory-budget failures never allocate a destination. Both single-file and
+/// multi-volume creation call it exactly once.
+fn validate_sevenz_create(
+    options: &SevenZCreateOptions,
+    password: Option<&Password>,
+    limits: &Limits,
+) -> Result<Vec<EncoderConfiguration>, RnError> {
+    if options.level > 9 {
+        return Err(RnError::usage(
+            "7z compression level must be between 0 and 9",
+        ));
+    }
+    if options.encrypt_headers && password.is_none_or(Password::is_empty) {
+        return Err(password_required(
+            "7z header encryption requires a non-empty password",
+        ));
+    }
+    if options.reproducible && password.is_some_and(|password| !password.is_empty()) {
+        return Err(RnError::usage(
+            "--reproducible cannot be combined with 7z encryption because AES salt/IV are random",
+        ));
+    }
+    // A repeated filter would produce a redundant coder chain and makes the
+    // intended order ambiguous; reject it as a usage error. The filter list is
+    // small (bounded by the enum), so a linear duplicate check is sufficient.
+    for (index, filter) in options.filters.iter().enumerate() {
+        if options.filters[..index].contains(filter) {
+            return Err(RnError::usage(
+                "the same --7z-filter may only be specified once",
+            ));
+        }
+    }
+    let mut content_methods =
+        sevenz_content_methods(options.codec, options.level, &options.filters, limits)?;
+    if let Some(password) = password.filter(|password| !password.is_empty()) {
+        // The backend's own encrypted writer uses [AES, compressor]; adding
+        // AES at the front keeps the destination-facing coder first. With
+        // filters the effective data flow is filter -> compressor -> AES.
+        content_methods.insert(0, AesEncoderOptions::new(password.clone()).into());
+    }
+    Ok(content_methods)
+}
+
+/// Creates a single-file 7z archive, optionally encrypted.
+pub fn create_sevenz_file_with_password(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &SevenZCreateOptions,
+    password: Option<&Password>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZCreateSummary, RnError> {
+    let content_methods = validate_sevenz_create(options, password, limits)?;
+    validate_output_path(output_path, inputs)?;
+    let sources = collect_sources(inputs, limits)?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let safe_name = SafePath::parse(Path::new(file_name))?;
+    let target = TargetDir::open(parent)?;
+    let mut pending = target.create_file(&safe_name, overwrite)?;
+    let summary = write_sevenz_archive(
+        &mut pending,
+        &sources,
+        options,
+        password,
+        content_methods,
+        cancel,
+    )?;
+    pending.commit()?;
+    Ok(summary)
+}
+
+/// Creates a raw 7-Zip-style multi-volume 7z archive.
+///
+/// The complete archive is first written to a hidden scratch file (all
+/// compression, solid/filter, encryption and header-encryption logic remains
+/// identical), then split into `<output>.001`, `.002`, ... at exactly
+/// `volume_size` bytes except the final volume. The scratch file is never
+/// published. Volume files are created/committed through `TargetDir`; a late
+/// commit failure is per-volume rather than a whole-set transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn create_sevenz_volumes_with_password(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &SevenZCreateOptions,
+    password: Option<&Password>,
+    volume_size: u64,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZCreateSummary, RnError> {
+    let content_methods = validate_sevenz_create(options, password, limits)?;
+    validate_output_path(output_path, inputs)?;
+    let sources = collect_sources(inputs, limits)?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let target = TargetDir::open(parent)?;
+    let mut scratch = target.create_scratch_file()?;
+    let summary = write_sevenz_archive(
+        &mut scratch,
+        &sources,
+        options,
+        password,
+        content_methods,
+        cancel,
+    )?;
+    split_pending_archive(
+        &target,
+        file_name,
+        &mut scratch,
+        volume_size,
+        overwrite,
+        cancel,
+    )?;
+    Ok(summary)
 }
 
 /// Builds the compressor/filter chain and checks the encoder memory estimate.
@@ -1071,12 +1157,103 @@ fn verify_source_after_read(
 }
 
 /// Lists all entries of a 7z file after validating its header.
+///
+/// Multi-volume input is supplied as the first `.7z.001` path; see
+/// [`list_sevenz_volumes_with_password`].
 pub fn list_sevenz_file(
     path: &Path,
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<Vec<SevenZEntry>, RnError> {
     list_sevenz_file_with_password(path, &Password::empty(), cancel, limits)
+}
+
+/// Opens a concatenated 7z volume stream after checking its declared length.
+///
+/// 7z's start header declares `32 + next_header_offset + next_header_size`
+/// bytes for the complete archive. Comparing that with the sum of discovered
+/// volume sizes rejects trailing extra volumes before the backend can ignore
+/// them. Missing bytes/gaps are rejected by volume discovery first.
+fn open_sevenz_volume_archive(
+    first: &Path,
+    password: &Password,
+    limits: &Limits,
+) -> Result<SevenZArchive<MultiVolumeReader>, RnError> {
+    let mut reader = open_volume_reader(first)?;
+    let total = reader.total_len();
+    let mut start = [0_u8; 32];
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| io_failure("failed to seek to 7z volume start", error))?;
+    reader
+        .read_exact(&mut start)
+        .map_err(|_| corrupt("7z volume start header is truncated"))?;
+    let next_offset = u64::from_le_bytes([
+        start[12], start[13], start[14], start[15], start[16], start[17], start[18], start[19],
+    ]);
+    let next_size = u64::from_le_bytes([
+        start[20], start[21], start[22], start[23], start[24], start[25], start[26], start[27],
+    ]);
+    let declared = 32_u64
+        .checked_add(next_offset)
+        .and_then(|value| value.checked_add(next_size))
+        .ok_or_else(|| corrupt("7z volume declared length overflows"))?;
+    if declared != total {
+        return Err(corrupt(
+            "7z volume total length does not match the archive start header (missing or extra volumes?)",
+        ));
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| io_failure("failed to seek to 7z volume start", error))?;
+    SevenZArchive::open_with_password(reader, password, limits)
+}
+
+/// Lists entries from a `.7z.001` multi-volume set.
+pub fn list_sevenz_volumes_with_password(
+    first: &Path,
+    password: &Password,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<Vec<SevenZEntry>, RnError> {
+    let archive = open_sevenz_volume_archive(first, password, limits)?;
+    cancel.check()?;
+    Ok(archive.entries().to_vec())
+}
+
+/// Returns archive statistics from a `.7z.001` multi-volume set.
+pub fn info_sevenz_volumes_with_password(
+    first: &Path,
+    password: &Password,
+    limits: &Limits,
+) -> Result<SevenZInfo, RnError> {
+    let archive = open_sevenz_volume_archive(first, password, limits)?;
+    Ok(archive.info())
+}
+
+/// Tests a `.7z.001` multi-volume set with a password.
+pub fn test_sevenz_volumes_with_password(
+    first: &Path,
+    password: &Password,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZTestSummary, RnError> {
+    let mut archive = open_sevenz_volume_archive(first, password, limits)?;
+    archive.test(cancel)
+}
+
+/// Extracts a `.7z.001` multi-volume set into an existing directory.
+pub fn extract_sevenz_volumes_with_password(
+    first: &Path,
+    password: &Password,
+    destination: &Path,
+    overwrite: bool,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZExtractSummary, RnError> {
+    let mut archive = open_sevenz_volume_archive(first, password, limits)?;
+    let target = TargetDir::open(destination)?;
+    archive.extract(&target, overwrite, cancel)
 }
 
 /// Lists a 7z file using an explicit password.

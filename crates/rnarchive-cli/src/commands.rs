@@ -15,9 +15,13 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use rnarchive::archive::is_volume_path;
 use rnarchive::archive::sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZEntry, SevenZFilter,
-    create_sevenz_file_with_password, extract_sevenz_file_with_password,
+    create_sevenz_file_with_password, create_sevenz_volumes_with_password,
+    extract_sevenz_file_with_password, extract_sevenz_volumes_with_password,
+    info_sevenz_volumes_with_password, list_sevenz_volumes_with_password,
+    test_sevenz_volumes_with_password,
 };
 use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarEntry, TarStreamFormat, create_tar_file, extract_tar_file,
@@ -25,7 +29,9 @@ use rnarchive::archive::tar::{
 };
 use rnarchive::archive::zip::{
     ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_password,
-    extract_zip_file_with_options_and_password,
+    create_zip_volumes_with_password, extract_zip_file_with_options_and_password,
+    extract_zip_volumes_with_options_and_password, info_zip_volumes_with_options_and_password,
+    list_zip_volumes_with_options_and_password, test_zip_volumes_with_options_and_password,
 };
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
@@ -132,6 +138,11 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             "--addpassword and --password-file are supported only for 7z or ZIP creation",
         ));
     }
+    if args.volume_size.is_some() && !matches!(format, Format::SevenZ | Format::Zip) {
+        return Err(RnError::usage(
+            "--volume-size is supported only for 7z or ZIP creation",
+        ));
+    }
     let limits = Limits::default();
     match format {
         Format::Zip => {
@@ -141,15 +152,28 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 level: args.level.unwrap_or(6),
                 reproducible: args.reproducible,
             };
-            create_zip_file_with_password(
-                &args.output,
-                &args.inputs,
-                args.overwrite,
-                &options,
-                password.as_deref(),
-                cancel,
-                &limits,
-            )?;
+            if let Some(volume_size) = args.volume_size {
+                create_zip_volumes_with_password(
+                    &args.output,
+                    &args.inputs,
+                    args.overwrite,
+                    &options,
+                    password.as_deref(),
+                    volume_size,
+                    cancel,
+                    &limits,
+                )?;
+            } else {
+                create_zip_file_with_password(
+                    &args.output,
+                    &args.inputs,
+                    args.overwrite,
+                    &options,
+                    password.as_deref(),
+                    cancel,
+                    &limits,
+                )?;
+            }
         }
         Format::Tar => {
             // Raw tar has no compression level. Reject any explicit value
@@ -251,15 +275,28 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 filters,
             };
             let sevenz_password = password.as_deref().map(Password::from);
-            create_sevenz_file_with_password(
-                &args.output,
-                &args.inputs,
-                args.overwrite,
-                &options,
-                sevenz_password.as_ref(),
-                cancel,
-                &limits,
-            )?;
+            if let Some(volume_size) = args.volume_size {
+                create_sevenz_volumes_with_password(
+                    &args.output,
+                    &args.inputs,
+                    args.overwrite,
+                    &options,
+                    sevenz_password.as_ref(),
+                    volume_size,
+                    cancel,
+                    &limits,
+                )?;
+            } else {
+                create_sevenz_file_with_password(
+                    &args.output,
+                    &args.inputs,
+                    args.overwrite,
+                    &options,
+                    sevenz_password.as_ref(),
+                    cancel,
+                    &limits,
+                )?;
+            }
         }
     }
     Ok(())
@@ -278,38 +315,71 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
+    validate_volume_format(format, &args.archive)?;
     match format {
         ReadFormat::Zip => {
-            let password = resolve_zip_read_password(
-                &args.archive,
-                args.zip_name_encoding,
-                args.password_file.as_deref(),
-                true,
-            )?;
-            extract_zip_file_with_options_and_password(
-                &args.archive,
-                &args.directory,
-                args.overwrite,
-                &ZipReadOptions {
-                    name_encoding: args.zip_name_encoding,
-                },
-                &password,
-                cancel,
-                &limits,
-            )?;
+            let options = ZipReadOptions {
+                name_encoding: args.zip_name_encoding,
+            };
+            if is_volume_path(&args.archive) {
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    extract_zip_volumes_with_options_and_password(
+                        &args.archive,
+                        &args.directory,
+                        args.overwrite,
+                        &options,
+                        password,
+                        cancel,
+                        &limits,
+                    )
+                })?;
+            } else {
+                let password = resolve_zip_read_password(
+                    &args.archive,
+                    args.zip_name_encoding,
+                    args.password_file.as_deref(),
+                    true,
+                )?;
+                extract_zip_file_with_options_and_password(
+                    &args.archive,
+                    &args.directory,
+                    args.overwrite,
+                    &options,
+                    &password,
+                    cancel,
+                    &limits,
+                )?;
+            }
         }
         ReadFormat::SevenZ => {
-            let password =
-                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), true)?;
-            let password = Password::from(password.as_str());
-            extract_sevenz_file_with_password(
-                &args.archive,
-                &password,
-                &args.directory,
-                args.overwrite,
-                cancel,
-                &limits,
-            )?;
+            if is_volume_path(&args.archive) {
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    let password = Password::from(password);
+                    extract_sevenz_volumes_with_password(
+                        &args.archive,
+                        &password,
+                        &args.directory,
+                        args.overwrite,
+                        cancel,
+                        &limits,
+                    )
+                })?;
+            } else {
+                let password = resolve_sevenz_read_password(
+                    &args.archive,
+                    args.password_file.as_deref(),
+                    true,
+                )?;
+                let password = Password::from(password.as_str());
+                extract_sevenz_file_with_password(
+                    &args.archive,
+                    &password,
+                    &args.directory,
+                    args.overwrite,
+                    cancel,
+                    &limits,
+                )?;
+            }
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             extract_tar_file(
@@ -339,17 +409,34 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
+    validate_volume_format(format, &args.archive)?;
     match format {
         ReadFormat::Zip => {
-            let password = resolve_zip_read_password(
-                &args.archive,
-                args.zip_name_encoding,
-                args.password_file.as_deref(),
-                false,
-            )?;
-            let archive = open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?;
+            let entries = if is_volume_path(&args.archive) {
+                let options = ZipReadOptions {
+                    name_encoding: args.zip_name_encoding,
+                };
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    list_zip_volumes_with_options_and_password(
+                        &args.archive,
+                        &options,
+                        password,
+                        &limits,
+                    )
+                })?
+            } else {
+                let password = resolve_zip_read_password(
+                    &args.archive,
+                    args.zip_name_encoding,
+                    args.password_file.as_deref(),
+                    false,
+                )?;
+                open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?
+                    .entries()
+                    .to_vec()
+            };
             print_list_header();
-            for entry in archive.entries() {
+            for entry in &entries {
                 let modified = entry
                     .modified()
                     .map(|time| time.to_string())
@@ -363,11 +450,23 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             }
         }
         ReadFormat::SevenZ => {
-            let password =
-                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), false)?;
-            let archive = open_sevenz_with_password(&args.archive, &password)?;
+            let entries = if is_volume_path(&args.archive) {
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    let password = Password::from(password);
+                    list_sevenz_volumes_with_password(&args.archive, &password, cancel, &limits)
+                })?
+            } else {
+                let password = resolve_sevenz_read_password(
+                    &args.archive,
+                    args.password_file.as_deref(),
+                    false,
+                )?;
+                open_sevenz_with_password(&args.archive, &password)?
+                    .entries()
+                    .to_vec()
+            };
             print_list_header();
-            for entry in archive.entries() {
+            for entry in &entries {
                 print_sevenz_list_row(entry);
             }
         }
@@ -397,16 +496,30 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
+    validate_volume_format(format, &args.archive)?;
     match format {
         ReadFormat::Zip => {
-            let password = resolve_zip_read_password(
-                &args.archive,
-                args.zip_name_encoding,
-                args.password_file.as_deref(),
-                false,
-            )?;
-            let archive = open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?;
-            let info = archive.info();
+            let info = if is_volume_path(&args.archive) {
+                let options = ZipReadOptions {
+                    name_encoding: args.zip_name_encoding,
+                };
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    info_zip_volumes_with_options_and_password(
+                        &args.archive,
+                        &options,
+                        password,
+                        &limits,
+                    )
+                })?
+            } else {
+                let password = resolve_zip_read_password(
+                    &args.archive,
+                    args.zip_name_encoding,
+                    args.password_file.as_deref(),
+                    false,
+                )?;
+                open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?.info()
+            };
             println!("Format: ZIP");
             println!("Entries: {}", info.entries);
             println!("Uncompressed size: {}", info.uncompressed_size);
@@ -415,10 +528,19 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             println!("Comment length: {}", info.comment_length);
         }
         ReadFormat::SevenZ => {
-            let password =
-                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), false)?;
-            let archive = open_sevenz_with_password(&args.archive, &password)?;
-            let info = archive.info();
+            let info = if is_volume_path(&args.archive) {
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    let password = Password::from(password);
+                    info_sevenz_volumes_with_password(&args.archive, &password, &limits)
+                })?
+            } else {
+                let password = resolve_sevenz_read_password(
+                    &args.archive,
+                    args.password_file.as_deref(),
+                    false,
+                )?;
+                open_sevenz_with_password(&args.archive, &password)?.info()
+            };
             println!("Format: 7z");
             println!("Entries: {}", info.entries);
             println!("Regular files: {}", info.files);
@@ -468,27 +590,53 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
+    validate_volume_format(format, &args.archive)?;
     match format {
         ReadFormat::Zip => {
-            let password = resolve_zip_read_password(
-                &args.archive,
-                args.zip_name_encoding,
-                args.password_file.as_deref(),
-                true,
-            )?;
-            let mut archive =
-                open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?;
-            let summary = archive.test(cancel)?;
+            let summary = if is_volume_path(&args.archive) {
+                let options = ZipReadOptions {
+                    name_encoding: args.zip_name_encoding,
+                };
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    test_zip_volumes_with_options_and_password(
+                        &args.archive,
+                        &options,
+                        password,
+                        cancel,
+                        &limits,
+                    )
+                })?
+            } else {
+                let password = resolve_zip_read_password(
+                    &args.archive,
+                    args.zip_name_encoding,
+                    args.password_file.as_deref(),
+                    true,
+                )?;
+                let mut archive =
+                    open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?;
+                archive.test(cancel)?
+            };
             println!(
                 "OK: {} files, {} bytes verified",
                 summary.files, summary.bytes
             );
         }
         ReadFormat::SevenZ => {
-            let password =
-                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), true)?;
-            let mut archive = open_sevenz_with_password(&args.archive, &password)?;
-            let summary = archive.test(cancel)?;
+            let summary = if is_volume_path(&args.archive) {
+                run_with_optional_password(args.password_file.as_deref(), |password| {
+                    let password = Password::from(password);
+                    test_sevenz_volumes_with_password(&args.archive, &password, cancel, &limits)
+                })?
+            } else {
+                let password = resolve_sevenz_read_password(
+                    &args.archive,
+                    args.password_file.as_deref(),
+                    true,
+                )?;
+                let mut archive = open_sevenz_with_password(&args.archive, &password)?;
+                archive.test(cancel)?
+            };
             println!(
                 "OK: {} files, {} bytes verified",
                 summary.files, summary.bytes
@@ -644,6 +792,48 @@ fn validate_archive_password_file(
         ));
     }
     Ok(())
+}
+
+/// Rejects multi-volume-looking inputs for formats without volume support.
+///
+/// Detection is lexical (`.001` suffix); content still decides 7z vs ZIP.
+/// tar-family multi-volume sets are not part of the profile.
+fn validate_volume_format(format: ReadFormat, path: &Path) -> Result<(), RnError> {
+    if is_volume_path(path) && !matches!(format, ReadFormat::SevenZ | ReadFormat::Zip) {
+        return Err(RnError::usage(
+            "multi-volume input is supported only for 7z or ZIP archives",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs one encrypted-capable read operation, prompting only when needed.
+///
+/// Without `--password-file`, the operation is first attempted with an empty
+/// password. `password-required`/`bad-password` from an encrypted header or
+/// payload triggers one hidden prompt and one retry. An explicit password file
+/// is never retried. Unencrypted archives and metadata-only reads on
+/// content-encrypted archives succeed without a prompt.
+fn run_with_optional_password<T>(
+    password_file: Option<&Path>,
+    mut operation: impl FnMut(&str) -> Result<T, RnError>,
+) -> Result<T, RnError> {
+    if let Some(password) = resolve_read_password(password_file)? {
+        return operation(&password);
+    }
+    match operation("") {
+        Ok(value) => Ok(value),
+        Err(error)
+            if matches!(
+                error.code(),
+                ErrorCode::PasswordRequired | ErrorCode::BadPassword
+            ) =>
+        {
+            let password = prompt_existing_password()?;
+            operation(&password)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Resolves the password needed by a read-only or extracting 7z operation.

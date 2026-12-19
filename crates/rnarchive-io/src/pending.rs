@@ -12,7 +12,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, FileTimes, Permissions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::SystemTime;
 
 use crate::io_error;
@@ -193,6 +193,20 @@ impl Write for PendingFile {
             .as_mut()
             .ok_or_else(|| io::Error::other("temporary file is closed"))?
             .flush()
+    }
+}
+
+impl Read for PendingFile {
+    /// Reads from the temporary handle.
+    ///
+    /// Used by multi-volume creation to split a completed single-stream
+    /// archive without reopening the hidden temporary path. The cursor is the
+    /// same one as [`Seek`]; callers rewind before copying.
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("temporary file is closed"))?
+            .read(buffer)
     }
 }
 

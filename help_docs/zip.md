@@ -10,7 +10,7 @@ RNarchive supports ZIP archives alongside 7z and the tar family. This is an earl
 ## Commands
 
 ```sh
-rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--reproducible] [--addpassword | --password-file PATH] [--overwrite] <inputs...>
+rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--reproducible] [--addpassword | --password-file PATH] [--volume-size SIZE] [--overwrite] <inputs...>
 rnarchive extract [-C destination] [--overwrite] [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
 rnarchive list [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
 rnarchive info [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
@@ -35,6 +35,16 @@ The archive format is detected from content, not from the filename. For `create`
 - The archive is written to a temporary file in the output directory and published only after success. Existing output requires `--overwrite`.
 - ZIP64 is used automatically when sizes, offsets, or entry counts need it.
 - `--reproducible` fixes entry timestamps to 1980-01-01 00:00:00 UTC. The default preserves each source file's modification time at ZIP's two-second DOS precision. It cannot be combined with encryption because each entry's salt (and therefore bytes) is random; that combination is a usage error.
+- `--volume-size SIZE` creates a raw 7-Zip-style ZIP volume set:
+  `-o out.zip` writes `out.zip.001`, `out.zip.002`, ...; every volume except the
+  last is exactly SIZE bytes. SIZE accepts bytes or binary suffixes
+  K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB (1024-based); only 7z/ZIP creation
+  accepts it. Read commands must name `out.zip.001`; contiguous volumes are
+  concatenated, missing gaps and trailing extra volumes are rejected, and no
+  recovery volumes exist. ZIP central-directory offsets are offsets in the
+  concatenated logical stream. WinZip AES encryption, ZIP64 and name-encoding
+  options combine with volumes; publication is per-volume rather than a
+  whole-set transaction.
 - Only executable bits and the regular/directory type are stored in Unix attributes; owner, group, ACL, extended-attribute, setuid, setgid, and sticky metadata are not stored.
 
 ## Extract

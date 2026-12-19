@@ -188,6 +188,45 @@ impl TargetDir {
             "failed to allocate a unique temporary file name",
         ))
     }
+
+    /// Creates an uncommitted scratch file in the root directory.
+    ///
+    /// Multi-volume creation first writes the complete archive into a hidden
+    /// temporary file, then copies fixed-size slices into final volume
+    /// destinations. The scratch file has no destination name and is never
+    /// published; dropping the returned value removes it. This keeps the
+    /// temporary archive inside the confined directory without inventing a
+    /// visible intermediate filename.
+    pub fn create_scratch_file(&self) -> Result<PendingFile, IoError> {
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp_name =
+                OsString::from(format!(".rnarchive-{}-{serial}.tmp", std::process::id()));
+            let file = open_exclusive_temp(&self.root, &temp_name);
+            match file {
+                Ok(file) => {
+                    let parent = self.root.try_clone().map_err(|error| {
+                        io_error("failed to clone destination root handle", error)
+                    })?;
+                    return Ok(PendingFile::new(
+                        parent,
+                        temp_name.clone(),
+                        temp_name,
+                        false,
+                        file,
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(io_error("failed to create exclusive scratch file", error));
+                }
+            }
+        }
+        Err(IoError::new(
+            IoErrorKind::Io,
+            "failed to allocate a unique scratch file name",
+        ))
+    }
 }
 
 /// Creates a brand-new temporary file with `create_new(true)` so an existing
@@ -200,7 +239,10 @@ fn open_exclusive_temp(parent: &Dir, name: &OsStr) -> io::Result<std::fs::File> 
     // following an attacker-controlled existing name. Unix starts at mode
     // 0600; archive adapters apply safe final modes before commit.
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    // Read access supports the hidden scratch file used by multi-volume
+    // creation; ordinary PendingFile callers still only write/seek. The
+    // exclusive-create semantics and final publication policy are unchanged.
+    options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;

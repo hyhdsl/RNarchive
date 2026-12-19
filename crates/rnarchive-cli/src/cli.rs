@@ -69,6 +69,14 @@ pub struct CreateArgs {
     /// Fixed timestamps and normalised metadata for reproducible output.
     #[arg(long)]
     pub reproducible: bool,
+    /// Split 7z/ZIP output into fixed-size volumes (`<output>.001`, `.002`, ...).
+    ///
+    /// Accepts bytes or a binary suffix: K/KB/KiB, M/MB/MiB, G/GB/GiB,
+    /// T/TB/TiB (1024-based). The value must be greater than zero. Only 7z and
+    /// ZIP creation accept this option; tar-family formats do not support
+    /// multi-volume output.
+    #[arg(long = "volume-size", value_name = "SIZE", value_parser = parse_volume_size)]
+    pub volume_size: Option<u64>,
     /// Pack 7z file payloads into one solid block (7z format only).
     ///
     /// The default remains non-solid per-file blocks. Solid blocks can improve
@@ -227,6 +235,47 @@ pub enum Format {
     /// tar compressed with xz.
     #[value(name = "tar.xz")]
     TarXz,
+}
+
+/// Parses `--volume-size` with optional binary K/M/G/T suffixes.
+///
+/// The numeric prefix is an unsigned integer; suffixes are case-insensitive
+/// and use 1024-based multipliers (`KB`/`K`/`KiB` are all 1024). Zero and
+/// overflow are rejected by the clap value parser before command execution.
+pub fn parse_volume_size(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("volume size must not be empty".to_owned());
+    }
+    let digits_end = value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len());
+    if digits_end == 0 {
+        return Err("volume size must start with a number".to_owned());
+    }
+    let number = value[..digits_end]
+        .parse::<u64>()
+        .map_err(|_| "volume size number is too large".to_owned())?;
+    let suffix = value[digits_end..].to_ascii_lowercase();
+    let multiplier = match suffix.as_str() {
+        "" | "b" => 1_u64,
+        "k" | "kb" | "kib" => 1_u64 << 10,
+        "m" | "mb" | "mib" => 1_u64 << 20,
+        "g" | "gb" | "gib" => 1_u64 << 30,
+        "t" | "tb" | "tib" => 1_u64 << 40,
+        _ => {
+            return Err(format!(
+                "unsupported volume-size suffix '{suffix}'; use B, K/KB/KiB, M/MB/MiB, G/GB/GiB or T/TB/TiB"
+            ));
+        }
+    };
+    let size = number
+        .checked_mul(multiplier)
+        .ok_or_else(|| "volume size is too large".to_owned())?;
+    if size == 0 {
+        return Err("volume size must be greater than zero".to_owned());
+    }
+    Ok(size)
 }
 
 /// 7z creation filters accepted by `--7z-filter`.

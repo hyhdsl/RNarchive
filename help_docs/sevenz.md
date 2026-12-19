@@ -11,7 +11,7 @@ tar family. This is still an early preview; do not rely on it as a backup tool.
 ## Commands
 
 ```sh
-rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--7z-codec CODEC] [--solid] [--7z-filter FILTER]... [--addpassword | --password-file PATH] [--encrypt-headers] [--reproducible] [--overwrite] <inputs...>
+rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--7z-codec CODEC] [--solid] [--7z-filter FILTER]... [--addpassword | --password-file PATH] [--encrypt-headers] [--volume-size SIZE] [--reproducible] [--overwrite] <inputs...>
 rnarchive extract [-C destination] [--overwrite] [--password-file PATH] <archive.7z>
 rnarchive list <archive.7z> [--password-file PATH]
 rnarchive info <archive.7z> [--password-file PATH]
@@ -64,6 +64,16 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   the effective coder order is filter -> compressor -> AES-256.
 - `--reproducible` cannot be combined with 7z encryption because the AES
   salt/IV are random; that combination is a usage error.
+- `--volume-size SIZE` creates a 7-Zip-style raw volume set:
+  `-o out.7z` writes `out.7z.001`, `out.7z.002`, ...; every volume except the
+  last is exactly SIZE bytes. SIZE accepts bytes or binary suffixes
+  K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB (1024-based). The option is valid
+  only for 7z/ZIP creation. Read commands must name the first volume
+  (`out.7z.001`); contiguous volumes are concatenated, gaps and trailing extra
+  volumes are rejected, and no recovery volumes are created. Encryption,
+  solid, filters and header encryption combine with volumes because splitting
+  is a byte-slice operation over the completed archive. Publication is
+  per-volume; a late commit failure can leave earlier volumes in place.
 - Regular files and directories are collected with the same sorting, traversal,
   no-follow, output-containment and source-snapshot checks as ZIP. Source files
   are reopened and checked before/after reading.
