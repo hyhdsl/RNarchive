@@ -56,9 +56,10 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
   stderr channel are unchanged. Clap help/version output is not an error and is
   not wrapped.
 - The core library exposes a synchronous `PasswordProvider` callback for
-  extraction/test APIs. It has no CLI flag; the CLI keeps its existing
-  `--password-file` and hidden prompt behavior. List/info/create provider wiring
-  remains a later slice.
+  extraction/test/create APIs; 7z list/info also accept it when a header needs
+  a password. ZIP list/info need no password (WinZip AES encrypts payloads, not
+  metadata) and tar has no encryption. It has no CLI flag; the CLI keeps its
+  existing `--password-file` and hidden prompt behavior.
 
 ## Read methods and rejected features
 

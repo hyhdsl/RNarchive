@@ -1735,13 +1735,15 @@ pub fn create_zip_file_with_control(
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let safe_name = SafePath::parse(Path::new(file_name))?;
+    let encrypt = control.encrypt;
+    let resolved_password = control.resolve_create_password(output_path, password, encrypt)?;
     let target = TargetDir::open(parent)?;
     let mut pending = target.create_file(&safe_name, overwrite)?;
     let summary = create_zip_with_password_and_control(
         &mut pending,
         &sources,
         options,
-        password,
+        resolved_password.as_deref(),
         control,
         cancel,
         limits,
@@ -1815,13 +1817,15 @@ pub fn create_zip_volumes_with_control(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let encrypt = control.encrypt;
+    let resolved_password = control.resolve_create_password(output_path, password, encrypt)?;
     let target = TargetDir::open(parent)?;
     let mut scratch = target.create_scratch_file()?;
     let summary = create_zip_with_password_and_control(
         &mut scratch,
         &sources,
         options,
-        password,
+        resolved_password.as_deref(),
         control,
         cancel,
         limits,

@@ -2374,6 +2374,11 @@ pub fn create_tar_file_with_control(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarCreateSummary, RnError> {
+    if control.encrypt {
+        return Err(RnError::usage(
+            "tar-family creation does not support encryption",
+        ));
+    }
     validate_tar_compression(options)?;
     validate_output_path(output_path, inputs)?;
     let sources = collect_tar_sources(inputs, limits)?;
