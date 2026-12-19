@@ -15,6 +15,10 @@ use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 
+use rnarchive::archive::gzip::{
+    GzipCreateOptions, create_gzip_file_with_control, extract_gzip_file_with_options,
+    gzip_contains_tar, info_gzip_file, list_gzip_file, test_gzip_file_with_options,
+};
 use rnarchive::archive::is_volume_path;
 use rnarchive::archive::sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZFilter,
@@ -60,6 +64,8 @@ enum ReadFormat {
     TarBz2,
     /// tar stream wrapped in one or more XZ streams.
     TarXz,
+    /// Standalone single-file gzip.
+    Gzip,
     /// 7z whitelist container.
     SevenZ,
 }
@@ -68,7 +74,7 @@ impl ReadFormat {
     /// Returns the tar-family stream format, or `None` for non-tar formats.
     fn tar_stream_format(self) -> Option<TarStreamFormat> {
         match self {
-            Self::Zip | Self::SevenZ => None,
+            Self::Zip | Self::SevenZ | Self::Gzip => None,
             Self::Tar => Some(TarStreamFormat::Tar),
             Self::TarGz => Some(TarStreamFormat::Gzip),
             Self::TarBz2 => Some(TarStreamFormat::Bzip2),
@@ -84,6 +90,7 @@ impl ReadFormat {
             Self::TarGz => "tar.gz",
             Self::TarBz2 => "tar.bz2",
             Self::TarXz => "tar.xz",
+            Self::Gzip => "gzip",
             Self::SevenZ => "7z",
         }
     }
@@ -305,6 +312,23 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 bytes: summary.file_bytes,
             }
         }
+        Format::Gzip => {
+            let level = args.level.unwrap_or(6);
+            let options = GzipCreateOptions { level };
+            let summary = create_gzip_file_with_control(
+                &args.output,
+                &args.inputs,
+                args.overwrite,
+                &options,
+                &mut control,
+                cancel,
+                &limits,
+            )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
+        }
         Format::SevenZ => {
             let password =
                 resolve_create_password(args.addpassword, args.password_file.as_deref())?;
@@ -405,6 +429,7 @@ fn format_label(format: Format) -> &'static str {
         Format::TarGz => "tar.gz",
         Format::TarBz2 => "tar.bz2",
         Format::TarXz => "tar.xz",
+        Format::Gzip => "gzip",
     }
 }
 
@@ -734,6 +759,16 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
             (summary.files, summary.bytes)
         }
+        ReadFormat::Gzip => {
+            let summary = extract_gzip_file_with_options(
+                &args.archive,
+                &args.directory,
+                &mut extract_options,
+                cancel,
+                &limits,
+            )?;
+            (summary.files, summary.bytes)
+        }
     };
     if args.json {
         println!(
@@ -853,6 +888,16 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 })
                 .collect()
         }
+        ReadFormat::Gzip => list_gzip_file(&args.archive, cancel, &limits)?
+            .into_iter()
+            .filter(|entry| selection.matches(Path::new(entry.name())))
+            .map(|entry| ListRow {
+                size: entry.size(),
+                modified: None,
+                kind: EntryKind::File,
+                name: entry.name().to_owned(),
+            })
+            .collect(),
     };
     if args.json {
         print_list_json(&rows);
@@ -1033,6 +1078,20 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 println!("File bytes: {file_bytes}");
             }
         }
+        ReadFormat::Gzip => {
+            let info = info_gzip_file(&args.archive, cancel, &limits)?;
+            if args.json {
+                println!(
+                    "{{\"format\":\"gzip\",\"entries\":{},\"files\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.file_bytes
+                );
+            } else {
+                println!("Format: gzip");
+                println!("Entries: {}", info.entries);
+                println!("Regular files: {}", info.files);
+                println!("File bytes: {}", info.file_bytes);
+            }
+        }
     }
     Ok(())
 }
@@ -1147,9 +1206,16 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 ReadFormat::TarGz => "gzip CRC verified; tar has no per-file checksum",
                 ReadFormat::TarBz2 => "bzip2 CRC verified; tar has no per-file checksum",
                 ReadFormat::TarXz => "xz stream validated; tar has no per-file checksum",
-                ReadFormat::Zip | ReadFormat::SevenZ => unreachable!("non-tar handled above"),
+                ReadFormat::Zip | ReadFormat::SevenZ | ReadFormat::Gzip => {
+                    unreachable!("non-tar handled above")
+                }
             };
             (summary.files, summary.bytes, note)
+        }
+        ReadFormat::Gzip => {
+            let summary =
+                test_gzip_file_with_options(&args.archive, &mut test_options, cancel, &limits)?;
+            (summary.files, summary.bytes, "gzip CRC verified")
         }
     };
     if args.json {
@@ -1414,7 +1480,16 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     })?;
     let magic = &magic[..count];
     if magic.starts_with(&[0x1F, 0x8B]) {
-        return Ok(ReadFormat::TarGz);
+        let probe = File::open(path).map_err(|error| {
+            RnError::new(
+                ErrorCode::IoError,
+                format!("failed to open archive '{}': {error}", path.display()),
+            )
+        })?;
+        if gzip_contains_tar(probe)? || path_has_tar_gzip_suffix(path) {
+            return Ok(ReadFormat::TarGz);
+        }
+        return Ok(ReadFormat::Gzip);
     }
     if magic.starts_with(b"BZh") {
         return Ok(ReadFormat::TarBz2);
@@ -1441,7 +1516,7 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
     if recognized_unsupported_format(magic) {
         return Err(RnError::new(
             ErrorCode::UnsupportedFeature,
-            "only ZIP, 7z, tar, tar.gz, tar.bz2 and tar.xz archives are supported in this milestone",
+            "only ZIP, 7z, tar, tar.gz, tar.bz2, tar.xz and standalone gzip archives are supported in this milestone",
         ));
     }
     Ok(ReadFormat::Tar)
@@ -1453,6 +1528,12 @@ fn detect_read_format(path: &Path) -> Result<ReadFormat, RnError> {
 /// handled by their adapters before this check; RAR has no backend (ADR-0004).
 fn recognized_unsupported_format(magic: &[u8]) -> bool {
     magic.starts_with(b"Rar!")
+}
+
+/// Returns whether a filename carries an unambiguous tar-gzip suffix.
+fn path_has_tar_gzip_suffix(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
 }
 
 /// Infers a creation format only from an unambiguous output extension.
@@ -1472,14 +1553,18 @@ fn infer_format(output: &Path) -> Result<Format, RnError> {
         Some("7z") => Ok(Format::SevenZ),
         Some("tar") => Ok(Format::Tar),
         Some("tgz") => Ok(Format::TarGz),
-        Some("gz")
+        Some("gz") => {
             if output
                 .to_string_lossy()
                 .to_ascii_lowercase()
-                .ends_with(".tar.gz") =>
-        {
-            Ok(Format::TarGz)
+                .ends_with(".tar.gz")
+            {
+                Ok(Format::TarGz)
+            } else {
+                Ok(Format::Gzip)
+            }
         }
+        Some("gzip") => Ok(Format::Gzip),
         Some("tbz2") => Ok(Format::TarBz2),
         Some("bz2")
             if output

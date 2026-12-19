@@ -6,7 +6,7 @@ CLI still rejects the features listed there with explicit errors.
 
 ## Current implementation
 
-- Formats: ZIP, 7z, tar, tar.gz, tar.bz2 and tar.xz.
+- Formats: ZIP, 7z, tar, tar.gz, tar.bz2, tar.xz and standalone gzip (`.gz`).
 - Commands: `create`, `extract`, `list`, `info`, `test`.
 - ZIP: Store/Deflate, ZIP64, legacy name decoding via `--zip-name-encoding`;
   WinZip AES AE-2 creation (AES-256) and AE-1/AE-2 read (AES-128/192/256),
@@ -21,6 +21,8 @@ CLI still rejects the features listed there with explicit errors.
   guides.
 - NASM CRC-32: x86-64 PCLMULQDQ folding with a scalar slicing-by-8 fallback and
   the Rust reference retained for non-x86 and differential testing.
+- XZ container: project CRC-32/CRC-64 kernels, LZMA2/filter chains, block
+  splitting, and LZMA2 chunk-level parallel decompression.
 - Platforms: Windows and Linux x86-64; release packages include MSIs, tar
   archives, DEB/RPM, AppImage and portable 7-Zip SFX.
 
@@ -35,9 +37,6 @@ These are planned, not implemented:
   exposes no hard-link metadata field; 7z format support is not available.
   Standard **tar hard-link preservation** is implemented now (creation and
   strict, confined extraction); ZIP/7z still reject hard-linked source inputs.
-- **NASM CRC-64/XZ integration**: deferred until `lzma-rust2` exposes a usable
-  XZ check hook (or an upstream contribution is accepted); CRC32 is available
-  in the current build.
 - **Release**: v0.1.0 is delayed until the expanded scope and its security,
   interoperability, fuzz and packaging checks are complete. No stable release
   or tag is currently published.

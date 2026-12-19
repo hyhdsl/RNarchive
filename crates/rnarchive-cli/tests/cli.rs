@@ -1076,6 +1076,188 @@ fn tuning_options_round_trip() {
 }
 
 #[test]
+/// Standalone gzip creation, detection, listing, testing, extraction,
+/// concatenation, trailing-padding rules and failure classification.
+fn standalone_gzip_commands_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create input");
+    let payload = b"standalone gzip payload ".repeat(120);
+    fs::write(input.join("hello.txt"), &payload).expect("write source");
+    fs::write(input.join("second.txt"), b"second gzip payload").expect("write second");
+
+    let created = run_in(
+        &work,
+        &["create", "-t", "gz", "-o", "../sample.gz", "data/hello.txt"],
+    );
+    assert!(
+        created.status.success(),
+        "gzip create failed: {}",
+        text(&created.stderr)
+    );
+    let archive = temp.path().join("sample.gz");
+    let bytes = fs::read(&archive).expect("read gzip");
+    assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+    assert_eq!(bytes[3] & 0x1f, 0, "gzip flags must omit optional headers");
+    assert_eq!(&bytes[4..8], &[0, 0, 0, 0], "gzip MTIME must be zero");
+    assert_eq!(bytes[9], 255, "gzip OS must be unknown (255)");
+
+    let listed = run_in(&work, &["list", "../sample.gz"]);
+    assert!(
+        listed.status.success(),
+        "gzip list failed: {}",
+        text(&listed.stderr)
+    );
+    let listed_text = text(&listed.stdout);
+    assert!(listed_text.contains("sample"), "missing gzip entry name");
+    assert!(listed_text.contains(&payload.len().to_string()));
+
+    let info = run_in(&work, &["info", "../sample.gz"]);
+    assert!(
+        info.status.success(),
+        "gzip info failed: {}",
+        text(&info.stderr)
+    );
+    assert!(text(&info.stdout).contains("Format: gzip"));
+    assert!(text(&info.stdout).contains(&format!("File bytes: {}", payload.len())));
+
+    let tested = run_in(&work, &["test", "../sample.gz"]);
+    assert!(
+        tested.status.success(),
+        "gzip test failed: {}",
+        text(&tested.stderr)
+    );
+    assert!(text(&tested.stdout).contains("gzip CRC verified"));
+
+    let out = temp.path().join("out");
+    fs::create_dir(&out).expect("create output directory");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run_in(&work, &["extract", "-C", &out_text, "../sample.gz"]);
+    assert!(
+        extracted.status.success(),
+        "gzip extract failed: {}",
+        text(&extracted.stderr)
+    );
+    assert_eq!(fs::read(out.join("sample")).unwrap(), payload);
+
+    // Inference from .gz, and the gzip alias for -t.
+    let inferred = run_in(&work, &["create", "-o", "../inferred.gz", "data/hello.txt"]);
+    assert!(
+        inferred.status.success(),
+        "gzip inference failed: {}",
+        text(&inferred.stderr)
+    );
+    let alias = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "gzip",
+            "-o",
+            "../alias.gz",
+            "data/hello.txt",
+        ],
+    );
+    assert!(
+        alias.status.success(),
+        "gzip alias failed: {}",
+        text(&alias.stderr)
+    );
+
+    // Concatenated members are one stream; trailing zero padding is accepted.
+    let first = run_in(
+        &work,
+        &["create", "-t", "gz", "-o", "../first.gz", "data/hello.txt"],
+    );
+    let second = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "gz",
+            "-o",
+            "../second.gz",
+            "data/second.txt",
+        ],
+    );
+    assert!(first.status.success() && second.status.success());
+    let mut concatenated = fs::read(temp.path().join("first.gz")).unwrap();
+    concatenated.extend_from_slice(&fs::read(temp.path().join("second.gz")).unwrap());
+    concatenated.extend_from_slice(&[0_u8; 5]);
+    let concatenated_path = temp.path().join("concatenated.gz");
+    fs::write(&concatenated_path, &concatenated).unwrap();
+    let concatenated_text = concatenated_path.to_string_lossy().into_owned();
+    let tested_concat = run(&["test", &concatenated_text]);
+    assert!(
+        tested_concat.status.success(),
+        "concatenated gzip failed: {}",
+        text(&tested_concat.stderr)
+    );
+    let extracted_concat = run(&["extract", "-C", &out_text, &concatenated_text]);
+    assert!(extracted_concat.status.success());
+    let mut expected = payload.clone();
+    expected.extend_from_slice(b"second gzip payload");
+    assert_eq!(fs::read(out.join("concatenated")).unwrap(), expected);
+
+    // Non-zero trailing garbage, truncation, and multiple inputs are rejected.
+    let mut garbage = fs::read(&archive).unwrap();
+    garbage.extend_from_slice(b"junk");
+    let garbage_path = temp.path().join("garbage.gz");
+    fs::write(&garbage_path, garbage).unwrap();
+    let tested_garbage = run(&["test", &garbage_path.to_string_lossy()]);
+    assert_eq!(tested_garbage.status.code(), Some(1));
+    assert!(text(&tested_garbage.stderr).contains("[corrupt-data]"));
+
+    let mut truncated = fs::read(&archive).unwrap();
+    truncated.pop();
+    let truncated_path = temp.path().join("truncated.gz");
+    fs::write(&truncated_path, truncated).unwrap();
+    let tested_truncated = run(&["test", &truncated_path.to_string_lossy()]);
+    assert_eq!(tested_truncated.status.code(), Some(1));
+    assert!(text(&tested_truncated.stderr).contains("[corrupt-data]"));
+
+    let multiple = run_in(
+        &work,
+        &[
+            "create",
+            "-t",
+            "gz",
+            "-o",
+            "../multiple.gz",
+            "data/hello.txt",
+            "data/second.txt",
+        ],
+    );
+    assert!(!multiple.status.success());
+    assert!(text(&multiple.stderr).contains("exactly one regular file"));
+
+    fs::write(input.join("empty.txt"), b"").expect("write empty source");
+    let empty = run_in(
+        &work,
+        &["create", "-t", "gz", "-o", "../empty.gz", "data/empty.txt"],
+    );
+    assert!(
+        empty.status.success(),
+        "empty gzip failed: {}",
+        text(&empty.stderr)
+    );
+    let empty_test = run_in(&work, &["test", "../empty.gz"]);
+    assert!(
+        empty_test.status.success(),
+        "empty gzip test failed: {}",
+        text(&empty_test.stderr)
+    );
+    let empty_info = run_in(&work, &["info", "../empty.gz"]);
+    assert!(empty_info.status.success());
+    assert!(text(&empty_info.stdout).contains("File bytes: 0"));
+
+    let directory = run_in(&work, &["create", "-t", "gz", "-o", "../dir.gz", "data"]);
+    assert!(!directory.status.success());
+    assert!(text(&directory.stderr).contains("exactly one regular file"));
+}
+
+#[test]
 /// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
 /// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
 /// empty files/directories.

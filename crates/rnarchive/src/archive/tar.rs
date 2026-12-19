@@ -52,17 +52,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bzip2::Compression as Bzip2Compression;
 use bzip2::read::MultiBzDecoder;
 use bzip2::write::BzEncoder;
-use flate2::bufread::GzDecoder;
 use flate2::{Compression, GzBuilder};
 use rnarchive_io::{PendingFile, SafePath, SymlinkKind, TargetDir};
 
+use crate::archive::gzip::{GzipReader, map_gzip_error};
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
 use crate::archive::xz_container::{XzReader, XzWriteOptions, XzWriter};
 use crate::operation::{CreateControl, ExtractOptions, TestOptions};
@@ -552,31 +552,17 @@ impl<R: Read> ByteSource for PlainSource<R> {
 
 /// Gzip member source that streams tar bytes while validating every member.
 ///
-/// The decoder is single-member (`GzDecoder`) and owns a `BufReader`; at a
-/// member boundary we extract the buffered reader, inspect any remaining bytes,
-/// accept EOF or zero padding after the final member, and create a new decoder
-/// for a concatenated member. This state is needed because flate2's
-/// `MultiGzDecoder` treats trailing zero padding as an invalid next header,
-/// while the profile accepts RFC-style concatenated members and trailing zero
-/// padding but rejects non-zero trailing data. The decoder is stored in an
-/// `Option` so it can be moved out at EOF and reconstructed with the retained
-/// buffered reader; no self-referential borrow is required.
+/// The shared `GzipReader` handles concatenated members and trailing zero
+/// padding; this wrapper maps its errors into the tar adapter vocabulary.
 struct GzipSource<R: Read> {
-    /// Active member decoder, or `None` only transiently / after finish.
-    ///
-    /// The `BufReader` inside preserves read-ahead bytes across member
-    /// boundaries, so `into_inner` gives back the exact remaining stream.
-    decoder: Option<GzDecoder<BufReader<R>>>,
-    /// Set once all members and trailing zero padding reached EOF.
-    finished: bool,
+    inner: GzipReader<R>,
 }
 
 impl<R: Read> GzipSource<R> {
     /// Creates a streaming source with the first gzip member.
     fn new(inner: R) -> Self {
         Self {
-            decoder: Some(GzDecoder::new(BufReader::new(inner))),
-            finished: false,
+            inner: GzipReader::new(inner),
         }
     }
 }
@@ -594,85 +580,7 @@ impl<R: Read> ByteSource for GzipSource<R> {
     /// part of reaching EOF; truncated input becomes an error rather than a
     /// silent short archive.
     fn read_bytes(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
-        if buffer.is_empty() || self.finished {
-            return Ok(0);
-        }
-        loop {
-            let result = match self.decoder.as_mut() {
-                Some(decoder) => decoder.read(buffer).map_err(map_gzip_error),
-                None => {
-                    self.finished = true;
-                    return Ok(0);
-                }
-            };
-            let count = result?;
-            if count != 0 {
-                return Ok(count);
-            }
-            let decoder = self
-                .decoder
-                .take()
-                .ok_or_else(|| internal_error("gzip decoder state is missing"))?;
-            // A single-member decoder stops exactly after the 8-byte trailer
-            // and returns the BufReader with any following bytes still buffered.
-            let mut reader = decoder.into_inner();
-            let mut saw_padding = false;
-            loop {
-                // Peek instead of consuming arbitrary bytes: zeros may be
-                // trailing padding, but a non-zero after padding is garbage.
-                let (zeros, finished, next_member) = {
-                    let available = reader
-                        .fill_buf()
-                        .map_err(|error| io_failure("failed to read gzip stream", error))?;
-                    if available.is_empty() {
-                        (0, true, false)
-                    } else if available[0] == 0 {
-                        (
-                            available.iter().take_while(|&&byte| byte == 0).count(),
-                            false,
-                            false,
-                        )
-                    } else if saw_padding {
-                        return Err(RnError::new(
-                            ErrorCode::CorruptData,
-                            "non-zero trailing data after gzip zero padding",
-                        ));
-                    } else {
-                        (0, false, true)
-                    }
-                };
-                if zeros != 0 {
-                    reader.consume(zeros);
-                    saw_padding = true;
-                    continue;
-                }
-                if finished {
-                    self.finished = true;
-                    return Ok(0);
-                }
-                if next_member {
-                    self.decoder = Some(GzDecoder::new(reader));
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Maps flate2 gzip errors to archive corruption or raw I/O failure.
-///
-/// flate2 reports malformed headers, CRC/ISIZE mismatches and truncation as
-/// `InvalidInput`/`InvalidData`/`UnexpectedEof`; those are archive
-/// `corrupt-data`. Other I/O kinds (for example disk failure) remain `io-error`.
-fn map_gzip_error(error: io::Error) -> RnError {
-    match error.kind() {
-        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
-            RnError::new(
-                ErrorCode::CorruptData,
-                format!("gzip stream is invalid: {error}"),
-            )
-        }
-        _ => io_failure("failed to read gzip stream", error),
+        self.inner.read(buffer).map_err(map_gzip_error)
     }
 }
 
@@ -1396,6 +1304,14 @@ fn checksum_matches(block: &[u8; BLOCK_SIZE]) -> bool {
         signed += i64::from(i8::from_ne_bytes([byte]));
     }
     stored == i128::from(unsigned) || (stored < 0 && stored == i128::from(signed))
+}
+
+/// Returns whether a 512-byte block is a supported tar header.
+///
+/// Used only to disambiguate standalone gzip from gzip-wrapped tar; it does
+/// not inspect any payload beyond this first header block.
+pub(crate) fn is_tar_header(block: &[u8; BLOCK_SIZE]) -> bool {
+    parse_header(block, true).is_ok()
 }
 
 /// Parses a tar numeric field as octal ASCII or GNU base-256 binary.

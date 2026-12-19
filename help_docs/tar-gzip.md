@@ -1,6 +1,6 @@
 # tar and tar.gz Usage and Limits
 
-RNarchive supports raw tar and gzip-compressed tar (`.tar.gz` / `.tgz`) alongside ZIP and the other tar wrappers. This is still an early preview; do not rely on it as a backup tool. See [tar.bz2 usage](tar-bz2.md) and [tar.xz usage](tar-xz.md) for those wrappers.
+RNarchive supports raw tar and gzip-compressed tar (`.tar.gz` / `.tgz`) alongside ZIP, the other tar wrappers, and [standalone single-file gzip](gzip.md). This is still an early preview; do not rely on it as a backup tool. See [tar.bz2 usage](tar-bz2.md) and [tar.xz usage](tar-xz.md) for those wrappers.
 
 ## Commands
 
