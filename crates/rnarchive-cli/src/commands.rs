@@ -919,14 +919,15 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             };
             if args.json {
                 println!(
-                    "{{\"format\":\"7z\",\"entries\":{},\"files\":{},\"directories\":{},\"file_bytes\":{}}}",
-                    info.entries, info.files, info.directories, info.file_bytes
+                    "{{\"format\":\"7z\",\"entries\":{},\"files\":{},\"directories\":{},\"symlinks\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.directories, info.symlinks, info.file_bytes
                 );
             } else {
                 println!("Format: 7z");
                 println!("Entries: {}", info.entries);
                 println!("Regular files: {}", info.files);
                 println!("Directories: {}", info.directories);
+                println!("Symbolic links: {}", info.symlinks);
                 println!("File bytes: {}", info.file_bytes);
             }
         }
@@ -935,13 +936,18 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
             let entries = list_tar_file(&args.archive, stream_format, cancel, &limits)?;
-            // Count directories as "everything else": the adapters only expose
-            // File and Directory kinds.
             let files = entries
                 .iter()
                 .filter(|entry| entry.kind() == EntryKind::File)
                 .count();
-            let directories = entries.len() - files;
+            let directories = entries
+                .iter()
+                .filter(|entry| entry.kind() == EntryKind::Directory)
+                .count();
+            let symlinks = entries
+                .iter()
+                .filter(|entry| entry.kind() == EntryKind::Symlink)
+                .count();
             // Entry sizes were already bounded by Limits during parsing; the
             // saturating fold keeps this display-only sum panic-free even if a
             // future adapter exposes a different total policy.
@@ -951,7 +957,7 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 .fold(0_u64, |total, entry| total.saturating_add(entry.size()));
             if args.json {
                 println!(
-                    "{{\"format\":\"{}\",\"entries\":{},\"files\":{files},\"directories\":{directories},\"file_bytes\":{file_bytes}}}",
+                    "{{\"format\":\"{}\",\"entries\":{},\"files\":{files},\"directories\":{directories},\"symlinks\":{symlinks},\"file_bytes\":{file_bytes}}}",
                     format.label(),
                     entries.len()
                 );
@@ -960,6 +966,7 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 println!("Entries: {}", entries.len());
                 println!("Regular files: {files}");
                 println!("Directories: {directories}");
+                println!("Symbolic links: {symlinks}");
                 println!("File bytes: {file_bytes}");
             }
         }

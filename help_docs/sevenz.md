@@ -98,17 +98,21 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   checks. Encrypted input uses the password rules above; a wrong password
   never exposes decoded names when the header is encrypted.
 - Rejected with an explicit error: unknown or unlisted codecs/filters (Brotli,
-  LZ4, Zstd, Swap and other non-whitelisted filters), anti-items, symbolic
-  links, special files,
-  Windows reparse-point attributes, multi-volume/SFX layouts and unsafe or
-  duplicate paths. The selected pure-Rust 7z backend exposes no hard-link
+  LZ4, Zstd, Swap and other non-whitelisted filters), anti-items, special
+  files, non-symbolic-link Windows reparse points, multi-volume/SFX layouts
+  and unsafe or duplicate paths. Unix-mode (`0120000`) and Windows
+  `IO_REPARSE_TAG_SYMLINK` symbolic links are accepted for read/test/extract;
+  their targets are validated with the same strict relative-path policy as
+  tar/ZIP. Symbolic-link creation is not supported. The selected pure-Rust 7z
+  backend exposes no hard-link
   metadata field, so hard-linked entries cannot be distinguished and are
   materialized as independent regular files (never as host hard links).
 - Header parsing uses the shared memory budget. Entry count, name/path limits,
   per-entry and total sizes, and per-decoder dictionary/model memory are
   checked before use; over-limit input fails with `limit-exceeded`.
 - `list` and `info` use validated header metadata. `test` decodes every regular
-  file and verifies the CRC-32/size declared by the archive; `extract` uses the
+  file and symbolic-link target and verifies the CRC-32/size declared by the
+  archive; `extract` uses the
   shared temporary-file/commit layer. A later failure leaves already committed
   files in place and reports the incomplete extraction. CRC is an integrity
   check, not an authenticity mechanism; 7z AES encryption is password-based
@@ -120,8 +124,8 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
 
 ## Not supported
 
-- Multi-volume archives, SFX/self-extracting files, symbolic links and special
-  entries, hard-link preservation,
+- Multi-volume archives, SFX/self-extracting files, symbolic-link creation,
+  non-symbolic-link reparse points and special entries, hard-link preservation,
   sparse/alternate data streams and archive modification.
 - Creation methods outside the selected `--7z-codec` set; read methods outside
   the whitelist above.

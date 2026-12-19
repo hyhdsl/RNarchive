@@ -66,7 +66,7 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 | Format | Accepted read methods | Explicitly rejected |
 | --- | --- | --- |
 | ZIP | Store, Deflate; ZIP64; WinZip AES AE-1/AE-2 (AES-128/192/256 read, AES-256 AE-2 create); Unix symbolic links (mode `0120000`, read/extract with strict relative target) | ZipCrypto/strong encryption, header/name encryption, unsupported methods, special entries, ZIP symlink creation, unsafe names, unknown extra fields per profile |
-| 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only; AES-256 content/header encryption | Swap/Brotli/LZ4/Zstd and other unlisted methods, links/special attributes, unsafe/duplicate paths, missing/wrong passwords |
+| 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only; AES-256 content/header encryption; Unix-mode and Windows reparse symbolic links (read/extract) | Swap/Brotli/LZ4/Zstd and other unlisted methods, non-symbolic-link reparse points/special attributes, symlink creation, unsafe/duplicate paths, missing/wrong passwords |
 | tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, standard hard links (typeflag 1), symbolic links (typeflag 2; read/extract/create with a strict relative target), bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, special entries, sparse tar, unknown methods/filters, unsafe paths |
 
 Non-encrypted solid 7z archives and filter chains are read; `--solid` and

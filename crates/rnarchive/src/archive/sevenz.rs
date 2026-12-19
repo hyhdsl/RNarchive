@@ -8,8 +8,10 @@
 //! LZMA2, Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V and BCJ2;
 //! creation supports COPY or LZMA2, optional solid blocks and optional
 //! BCJ/Delta filter chains. Encryption, header encryption, unsupported
-//! codecs/filters, links/special entries and unsafe names are rejected before
-//! extraction.
+//! codecs/filters, non-symbolic-link reparse points, special entries and
+//! unsafe names are rejected before extraction. Unix-mode symbolic links and
+//! Windows `IO_REPARSE_TAG_SYMLINK` payloads are accepted for read/test/extract;
+//! symbolic-link creation remains unsupported.
 //!
 //! Like ZIP, 7z is seek-based: the full header is parsed and validated once,
 //! then entries are decoded on demand. The adapter still uses the shared
@@ -24,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use lzma_rust2::LzmaOptions;
-use rnarchive_io::{PendingFile, SafePath, TargetDir};
+use rnarchive_io::{PendingFile, SafePath, SymlinkKind, TargetDir};
 use sevenz_rust2::encoder_options::{
     AesEncoderOptions, Bzip2Options, DeflateOptions, DeltaOptions, Lzma2Options, PpmdOptions,
 };
@@ -56,6 +58,10 @@ const SEVENZ_WRAPPER_OVERHEAD_BYTES: u64 = 1 << 20;
 const REPRODUCIBLE_UNIX_SECONDS: u64 = 315_532_800;
 /// Windows reparse-point attribute; such entries can alias another path.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// Windows reparse tag for a symbolic link (`IO_REPARSE_TAG_SYMLINK`).
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// `SYMLINK_FLAG_RELATIVE` in a Windows symbolic-link reparse buffer.
+const SYMLINK_FLAG_RELATIVE: u32 = 0x1;
 
 /// Method IDs accepted by the M6 7z read profile.
 const ALLOWED_CODER_IDS: &[&[u8]] = &[
@@ -229,12 +235,14 @@ pub struct SevenZTestSummary {
 /// Archive-level statistics derived from validated 7z metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SevenZInfo {
-    /// Number of entries (files and directories).
+    /// Number of entries (files, directories and symbolic links).
     pub entries: u64,
     /// Number of regular files.
     pub files: u64,
     /// Number of directories.
     pub directories: u64,
+    /// Number of symbolic links.
+    pub symlinks: u64,
     /// Sum of declared regular-file sizes.
     pub file_bytes: u64,
 }
@@ -250,7 +258,7 @@ pub struct SevenZEntry {
     name: String,
     /// Normalized destination path validated for the current host.
     path: SafePath,
-    /// Regular file or directory; links and special entries never reach here.
+    /// Regular file, directory or symbolic link; special entries never reach here.
     kind: EntryKind,
     /// Declared uncompressed payload size (zero for directories).
     size: u64,
@@ -258,6 +266,9 @@ pub struct SevenZEntry {
     modified: Option<TarTime>,
     /// Unix permission bits from the high 16 attribute bits, when present.
     unix_mode: Option<u32>,
+    /// Whether the link is encoded as a Windows reparse-point payload rather
+    /// than a Unix mode `0120000` entry with target bytes.
+    reparse: bool,
 }
 
 impl SevenZEntry {
@@ -295,6 +306,11 @@ impl SevenZEntry {
     pub const fn unix_mode(&self) -> Option<u32> {
         self.unix_mode
     }
+
+    /// Returns whether a symbolic link uses Windows reparse-point payload bytes.
+    pub fn is_reparse_symlink(&self) -> bool {
+        self.kind == EntryKind::Symlink && self.reparse
+    }
 }
 
 /// An opened 7z archive with validated, pre-indexed entries.
@@ -322,6 +338,8 @@ pub struct SevenZArchive<R: Read + Seek> {
     /// password that failed to decode encrypted payloads. The password itself
     /// remains inside the backend reader and is not retained here.
     password_present: bool,
+    /// Resource limits captured at open time for lazy symlink-target checks.
+    limits: Limits,
 }
 
 impl<R: Read + Seek> SevenZArchive<R> {
@@ -367,6 +385,7 @@ impl<R: Read + Seek> SevenZArchive<R> {
             by_name,
             encrypted_content,
             password_present: !password.is_empty(),
+            limits: *limits,
         })
     }
 
@@ -391,6 +410,16 @@ impl<R: Read + Seek> SevenZArchive<R> {
             .iter()
             .filter(|entry| entry.kind == EntryKind::File)
             .count() as u64;
+        let directories = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Directory)
+            .count() as u64;
+        let symlinks = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Symlink)
+            .count() as u64;
         let file_bytes = self
             .entries
             .iter()
@@ -399,7 +428,8 @@ impl<R: Read + Seek> SevenZArchive<R> {
         SevenZInfo {
             entries: self.entries.len() as u64,
             files,
-            directories: self.entries.len() as u64 - files,
+            directories,
+            symlinks,
             file_bytes,
         }
     }
@@ -426,6 +456,7 @@ impl<R: Read + Seek> SevenZArchive<R> {
             by_name,
             encrypted_content,
             password_present,
+            limits,
             ..
         } = self;
         let mut files = 0_u64;
@@ -467,25 +498,49 @@ impl<R: Read + Seek> SevenZArchive<R> {
                 processed = processed.saturating_add(1);
                 return Ok(true);
             }
-            let mut sink = io::sink();
-            match drain_entry(entry_reader, entry.size, &mut sink, cancel).map_err(|error| {
-                map_encrypted_decode_error(error, *encrypted_content, *password_present)
-            }) {
-                Ok(written) => {
-                    files = files.saturating_add(1);
-                    bytes = bytes.saturating_add(written);
-                    options.emit_entry_finished(
-                        event_index,
-                        entry.path.as_path(),
-                        entry.kind,
-                        written,
-                    );
-                    processed = processed.saturating_add(1);
-                    Ok(true)
+            if entry.kind == EntryKind::Symlink {
+                let mut payload = Vec::new();
+                let result =
+                    drain_entry(entry_reader, entry.size, &mut payload, cancel).map_err(|error| {
+                        map_encrypted_decode_error(error, *encrypted_content, *password_present)
+                    });
+                match result.and_then(|_| read_7z_symlink_target(entry, &payload, limits)) {
+                    Ok(_) => {
+                        options.emit_entry_finished(
+                            event_index,
+                            entry.path.as_path(),
+                            entry.kind,
+                            0,
+                        );
+                        processed = processed.saturating_add(1);
+                        Ok(true)
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        Err(callback_abort())
+                    }
                 }
-                Err(error) => {
-                    failure = Some(error);
-                    Err(callback_abort())
+            } else {
+                let mut sink = io::sink();
+                match drain_entry(entry_reader, entry.size, &mut sink, cancel).map_err(|error| {
+                    map_encrypted_decode_error(error, *encrypted_content, *password_present)
+                }) {
+                    Ok(written) => {
+                        files = files.saturating_add(1);
+                        bytes = bytes.saturating_add(written);
+                        options.emit_entry_finished(
+                            event_index,
+                            entry.path.as_path(),
+                            entry.kind,
+                            written,
+                        );
+                        processed = processed.saturating_add(1);
+                        Ok(true)
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        Err(callback_abort())
+                    }
                 }
             }
         });
@@ -535,12 +590,14 @@ impl<R: Read + Seek> SevenZArchive<R> {
             by_name,
             encrypted_content,
             password_present,
+            limits,
             ..
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
         let mut processed = 0_u64;
         let mut failure: Option<RnError> = None;
+        let mut pending_symlinks: Vec<(&SevenZEntry, SafePath, u64)> = Vec::new();
         let selected: Vec<&SevenZEntry> = entries
             .iter()
             .filter(|entry| options.selection.matches(entry.path.as_path()))
@@ -622,7 +679,17 @@ impl<R: Read + Seek> SevenZArchive<R> {
                         );
                     }
                     EntryKind::Symlink => {
-                        return Err(policy_error("symbolic-link 7z entries are not supported"));
+                        let mut payload = Vec::new();
+                        let _ = drain_entry(entry_reader, entry.size, &mut payload, cancel)
+                            .map_err(|error| {
+                                map_encrypted_decode_error(
+                                    error,
+                                    *encrypted_content,
+                                    *password_present,
+                                )
+                            })?;
+                        let link_target = read_7z_symlink_target(entry, &payload, limits)?;
+                        pending_symlinks.push((entry, link_target, event_index));
                     }
                 }
                 processed = processed.saturating_add(1);
@@ -638,6 +705,72 @@ impl<R: Read + Seek> SevenZArchive<R> {
         });
         if let Some(error) = failure {
             return Err(error);
+        }
+        if result.is_ok() {
+            for (entry, link_target, event_index) in pending_symlinks {
+                let pending_result = (|| -> Result<(), RnError> {
+                    let Some(destination) = options.resolve_file_destination(
+                        target,
+                        &entry.path,
+                        EntryKind::Symlink,
+                    )?
+                    else {
+                        options.emit_entry_started(
+                            event_index,
+                            entry.path.as_path(),
+                            EntryKind::Symlink,
+                        );
+                        options.emit_entry_finished(
+                            event_index,
+                            entry.path.as_path(),
+                            EntryKind::Symlink,
+                            0,
+                        );
+                        return Ok(());
+                    };
+                    #[cfg(windows)]
+                    let kind = {
+                        let parent = entry
+                            .path
+                            .as_path()
+                            .parent()
+                            .unwrap_or_else(|| Path::new(""));
+                        let resolved = SafePath::parse(parent.join(link_target.as_path()))?;
+                        match target.destination_status(&resolved)? {
+                            rnarchive_io::DestinationStatus::File => SymlinkKind::File,
+                            rnarchive_io::DestinationStatus::Directory => SymlinkKind::Directory,
+                            _ => {
+                                return Err(policy_error(
+                                    "Windows 7z symbolic-link target type is unavailable or not a file/directory",
+                                ));
+                            }
+                        }
+                    };
+                    #[cfg(not(windows))]
+                    let kind = SymlinkKind::File;
+                    target.symlink(
+                        link_target.as_path(),
+                        &destination.path,
+                        destination.overwrite,
+                        kind,
+                    )?;
+                    options.emit_entry_started(
+                        event_index,
+                        entry.path.as_path(),
+                        EntryKind::Symlink,
+                    );
+                    options.emit_entry_finished(
+                        event_index,
+                        entry.path.as_path(),
+                        EntryKind::Symlink,
+                        0,
+                    );
+                    Ok(())
+                })();
+                if let Err(error) = pending_result {
+                    return Err(incomplete_extraction(error, files));
+                }
+            }
         }
         match result {
             Ok(()) => {
@@ -701,9 +834,12 @@ fn validate_archive(
         if archive_entry.is_anti_item {
             return Err(unsupported_feature("7z anti-items are not supported"));
         }
-        let (path, kind, unix_mode) = validate_entry(archive_entry, limits)?;
+        let (path, kind, unix_mode, reparse) = validate_entry(archive_entry, limits)?;
         let size = archive_entry.size;
         limits.check_entry_size(size)?;
+        if kind == EntryKind::Symlink {
+            limits.check_path(size, 1)?;
+        }
         if kind == EntryKind::File {
             total_size = total_size
                 .checked_add(size)
@@ -725,6 +861,7 @@ fn validate_archive(
             size,
             modified,
             unix_mode,
+            reparse,
         });
     }
     Ok((entries, encrypted_content))
@@ -734,7 +871,7 @@ fn validate_archive(
 fn validate_entry(
     entry: &ArchiveEntry,
     limits: &Limits,
-) -> Result<(SafePath, EntryKind, Option<u32>), RnError> {
+) -> Result<(SafePath, EntryKind, Option<u32>, bool), RnError> {
     let name = entry.name.as_str();
     if name.is_empty()
         || name.contains('\\')
@@ -758,23 +895,30 @@ fn validate_entry(
     }
 
     let mut unix_mode = None;
+    let mut reparse = false;
+    let mut unix_symlink = false;
     if entry.has_windows_attributes {
         let attributes = entry.windows_attributes;
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(policy_error("7z reparse-point entries are not supported"));
+            reparse = true;
         }
         if attributes & 0x8000 != 0 {
             let mode = (attributes >> 16) & 0xFFFF;
             if mode != 0 {
                 let file_type = mode & 0o170000;
                 if file_type == 0o120000 {
-                    return Err(policy_error("symbolic-link 7z entries are not supported"));
-                }
-                if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
+                    if reparse {
+                        return Err(policy_error(
+                            "7z entry has conflicting symbolic-link encodings",
+                        ));
+                    }
+                    unix_symlink = true;
+                } else if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
                     return Err(policy_error("special-file 7z entries are not supported"));
                 }
                 let unix_directory = file_type == 0o040000;
-                if (file_type == 0o100000 && entry.is_directory)
+                if (file_type == 0o120000 && entry.is_directory)
+                    || (file_type == 0o100000 && entry.is_directory)
                     || (unix_directory && !entry.is_directory)
                 {
                     return Err(policy_error("7z entry kind conflicts with its Unix mode"));
@@ -788,6 +932,11 @@ fn validate_entry(
             ));
         }
     }
+    if unix_symlink && entry.is_directory {
+        return Err(policy_error(
+            "7z symbolic-link entry is marked as a directory",
+        ));
+    }
 
     let path = SafePath::parse(Path::new(trimmed))?;
     limits.check_name_bytes(name.len() as u64)?;
@@ -797,12 +946,15 @@ fn validate_entry(
     )?;
     Ok((
         path,
-        if entry.is_directory {
+        if reparse || unix_symlink {
+            EntryKind::Symlink
+        } else if entry.is_directory {
             EntryKind::Directory
         } else {
             EntryKind::File
         },
         unix_mode,
+        reparse,
     ))
 }
 
@@ -1814,6 +1966,97 @@ fn drain_entry(
         return Err(corrupt("7z entry is shorter than its declared size"));
     }
     Ok(written)
+}
+
+/// Decodes and validates one 7z symbolic-link target.
+///
+/// 7z has two observed encodings: Unix producers store the target bytes in a
+/// mode `0120000` entry, while Windows 7-Zip (for example `-snl`) stores a
+/// Windows `REPARSE_DATA_BUFFER` for `IO_REPARSE_TAG_SYMLINK`. Both are
+/// reduced to the same strict relative-path policy; a Windows reparse target
+/// is converted from UTF-16 and backslash separators before `SafePath`
+/// validation. Other reparse tags are rejected rather than guessed.
+fn read_7z_symlink_target(
+    entry: &SevenZEntry,
+    payload: &[u8],
+    limits: &Limits,
+) -> Result<SafePath, RnError> {
+    let text = if entry.reparse {
+        parse_7z_reparse_symlink_target(payload)?
+    } else {
+        std::str::from_utf8(payload)
+            .map_err(|_| policy_error("7z symbolic-link target must be valid UTF-8"))?
+            .to_owned()
+    };
+    if text.is_empty() {
+        return Err(corrupt("7z symbolic-link entry has an empty target"));
+    }
+    let normalized = if entry.reparse {
+        text.replace('\\', "/")
+    } else {
+        text
+    };
+    let target = SafePath::parse(Path::new(&normalized))?;
+    if target.as_path().is_absolute() {
+        return Err(policy_error("7z symbolic-link target must be relative"));
+    }
+    limits.check_path(normalized.len() as u64, target.component_count())?;
+    Ok(target)
+}
+
+/// Extracts the relative target from a Windows symbolic-link reparse payload.
+fn parse_7z_reparse_symlink_target(payload: &[u8]) -> Result<String, RnError> {
+    if payload.len() < 20 {
+        return Err(corrupt("7z reparse payload is too short"));
+    }
+    let tag = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    if tag != IO_REPARSE_TAG_SYMLINK {
+        return Err(unsupported_feature(
+            "7z reparse entry is not a symbolic link",
+        ));
+    }
+    let data_len = u16::from_le_bytes([payload[4], payload[5]]) as usize;
+    if 8_usize.checked_add(data_len) != Some(payload.len()) {
+        return Err(corrupt("7z reparse payload length is inconsistent"));
+    }
+    let substitute_offset = u16::from_le_bytes([payload[8], payload[9]]) as usize;
+    let substitute_length = u16::from_le_bytes([payload[10], payload[11]]) as usize;
+    let print_offset = u16::from_le_bytes([payload[12], payload[13]]) as usize;
+    let print_length = u16::from_le_bytes([payload[14], payload[15]]) as usize;
+    let flags = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+    if flags & SYMLINK_FLAG_RELATIVE == 0 {
+        return Err(policy_error(
+            "7z reparse symbolic-link target must be relative",
+        ));
+    }
+    let path_start = 20_usize;
+    let path_length = payload.len() - path_start;
+    let (offset, length) = if substitute_length != 0 {
+        (substitute_offset, substitute_length)
+    } else {
+        (print_offset, print_length)
+    };
+    if length == 0
+        || length % 2 != 0
+        || offset
+            .checked_add(length)
+            .is_none_or(|end| end > path_length)
+    {
+        return Err(corrupt("7z reparse symbolic-link name is out of range"));
+    }
+    let name = &payload[path_start + offset..path_start + offset + length];
+    let units: Vec<u16> = name
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let text = String::from_utf16(&units)
+        .map_err(|_| corrupt("7z reparse symbolic-link target is not valid UTF-16"))?;
+    if text.is_empty() {
+        return Err(corrupt("7z reparse symbolic-link target is empty"));
+    }
+    Ok(text)
 }
 
 /// Applies safe permissions and mtime to a pending extracted file.

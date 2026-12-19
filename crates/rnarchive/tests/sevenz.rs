@@ -257,7 +257,7 @@ fn corrupted_payload_fails_crc() {
 }
 
 #[test]
-/// Names and link/special attributes outside the profile are rejected at open.
+/// Names and special attributes outside the profile are rejected at open.
 fn unsafe_names_and_link_attributes_are_rejected() {
     for name in ["../escape.txt", "dir\\file.txt"] {
         let bytes = build_custom_7z(vec![(ArchiveEntry::new_file(name), b"bad".to_vec())]);
@@ -267,15 +267,6 @@ fn unsafe_names_and_link_attributes_are_rejected() {
         );
     }
 
-    let mut symlink = ArchiveEntry::new_file("link");
-    symlink.has_windows_attributes = true;
-    symlink.windows_attributes = 0x8000 | (0o120777 << 16) | 0x20;
-    let bytes = build_custom_7z(vec![(symlink, b"target".to_vec())]);
-    assert_code(
-        SevenZArchive::open(Cursor::new(bytes), &Limits::default()).map(|_| ()),
-        ErrorCode::PolicyDenied,
-    );
-
     let mut device = ArchiveEntry::new_file("device");
     device.has_windows_attributes = true;
     device.windows_attributes = 0x8000 | (0o020000 << 16) | 0x20;
@@ -284,6 +275,77 @@ fn unsafe_names_and_link_attributes_are_rejected() {
         SevenZArchive::open(Cursor::new(bytes), &Limits::default()).map(|_| ()),
         ErrorCode::PolicyDenied,
     );
+}
+
+/// Builds a Windows `IO_REPARSE_TAG_SYMLINK` payload with one relative target.
+fn reparse_symlink(target: &str) -> Vec<u8> {
+    let name: Vec<u8> = target.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0xA000_000Cu32.to_le_bytes());
+    payload.extend_from_slice(&(12_u16 + name.len() as u16).to_le_bytes());
+    payload.extend_from_slice(&0_u16.to_le_bytes());
+    payload.extend_from_slice(&0_u16.to_le_bytes());
+    payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    payload.extend_from_slice(&0_u16.to_le_bytes());
+    payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    payload.extend_from_slice(&1_u32.to_le_bytes());
+    payload.extend_from_slice(&name);
+    payload
+}
+
+#[test]
+/// Unix-mode and Windows-reparse 7z symbolic links parse, test and extract
+/// through the strict relative-target path.
+fn symlinks_parse_test_and_extract() {
+    let target = ArchiveEntry::new_file("a.txt");
+    let mut unix_link = ArchiveEntry::new_file("link");
+    unix_link.has_windows_attributes = true;
+    unix_link.windows_attributes = 0x8000 | (0o120777 << 16) | 0x20;
+    let mut reparse_link = ArchiveEntry::new_file("wlink");
+    reparse_link.has_windows_attributes = true;
+    reparse_link.windows_attributes = 0x420;
+    let bytes = build_custom_7z(vec![
+        (target, b"payload".to_vec()),
+        (unix_link, b"a.txt".to_vec()),
+        (reparse_link, reparse_symlink("a.txt")),
+    ]);
+    let mut archive =
+        SevenZArchive::open(Cursor::new(bytes), &Limits::default()).expect("open symlink archive");
+    assert_eq!(archive.entries().len(), 3);
+    assert_eq!(archive.entries()[1].kind(), EntryKind::Symlink);
+    assert_eq!(archive.entries()[2].kind(), EntryKind::Symlink);
+    assert!(archive.entries()[2].is_reparse_symlink());
+    let info = archive.info();
+    assert_eq!(info.files, 1);
+    assert_eq!(info.directories, 0);
+    assert_eq!(info.symlinks, 2);
+    let tested = archive
+        .test(&CancelToken::new())
+        .expect("test symlink archive");
+    assert_eq!(tested.files, 1);
+    assert_eq!(tested.bytes, 7);
+
+    #[cfg(unix)]
+    {
+        let temp = TempDir::new();
+        let target_dir = TargetDir::open(temp.path()).expect("open target");
+        archive
+            .extract(&target_dir, false, &CancelToken::new())
+            .expect("extract symlink archive");
+        for name in ["link", "wlink"] {
+            let path = temp.path().join(name);
+            assert!(
+                fs::symlink_metadata(&path)
+                    .expect("symlink metadata")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_link(&path).expect("read link"),
+                PathBuf::from("a.txt")
+            );
+        }
+    }
 }
 
 #[test]
