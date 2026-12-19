@@ -28,9 +28,11 @@ pub mod tar;
 pub mod zip;
 
 pub use sevenz::{
-    SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry,
+    Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry,
     SevenZExtractSummary, SevenZFilter, SevenZInfo, SevenZTestSummary, create_sevenz_file,
-    extract_sevenz_file, list_sevenz_file, test_sevenz_file,
+    create_sevenz_file_with_password, extract_sevenz_file, extract_sevenz_file_with_password,
+    list_sevenz_file, list_sevenz_file_with_password, test_sevenz_file,
+    test_sevenz_file_with_password,
 };
 pub use source::{
     SourceEntry, TarSourceEntry, collect_sources, collect_tar_sources, validate_output_path,

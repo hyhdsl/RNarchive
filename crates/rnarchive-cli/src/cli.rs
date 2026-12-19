@@ -75,6 +75,25 @@ pub struct CreateArgs {
     /// compression but make random access and cancellation coarser.
     #[arg(long)]
     pub solid: bool,
+    /// Prompt for a 7z encryption password with hidden input, twice (7z only).
+    ///
+    /// The password is never accepted in argv. Confirmation must match; an
+    /// empty or mismatched password fails before the output is opened.
+    #[arg(long, alias = "add-password")]
+    pub addpassword: bool,
+    /// Read a 7z encryption password from a UTF-8 file (7z only).
+    ///
+    /// Exactly one trailing LF or CRLF is removed; internal newlines are
+    /// preserved. The resulting password must be non-empty. Use this in
+    /// scripts/non-interactive runs instead of `--addpassword`.
+    #[arg(long = "password-file", value_name = "PATH")]
+    pub password_file: Option<PathBuf>,
+    /// Encrypt the 7z header, including entry names (7z only).
+    ///
+    /// Requires --addpassword or --password-file. The default is payload-only
+    /// encryption so `list`/`info` can still read entry names.
+    #[arg(long = "encrypt-headers")]
+    pub encrypt_headers: bool,
     /// 7z compressor codec (7z format only; default LZMA2).
     ///
     /// LZMA2 keeps the existing level-0 COPY fallback. BZip2/Deflate/PPMd use
@@ -147,6 +166,9 @@ pub struct ExtractArgs {
     /// Archive to extract.
     #[arg(value_name = "ARCHIVE")]
     pub archive: PathBuf,
+    /// Read a 7z password from a UTF-8 file (7z only, for encrypted input).
+    #[arg(long = "password-file", value_name = "PATH")]
+    pub password_file: Option<PathBuf>,
 }
 
 /// Arguments accepted by read-only archive operations (`list`, `info`, `test`).
@@ -173,6 +195,12 @@ pub struct ReadArgs {
     /// Archive to inspect.
     #[arg(value_name = "ARCHIVE")]
     pub archive: PathBuf,
+    /// Read a 7z password from a UTF-8 file (7z only, for encrypted input).
+    ///
+    /// If omitted, encrypted 7z headers or payloads prompt with hidden input;
+    /// unencrypted archives and metadata-only reads never prompt.
+    #[arg(long = "password-file", value_name = "PATH")]
+    pub password_file: Option<PathBuf>,
 }
 
 /// Archive format names accepted by `create --format`.

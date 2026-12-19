@@ -23,6 +23,7 @@ sevenz-rust2 = { version = "0.28.0", default-features = false, features = [
     "bzip2",
     "deflate",
     "ppmd",
+    "aes256",
 ] }
 
 [target.'cfg(windows)'.dependencies]

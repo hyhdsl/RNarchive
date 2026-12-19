@@ -46,6 +46,11 @@ pub enum ErrorCode {
     UnsupportedFeature,
     /// A configured resource limit was exceeded.
     LimitExceeded,
+    /// The operation needs a password that was not supplied.
+    PasswordRequired,
+    /// The supplied password could not decrypt the archive (or the encrypted
+    /// header could not be authenticated).
+    BadPassword,
     /// The optional external RAR backend is not available.
     BackendUnavailable,
     /// The optional external RAR backend failed.
@@ -69,6 +74,8 @@ impl ErrorCode {
             Self::UnsupportedMethod => "unsupported-method",
             Self::UnsupportedFeature => "unsupported-feature",
             Self::LimitExceeded => "limit-exceeded",
+            Self::PasswordRequired => "password-required",
+            Self::BadPassword => "bad-password",
             Self::BackendUnavailable => "backend-unavailable",
             Self::BackendFailed => "backend-failed",
             Self::InternalError => "internal-error",
@@ -189,6 +196,8 @@ mod tests {
             ErrorCode::UnsupportedMethod,
             ErrorCode::UnsupportedFeature,
             ErrorCode::LimitExceeded,
+            ErrorCode::PasswordRequired,
+            ErrorCode::BadPassword,
             ErrorCode::BackendUnavailable,
             ErrorCode::BackendFailed,
             ErrorCode::InternalError,
@@ -214,6 +223,8 @@ mod tests {
             ErrorCode::UnsupportedMethod,
             ErrorCode::UnsupportedFeature,
             ErrorCode::LimitExceeded,
+            ErrorCode::PasswordRequired,
+            ErrorCode::BadPassword,
             ErrorCode::BackendUnavailable,
             ErrorCode::BackendFailed,
             ErrorCode::InternalError,

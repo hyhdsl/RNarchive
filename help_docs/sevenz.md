@@ -1,7 +1,8 @@
 # 7z Usage and Limits
 
-> **Current status:** solid creation, BCJ/Delta creation and BZip2/Deflate/PPMd
-> creation are now available. AES-256 encryption remains planned for the delayed
+> **Current status:** solid creation, BCJ/Delta creation, BZip2/Deflate/PPMd
+> creation and AES-256 encryption (payloads and optional header) are available.
+> ZIP AE-2, split volumes and further 7z work remain planned for the delayed
 > v0.1.0 scope; see the [roadmap](roadmap.md).
 
 RNarchive supports a bounded, whitelist-based 7z profile alongside ZIP and the
@@ -10,11 +11,11 @@ tar family. This is still an early preview; do not rely on it as a backup tool.
 ## Commands
 
 ```sh
-rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--7z-codec CODEC] [--solid] [--7z-filter FILTER]... [--reproducible] [--overwrite] <inputs...>
-rnarchive extract [-C destination] [--overwrite] <archive.7z>
-rnarchive list <archive.7z>
-rnarchive info <archive.7z>
-rnarchive test <archive.7z>
+rnarchive create [-t 7z] -o ../out.7z [-l 0..9] [--7z-codec CODEC] [--solid] [--7z-filter FILTER]... [--addpassword | --password-file PATH] [--encrypt-headers] [--reproducible] [--overwrite] <inputs...>
+rnarchive extract [-C destination] [--overwrite] [--password-file PATH] <archive.7z>
+rnarchive list <archive.7z> [--password-file PATH]
+rnarchive info <archive.7z> [--password-file PATH]
+rnarchive test <archive.7z> [--password-file PATH]
 ```
 
 The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
@@ -41,7 +42,26 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   order/memory presets selected by the level and remains within the shared
   memory budget (level 9 is rejected as over budget). There are no separate
   PPMd order/memory options yet.
-- Creation never encrypts the header or content yet; AES-256 remains planned.
+- Encryption uses AES-256 with a SHA-256-derived key. `--addpassword` prompts
+  twice with hidden input (no argv password) and requires matching non-empty
+  entries before any output/temporary file is opened. `--password-file PATH`
+  is the non-interactive alternative: it reads UTF-8, removes exactly one
+  trailing LF/CRLF and rejects an empty result. The two sources are mutually
+  exclusive. Plaintext passwords are never accepted in argv.
+- Payloads are encrypted by default when a password is supplied. Header/file-
+  name encryption is **off by default** and is enabled only with
+  `--encrypt-headers`; that flag requires a password. With payload-only
+  encryption `list`/`info` still work without a password, while `test` and
+  `extract` prompt or need `--password-file`. Header-encrypted archives prompt
+  for `list`/`info` too.
+- Wrong passwords produce `bad-password`; missing/non-interactive password
+  input produces `password-required`. There is no automatic retry after a
+  failed supplied password. Content-only AES has no independent password
+  authentication tag, so a decode/CRC failure on encrypted payloads is
+  reported as `bad-password` with a message that also mentions possible
+  corruption.
+- Solid, codec and BCJ/Delta filter options combine with payload encryption;
+  the effective coder order is filter -> compressor -> AES-256.
 - Regular files and directories are collected with the same sorting, traversal,
   no-follow, output-containment and source-snapshot checks as ZIP. Source files
   are reopened and checked before/after reading.
@@ -60,12 +80,14 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
 - Accepted codecs: COPY, LZMA, LZMA2, BZip2, Deflate and PPMd. Accepted filters: BCJ x86, PowerPC,
   IA64, ARM, ARMThumb, SPARC, ARM64 and RISC-V; Delta; BCJ2 is decode-only.
   The same BCJ/Delta set is generated when selected by `--7z-filter`.
-- Non-encrypted solid archives are read; the reader sets a single decoding
-  thread. Entry names are Unicode strings and still pass the normal path
-  safety, duplicate, control-character and Windows-reserved-name checks.
-- Rejected with an explicit error: AES/header encryption, unknown or
-  unlisted codecs/filters (Brotli, LZ4, Zstd, Swap and other non-whitelisted
-  filters), anti-items, symbolic links, special files,
+- Solid archives (including AES-encrypted folders) are read; the reader sets a
+  single decoding thread. Entry names are Unicode strings and still pass the
+  normal path safety, duplicate, control-character and Windows-reserved-name
+  checks. Encrypted input uses the password rules above; a wrong password
+  never exposes decoded names when the header is encrypted.
+- Rejected with an explicit error: unknown or unlisted codecs/filters (Brotli,
+  LZ4, Zstd, Swap and other non-whitelisted filters), anti-items, symbolic
+  links, special files,
   Windows reparse-point attributes, multi-volume/SFX layouts and unsafe or
   duplicate paths. The selected pure-Rust 7z backend exposes no hard-link
   metadata field, so hard-linked entries cannot be distinguished and are
@@ -77,7 +99,8 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   file and verifies the CRC-32/size declared by the archive; `extract` uses the
   shared temporary-file/commit layer. A later failure leaves already committed
   files in place and reports the incomplete extraction. CRC is an integrity
-  check, not an authenticity mechanism.
+  check, not an authenticity mechanism; 7z AES encryption is password-based
+  protection, not signed authenticity.
 - Extraction restores safe file permissions (owner read/write plus stored
   executable bits on Unix) and modification times where representable.
   Directory modification times are restored after all entries; directory
@@ -85,8 +108,8 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
 
 ## Not supported
 
-- Encryption/AES, header encryption, multi-volume archives, SFX/self-extracting
-  files, symbolic links and special entries, hard-link preservation,
+- Multi-volume archives, SFX/self-extracting files, symbolic links and special
+  entries, hard-link preservation,
   sparse/alternate data streams and archive modification.
 - Creation methods outside the selected `--7z-codec` set; read methods outside
   the whitelist above.

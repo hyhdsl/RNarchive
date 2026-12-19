@@ -13,6 +13,7 @@
 
 mod cli;
 mod commands;
+mod password;
 
 use std::ffi::OsString;
 use std::process::ExitCode;

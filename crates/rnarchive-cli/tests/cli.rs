@@ -1237,6 +1237,164 @@ fn sevenz_commands_round_trip_and_levels() {
 }
 
 #[test]
+/// 7z AES-256: password-file creation/read, content-only vs header encryption,
+/// wrong-password classification and pre-output argument validation.
+fn sevenz_encryption_passwords() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create encrypted input");
+    let payload = b"encrypted payload ".repeat(400);
+    fs::write(input.join("secret.txt"), &payload).expect("write secret payload");
+    fs::write(temp.path().join("pass.txt"), b"s3cret\n").expect("write password file");
+    fs::write(temp.path().join("wrong.txt"), b"wrong-password\n").expect("write wrong password");
+
+    let created = run_in(
+        &work,
+        &[
+            "create",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../content.7z",
+            "data",
+        ],
+    );
+    assert!(created.status.success(), "{}", text(&created.stderr));
+
+    // Content-only encryption keeps names visible, so metadata commands work
+    // without prompting for the secret.
+    let content_path = temp.path().join("content.7z");
+    let content_text = content_path.to_string_lossy().into_owned();
+    let listed = run(&["list", &content_text]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert!(text(&listed.stdout).contains("data/secret.txt"));
+    let info = run(&["info", &content_text]);
+    assert!(info.status.success(), "{}", text(&info.stderr));
+    assert!(text(&info.stdout).contains("Format: 7z\n"));
+
+    let tested = run_in(
+        &work,
+        &["test", "--password-file", "../pass.txt", &content_text],
+    );
+    assert!(tested.status.success(), "{}", text(&tested.stderr));
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create encrypted extraction dir");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run_in(
+        &work,
+        &[
+            "extract",
+            "--password-file",
+            "../pass.txt",
+            "-C",
+            &out_text,
+            &content_text,
+        ],
+    );
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    assert_eq!(
+        fs::read(out.join("data").join("secret.txt")).unwrap(),
+        payload
+    );
+
+    // Wrong content passwords surface the requested stable bad-password class
+    // even though AES-CBC payloads are authenticated only through LZMA2/CRC.
+    let wrong_test = run_in(
+        &work,
+        &["test", "--password-file", "../wrong.txt", &content_text],
+    );
+    assert_eq!(wrong_test.status.code(), Some(1));
+    assert!(text(&wrong_test.stderr).contains("[bad-password]"));
+
+    let header_created = run_in(
+        &work,
+        &[
+            "create",
+            "--password-file",
+            "../pass.txt",
+            "--encrypt-headers",
+            "-o",
+            "../header.7z",
+            "data",
+        ],
+    );
+    assert!(
+        header_created.status.success(),
+        "{}",
+        text(&header_created.stderr)
+    );
+    let header_path = temp.path().join("header.7z");
+    let header_text = header_path.to_string_lossy().into_owned();
+    let header_list = run_in(
+        &work,
+        &["list", "--password-file", "../pass.txt", &header_text],
+    );
+    assert!(
+        header_list.status.success(),
+        "{}",
+        text(&header_list.stderr)
+    );
+    assert!(text(&header_list.stdout).contains("data/secret.txt"));
+    let header_test = run_in(
+        &work,
+        &["test", "--password-file", "../pass.txt", &header_text],
+    );
+    assert!(
+        header_test.status.success(),
+        "{}",
+        text(&header_test.stderr)
+    );
+    let header_wrong = run_in(
+        &work,
+        &["test", "--password-file", "../wrong.txt", &header_text],
+    );
+    assert_eq!(header_wrong.status.code(), Some(1));
+    assert!(text(&header_wrong.stderr).contains("[bad-password]"));
+
+    // Both password sources are mutually exclusive; header encryption requires
+    // a password; and the 7z-only password switches never reach non-7z output.
+    let both_sources = run_in(
+        &work,
+        &[
+            "create",
+            "--addpassword",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../both.7z",
+            "data",
+        ],
+    );
+    assert_eq!(both_sources.status.code(), Some(2));
+    assert!(text(&both_sources.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("both.7z").exists());
+
+    let missing_password = run_in(
+        &work,
+        &["create", "--encrypt-headers", "-o", "../missing.7z", "data"],
+    );
+    assert_eq!(missing_password.status.code(), Some(2));
+    assert!(text(&missing_password.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("missing.7z").exists());
+
+    let non_7z = run_in(
+        &work,
+        &[
+            "create",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../bad.zip",
+            "data",
+        ],
+    );
+    assert_eq!(non_7z.status.code(), Some(2));
+    assert!(text(&non_7z.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad.zip").exists());
+}
+
+#[test]
 /// Hard-linked source files are rejected on every host before output creation.
 fn hard_linked_inputs_are_rejected() {
     let temp = TempDir::new();
