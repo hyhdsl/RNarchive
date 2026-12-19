@@ -20,11 +20,14 @@ the linked guides.
 | 7z | yes | yes | yes | yes | yes | LZMA2 level 6 default, fixed 16 MiB dictionary; level 0 is COPY; `--7z-codec` can select BZip2/Deflate/PPMd; optional solid blocks and repeatable BCJ/Delta filter chains; AES-256 payload encryption with optional header encryption via `--addpassword`/`--password-file`. See [7z usage](sevenz.md). |
 | tar | yes | yes | yes | yes | yes | No compression level; ustar with a bounded PAX subset and GNU long names. See [tar and gzip usage](tar-gzip.md). |
 | tar.gz | yes | yes | yes | yes | yes | gzip level 6 default, fixed header fields. |
+| gzip | yes | yes | yes | yes | yes | Standalone single-file gzip: one regular file input, default Deflate level 6, fixed gzip header, no stored original filename. See [standalone gzip](gzip.md). |
 | tar.bz2 | yes | yes | yes | yes | yes | bzip2 block level 9 default, 0 maps to 1; concatenated streams read. See [tar.bz2 usage](tar-bz2.md). |
 | tar.xz | yes | yes | yes | yes | yes | LZMA2 preset 6/CRC64 default; read check types and filter chains as documented. See [tar.xz usage](tar-xz.md). |
 
 Formats are detected from content; creation infers the extension unless `-t` is
-explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
+explicit. Gzip content is disambiguated as tar.gz or standalone gzip by a
+decompressed tar-header sniff, with `.tar.gz`/`.tgz` as the empty-tar fallback;
+see [standalone gzip](gzip.md). RAR is deferred out of v0.1.0: RAR content is rejected with
 `unsupported-feature` and has no backend.
 
 ## Extraction and machine-readable controls
@@ -68,6 +71,7 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 | ZIP | Store, Deflate; ZIP64; WinZip AES AE-1/AE-2 (AES-128/192/256 read, AES-256 AE-2 create); Unix symbolic links (mode `0120000`, read/extract with strict relative target) | ZipCrypto/strong encryption, header/name encryption, unsupported methods, special entries, ZIP symlink creation, unsafe names, unknown extra fields per profile |
 | 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only; AES-256 content/header encryption; Unix-mode and Windows reparse symbolic links (read/extract) | Swap/Brotli/LZ4/Zstd and other unlisted methods, non-symbolic-link reparse points/special attributes, symlink creation, unsafe/duplicate paths, missing/wrong passwords |
 | tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, standard hard links (typeflag 1), symbolic links (typeflag 2; read/extract/create with a strict relative target), bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, special entries, sparse tar, unknown methods/filters, unsafe paths |
+| gzip | one regular-file payload, concatenated gzip members, trailing zero padding, CRC32/ISIZE validation | stored header filename/path extraction, encryption/signatures, special files, non-zero trailing data, truncation, oversized output |
 
 Non-encrypted solid 7z archives and filter chains are read; `--solid` and
 `--7z-filter` can create solid/filter 7z folders. Raw 7z/ZIP volume sets
@@ -83,6 +87,10 @@ layouts are not supported and SFX content is rejected rather than unwrapped.
 | Directory mtime | retained where the format supports it | restored after all entries are extracted |
 | Directory/group/other permissions | directory executable bits only; other group/other bits are not retained | directories restored as owner rwx plus stored executable bits on Unix; group/other read/write bits are not restored |
 | Ownership, ACLs, extended attributes, setuid/setgid/sticky | stripped | not restored |
+
+Standalone gzip stores no filename, mode, or timestamp; its synthetic output
+name comes from the archive basename and extraction does not restore a stored
+mtime.
 
 7z hard-link metadata is not exposed by the selected backend: archive entries
 cannot be distinguished as hard links and are materialized as independent

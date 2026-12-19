@@ -24,8 +24,8 @@ Windows and Linux.
 
 ## ✨ What it provides
 
-- 🗜️ **Archive formats** — ZIP, 7z, and tar-family archives (`tar`, `tar.gz`,
-  `tar.bz2`, `tar.xz`), with the exact codec, metadata, and interoperability
+- 🗜️ **Archive formats** — ZIP, 7z, tar-family archives (`tar`, `tar.gz`,
+  `tar.bz2`, `tar.xz`), and standalone single-file gzip (`.gz`), with the exact codec, metadata, and interoperability
   profile documented per format rather than implied by this overview.
 - 🛠️ **Operations** — `create`, `extract`, `list`, `info`, and `test` through a
   consistent command-line interface and a reusable core library.
@@ -101,7 +101,7 @@ encryption, volume, and metadata rules.
   platform notes.
 - Format guides: [ZIP](help_docs/zip.md), [7z](help_docs/sevenz.md),
   [tar and gzip](help_docs/tar-gzip.md), [tar.bz2](help_docs/tar-bz2.md),
-  [tar.xz](help_docs/tar-xz.md).
+  [tar.xz](help_docs/tar-xz.md), [standalone gzip](help_docs/gzip.md).
 - [Contributing](CONTRIBUTING.md) — workflow, DCO, tests, and documentation rules.
 - [Security policy](SECURITY.md) — private vulnerability reporting.
 - [License](LICENSE), [NOTICE](NOTICE), and

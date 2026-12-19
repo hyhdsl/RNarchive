@@ -334,6 +334,9 @@ pub enum Format {
     /// tar compressed with xz.
     #[value(name = "tar.xz")]
     TarXz,
+    /// Standalone single-file gzip.
+    #[value(name = "gz", alias = "gzip")]
+    Gzip,
 }
 
 /// Existing-destination policy accepted by `extract --conflict`.

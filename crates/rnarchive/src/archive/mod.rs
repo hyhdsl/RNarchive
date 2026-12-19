@@ -18,6 +18,8 @@
 
 /// Legacy code page 437 filename decoding used by ZIP.
 mod cp437;
+/// Standalone single-file gzip support.
+pub mod gzip;
 /// 7z whitelist container and codec handling.
 pub mod sevenz;
 /// Input collection and output-path containment checks shared by creators.
@@ -34,6 +36,12 @@ mod zip_aes;
 
 pub use volumes::is_volume_path;
 
+pub use gzip::{
+    GzipCreateOptions, GzipCreateSummary, GzipEntry, GzipExtractSummary, GzipInfo, GzipTestSummary,
+    create_gzip_file, create_gzip_file_with_control, extract_gzip_file,
+    extract_gzip_file_with_options, gzip_contains_tar, info_gzip_file, list_gzip_file,
+    test_gzip_file, test_gzip_file_with_options,
+};
 pub use sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry,
     SevenZExtractSummary, SevenZFilter, SevenZInfo, SevenZTestSummary, create_sevenz_file,
