@@ -43,6 +43,7 @@ pub use sevenz_rust2::Password;
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
 use crate::archive::tar::TarTime;
 use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pending_archive};
+use crate::operation::ExtractOptions;
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 /// Fixed dictionary size for 7z LZMA2 creation (profile default).
@@ -459,6 +460,24 @@ impl<R: Read + Seek> SevenZArchive<R> {
         overwrite: bool,
         cancel: &CancelToken,
     ) -> Result<SevenZExtractSummary, RnError> {
+        let mut options = ExtractOptions::from_overwrite(overwrite);
+        self.extract_with_options(target, &mut options, cancel)
+    }
+
+    /// Extracts selected entries with progress and destination-conflict policy.
+    ///
+    /// 7z's solid folders require every entry in the folder to be decoded even
+    /// when it is not selected or is skipped by conflict handling. Unselected
+    /// entries are drained to `io::sink()` without destination writes, which
+    /// also preserves the backend's CRC validation. A selected entry that is
+    /// skipped by conflict policy still consumes its decoded payload and emits
+    /// a finished event with zero committed bytes.
+    pub fn extract_with_options(
+        &mut self,
+        target: &TargetDir,
+        options: &mut ExtractOptions<'_>,
+        cancel: &CancelToken,
+    ) -> Result<SevenZExtractSummary, RnError> {
         let Self {
             reader,
             entries,
@@ -469,21 +488,73 @@ impl<R: Read + Seek> SevenZArchive<R> {
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
+        let mut processed = 0_u64;
         let mut failure: Option<RnError> = None;
+        let selected: Vec<&SevenZEntry> = entries
+            .iter()
+            .filter(|entry| options.selection.matches(entry.path.as_path()))
+            .collect();
+        let total_entries = u64::try_from(selected.len()).ok();
+        let total_bytes = selected
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .try_fold(0_u64, |total, entry| total.checked_add(entry.size));
+        options.emit_started(total_entries, total_bytes);
         let result = reader.for_each_entries(|archive_entry, entry_reader| {
             let Some(&index) = by_name.get(&archive_entry.name) else {
                 failure = Some(internal_error("7z entry is missing from validated index"));
                 return Err(callback_abort());
             };
             let entry = &entries[index];
+            if !options.selection.matches(entry.path.as_path()) {
+                let mut sink = io::sink();
+                if let Err(error) = drain_entry(entry_reader, entry.size, &mut sink, cancel)
+                    .map_err(|error| {
+                        map_encrypted_decode_error(error, *encrypted_content, *password_present)
+                    })
+                {
+                    failure = Some(incomplete_extraction(error, files));
+                    return Err(callback_abort());
+                }
+                return Ok(true);
+            }
             let result = (|| -> Result<(), RnError> {
                 cancel.check()?;
+                let event_index = processed;
+                options.emit_entry_started(event_index, entry.path.as_path(), entry.kind);
                 match entry.kind {
                     EntryKind::Directory => {
                         target.create_dir_all(&entry.path)?;
+                        options.emit_entry_finished(
+                            event_index,
+                            entry.path.as_path(),
+                            entry.kind,
+                            0,
+                        );
                     }
                     EntryKind::File => {
-                        let mut pending = target.create_file(&entry.path, overwrite)?;
+                        let Some(destination) =
+                            options.resolve_file_destination(target, &entry.path, entry.kind)?
+                        else {
+                            let mut sink = io::sink();
+                            let _ = drain_entry(entry_reader, entry.size, &mut sink, cancel)
+                                .map_err(|error| {
+                                    map_encrypted_decode_error(
+                                        error,
+                                        *encrypted_content,
+                                        *password_present,
+                                    )
+                                })?;
+                            options.emit_entry_finished(
+                                event_index,
+                                entry.path.as_path(),
+                                entry.kind,
+                                0,
+                            );
+                            return Ok(());
+                        };
+                        let mut pending =
+                            target.create_file(&destination.path, destination.overwrite)?;
                         let written = drain_entry(entry_reader, entry.size, &mut pending, cancel)
                             .map_err(|error| {
                             map_encrypted_decode_error(error, *encrypted_content, *password_present)
@@ -492,8 +563,15 @@ impl<R: Read + Seek> SevenZArchive<R> {
                         pending.commit()?;
                         files = files.saturating_add(1);
                         bytes = bytes.saturating_add(written);
+                        options.emit_entry_finished(
+                            event_index,
+                            entry.path.as_path(),
+                            entry.kind,
+                            written,
+                        );
                     }
                 }
+                processed = processed.saturating_add(1);
                 Ok(())
             })();
             match result {
@@ -510,7 +588,9 @@ impl<R: Read + Seek> SevenZArchive<R> {
         match result {
             Ok(()) => {
                 for entry in entries.iter() {
-                    if entry.kind != EntryKind::Directory {
+                    if entry.kind != EntryKind::Directory
+                        || !options.selection.matches(entry.path.as_path())
+                    {
                         continue;
                     }
                     let Some(modified) = entry.modified.and_then(TarTime::to_system_time) else {
@@ -520,6 +600,7 @@ impl<R: Read + Seek> SevenZArchive<R> {
                         return Err(incomplete_extraction(error.into(), files));
                     }
                 }
+                options.emit_finished(processed);
                 Ok(SevenZExtractSummary { files, bytes })
             }
             Err(error) => Err(incomplete_extraction(
@@ -1332,6 +1413,35 @@ pub fn extract_sevenz_file_with_password(
         SevenZArchive::open_with_password(open_archive_file(archive_path)?, password, limits)?;
     let target = TargetDir::open(destination)?;
     archive.extract(&target, overwrite, cancel)
+}
+
+/// Extracts a 7z file with explicit entry/conflict/progress controls.
+pub fn extract_sevenz_file_with_extract_options(
+    archive_path: &Path,
+    password: &Password,
+    destination: &Path,
+    extract_options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZExtractSummary, RnError> {
+    let mut archive =
+        SevenZArchive::open_with_password(open_archive_file(archive_path)?, password, limits)?;
+    let target = TargetDir::open(destination)?;
+    archive.extract_with_options(&target, extract_options, cancel)
+}
+
+/// Extracts a `.7z.001` multi-volume set with explicit controls.
+pub fn extract_sevenz_volumes_with_extract_options(
+    first: &Path,
+    password: &Password,
+    destination: &Path,
+    extract_options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZExtractSummary, RnError> {
+    let mut archive = open_sevenz_volume_archive(first, password, limits)?;
+    let target = TargetDir::open(destination)?;
+    archive.extract_with_options(&target, extract_options, cancel)
 }
 
 /// Opens an archive file with an `io-error` context on failure.

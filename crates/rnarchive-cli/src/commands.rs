@@ -12,30 +12,33 @@
 //! print normal output. Error lines are emitted by `main.rs` from `RnError`.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 use rnarchive::archive::is_volume_path;
 use rnarchive::archive::sevenz::{
-    Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZEntry, SevenZFilter,
+    Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZFilter,
     create_sevenz_file_with_password, create_sevenz_volumes_with_password,
-    extract_sevenz_file_with_password, extract_sevenz_volumes_with_password,
+    extract_sevenz_file_with_extract_options, extract_sevenz_volumes_with_extract_options,
     info_sevenz_volumes_with_password, list_sevenz_volumes_with_password,
     test_sevenz_volumes_with_password,
 };
 use rnarchive::archive::tar::{
-    TarCompression, TarCreateOptions, TarEntry, TarStreamFormat, create_tar_file, extract_tar_file,
-    list_tar_file, test_tar_file,
+    TarCompression, TarCreateOptions, TarStreamFormat, create_tar_file,
+    extract_tar_file_with_options, list_tar_file, test_tar_file,
 };
 use rnarchive::archive::zip::{
     ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_password,
-    create_zip_volumes_with_password, extract_zip_file_with_options_and_password,
-    extract_zip_volumes_with_options_and_password, info_zip_volumes_with_options_and_password,
+    create_zip_volumes_with_password, extract_zip_file_with_extract_options,
+    extract_zip_volumes_with_extract_options, info_zip_volumes_with_options_and_password,
     list_zip_volumes_with_options_and_password, test_zip_volumes_with_options_and_password,
 };
-use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
+use rnarchive::{
+    CancelToken, ConflictContext, ConflictDecision, ConflictPolicy, ConflictResolver, EntryKind,
+    ErrorCode, ExtractOptions, Limits, ProgressEvent, ProgressSink, RnError, Selection,
+};
 
-use crate::cli::{Command, CreateArgs, ExtractArgs, Format, ReadArgs};
+use crate::cli::{Command, ConflictArg, CreateArgs, ExtractArgs, Format, ReadArgs};
 use crate::password::{prompt_existing_password, resolve_create_password, resolve_read_password};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +147,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
         ));
     }
     let limits = Limits::default();
-    match format {
+    let report = match format {
         Format::Zip => {
             let password =
                 resolve_create_password(args.addpassword, args.password_file.as_deref())?;
@@ -152,7 +155,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 level: args.level.unwrap_or(6),
                 reproducible: args.reproducible,
             };
-            if let Some(volume_size) = args.volume_size {
+            let summary = if let Some(volume_size) = args.volume_size {
                 create_zip_volumes_with_password(
                     &args.output,
                     &args.inputs,
@@ -162,7 +165,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     volume_size,
                     cancel,
                     &limits,
-                )?;
+                )?
             } else {
                 create_zip_file_with_password(
                     &args.output,
@@ -172,7 +175,11 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     password.as_deref(),
                     cancel,
                     &limits,
-                )?;
+                )?
+            };
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.uncompressed_size,
             }
         }
         Format::Tar => {
@@ -187,7 +194,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::None,
             };
-            create_tar_file(
+            let summary = create_tar_file(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
@@ -195,6 +202,10 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 cancel,
                 &limits,
             )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
         }
         Format::TarGz => {
             // Per profile, gzip level 0 is a valid uncompressed Deflate stream
@@ -204,7 +215,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::Gzip(level),
             };
-            create_tar_file(
+            let summary = create_tar_file(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
@@ -212,6 +223,10 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 cancel,
                 &limits,
             )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
         }
         Format::TarBz2 => {
             // Bzip2's legal block levels are 1..=9; the profile maps 0 to the
@@ -221,7 +236,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::Bzip2(level),
             };
-            create_tar_file(
+            let summary = create_tar_file(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
@@ -229,6 +244,10 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 cancel,
                 &limits,
             )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
         }
         Format::TarXz => {
             // XZ presets 0..=9 map directly to lzma-rust2 presets with CRC64.
@@ -239,7 +258,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::Xz(level),
             };
-            create_tar_file(
+            let summary = create_tar_file(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
@@ -247,6 +266,10 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 cancel,
                 &limits,
             )?;
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
         }
         Format::SevenZ => {
             let password =
@@ -275,7 +298,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 filters,
             };
             let sevenz_password = password.as_deref().map(Password::from);
-            if let Some(volume_size) = args.volume_size {
+            let summary = if let Some(volume_size) = args.volume_size {
                 create_sevenz_volumes_with_password(
                     &args.output,
                     &args.inputs,
@@ -285,7 +308,7 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     volume_size,
                     cancel,
                     &limits,
-                )?;
+                )?
             } else {
                 create_sevenz_file_with_password(
                     &args.output,
@@ -295,11 +318,156 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     sevenz_password.as_ref(),
                     cancel,
                     &limits,
-                )?;
+                )?
+            };
+            CreateReport {
+                entries: summary.entries,
+                bytes: summary.file_bytes,
+            }
+        }
+    };
+    if args.json {
+        println!(
+            "{{\"operation\":\"create\",\"format\":\"{}\",\"entries\":{},\"bytes\":{}}}",
+            format_label(format),
+            report.entries,
+            report.bytes
+        );
+    }
+    Ok(())
+}
+
+/// Format-neutral creation summary used by `create --json`.
+struct CreateReport {
+    entries: u64,
+    bytes: u64,
+}
+
+/// Returns the stable lowercase format label used by JSON output.
+fn format_label(format: Format) -> &'static str {
+    match format {
+        Format::Zip => "zip",
+        Format::SevenZ => "7z",
+        Format::Tar => "tar",
+        Format::TarGz => "tar.gz",
+        Format::TarBz2 => "tar.bz2",
+        Format::TarXz => "tar.xz",
+    }
+}
+
+/// CLI conflict callback backing `extract --conflict ask`.
+///
+/// Prompt text is written to standard error so stdout remains reserved for
+/// machine-readable or list output. EOF, an unrecognized answer or a read
+/// failure resolves to `Fail`, which aborts without writing that entry.
+struct AskConflictResolver;
+
+impl ConflictResolver for AskConflictResolver {
+    fn resolve(&mut self, context: &ConflictContext<'_>) -> ConflictDecision {
+        loop {
+            eprint!(
+                "destination exists: {} [o]verwrite, [s]kip, [r]ename, [a]bort: ",
+                context.path.display()
+            );
+            let mut answer = String::new();
+            match io::stdin().lock().read_line(&mut answer) {
+                Ok(0) | Err(_) => return ConflictDecision::Fail,
+                Ok(_) => match answer.trim().to_ascii_lowercase().as_str() {
+                    "o" | "overwrite" => return ConflictDecision::Overwrite,
+                    "s" | "skip" => return ConflictDecision::Skip,
+                    "r" | "rename" => return ConflictDecision::Rename,
+                    "a" | "abort" | "fail" => return ConflictDecision::Fail,
+                    _ => {}
+                },
             }
         }
     }
-    Ok(())
+}
+
+/// Minimal progress sink for the first CLI progress surface.
+///
+/// It writes one line per selected entry to standard error. The sink is
+/// deliberately human-readable only; the future structured/JSON surface will
+/// use the library event types instead of parsing these lines.
+struct CliProgress;
+
+impl ProgressSink for CliProgress {
+    fn report(&mut self, event: &ProgressEvent) {
+        match event {
+            ProgressEvent::Started {
+                total_entries,
+                total_bytes,
+                ..
+            } => eprintln!(
+                "extract: started (entries={}, bytes={})",
+                total_entries
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "?".to_owned()),
+                total_bytes
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "?".to_owned())
+            ),
+            ProgressEvent::EntryStarted { index, path, kind } => {
+                eprintln!(
+                    "extract: [{index}] {} {}",
+                    entry_kind_label(*kind),
+                    display_progress_path(path)
+                );
+            }
+            ProgressEvent::EntryFinished {
+                index, bytes, path, ..
+            } => {
+                eprintln!(
+                    "extract: [{index}] finished {bytes} bytes ({})",
+                    display_progress_path(path)
+                );
+            }
+            ProgressEvent::Finished { entries } => {
+                eprintln!("extract: finished ({entries} entries)");
+            }
+        }
+    }
+}
+
+/// Returns the short human label used by progress output.
+fn entry_kind_label(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::File => "file",
+        EntryKind::Directory => "dir",
+    }
+}
+
+/// Escapes control characters in a progress path for terminal safety.
+fn display_progress_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    let mut result = String::new();
+    for character in text.chars() {
+        if character.is_control() {
+            result.push_str(&format!("\\u{{{:04X}}}", character as u32));
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+/// Escapes a string for inclusion in a JSON string literal.
+fn json_escape(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => result.push_str("\\\""),
+            '\\' => result.push_str("\\\\"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            character if character.is_control() => {
+                result.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => result.push(character),
+        }
+    }
+    result
 }
 
 /// Dispatches `extract` to the matching content-detected archive adapter.
@@ -316,23 +484,48 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
-    match format {
+    let conflict = match (args.overwrite, args.conflict) {
+        (true, Some(_)) => {
+            return Err(RnError::usage(
+                "--overwrite and --conflict cannot be used together",
+            ));
+        }
+        (true, None) => ConflictPolicy::Overwrite,
+        (false, Some(ConflictArg::Fail)) | (false, None) => ConflictPolicy::Fail,
+        (false, Some(ConflictArg::Overwrite)) => ConflictPolicy::Overwrite,
+        (false, Some(ConflictArg::Skip)) => ConflictPolicy::Skip,
+        (false, Some(ConflictArg::Rename)) => ConflictPolicy::Rename,
+        (false, Some(ConflictArg::Ask)) => ConflictPolicy::Ask,
+    };
+    let selection = Selection::from_patterns(&args.include, &args.exclude)?;
+    let mut ask_resolver = AskConflictResolver;
+    let mut progress = CliProgress;
+    let mut extract_options = ExtractOptions::new();
+    extract_options.selection = selection;
+    extract_options.conflict = conflict;
+    if conflict == ConflictPolicy::Ask {
+        extract_options.conflict_resolver = Some(&mut ask_resolver);
+    }
+    if args.progress {
+        extract_options.progress = Some(&mut progress);
+    }
+    let (files, bytes) = match format {
         ReadFormat::Zip => {
             let options = ZipReadOptions {
                 name_encoding: args.zip_name_encoding,
             };
-            if is_volume_path(&args.archive) {
+            let summary = if is_volume_path(&args.archive) {
                 run_with_optional_password(args.password_file.as_deref(), |password| {
-                    extract_zip_volumes_with_options_and_password(
+                    extract_zip_volumes_with_extract_options(
                         &args.archive,
                         &args.directory,
-                        args.overwrite,
                         &options,
                         password,
+                        &mut extract_options,
                         cancel,
                         &limits,
                     )
-                })?;
+                })?
             } else {
                 let password = resolve_zip_read_password(
                     &args.archive,
@@ -340,30 +533,32 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     args.password_file.as_deref(),
                     true,
                 )?;
-                extract_zip_file_with_options_and_password(
+                extract_zip_file_with_extract_options(
                     &args.archive,
                     &args.directory,
-                    args.overwrite,
                     &options,
                     &password,
+                    &mut extract_options,
                     cancel,
                     &limits,
-                )?;
-            }
+                )?
+            };
+            // Normalize the adapter summary to the format-neutral pair.
+            (summary.files, summary.bytes)
         }
         ReadFormat::SevenZ => {
-            if is_volume_path(&args.archive) {
+            let summary = if is_volume_path(&args.archive) {
                 run_with_optional_password(args.password_file.as_deref(), |password| {
                     let password = Password::from(password);
-                    extract_sevenz_volumes_with_password(
+                    extract_sevenz_volumes_with_extract_options(
                         &args.archive,
                         &password,
                         &args.directory,
-                        args.overwrite,
+                        &mut extract_options,
                         cancel,
                         &limits,
                     )
-                })?;
+                })?
             } else {
                 let password = resolve_sevenz_read_password(
                     &args.archive,
@@ -371,28 +566,36 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     true,
                 )?;
                 let password = Password::from(password.as_str());
-                extract_sevenz_file_with_password(
+                extract_sevenz_file_with_extract_options(
                     &args.archive,
                     &password,
                     &args.directory,
-                    args.overwrite,
+                    &mut extract_options,
                     cancel,
                     &limits,
-                )?;
-            }
+                )?
+            };
+            (summary.files, summary.bytes)
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
-            extract_tar_file(
+            let summary = extract_tar_file_with_options(
                 &args.archive,
                 &args.directory,
                 format.tar_stream_format().ok_or_else(|| {
                     RnError::new(ErrorCode::InternalError, "tar format is missing")
                 })?,
-                args.overwrite,
+                &mut extract_options,
                 cancel,
                 &limits,
             )?;
+            (summary.files, summary.bytes)
         }
+    };
+    if args.json {
+        println!(
+            "{{\"operation\":\"extract\",\"files\":{},\"bytes\":{}}}",
+            files, bytes
+        );
     }
     Ok(())
 }
@@ -410,7 +613,7 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
-    match format {
+    let rows: Vec<ListRow> = match format {
         ReadFormat::Zip => {
             let entries = if is_volume_path(&args.archive) {
                 let options = ZipReadOptions {
@@ -435,19 +638,15 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     .entries()
                     .to_vec()
             };
-            print_list_header();
-            for entry in &entries {
-                let modified = entry
-                    .modified()
-                    .map(|time| time.to_string())
-                    .unwrap_or_else(|| "-------------------".to_owned());
-                print_list_row(
-                    entry.uncompressed_size(),
-                    &modified,
-                    entry.kind(),
-                    &entry.display_name(),
-                );
-            }
+            entries
+                .iter()
+                .map(|entry| ListRow {
+                    size: entry.uncompressed_size(),
+                    modified: entry.modified().map(|time| time.to_string()),
+                    kind: entry.kind(),
+                    name: entry.display_name(),
+                })
+                .collect()
         }
         ReadFormat::SevenZ => {
             let entries = if is_volume_path(&args.archive) {
@@ -465,23 +664,72 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     .entries()
                     .to_vec()
             };
-            print_list_header();
-            for entry in &entries {
-                print_sevenz_list_row(entry);
-            }
+            entries
+                .iter()
+                .map(|entry| ListRow {
+                    size: entry.size(),
+                    modified: entry.modified().map(|time| time.to_string()),
+                    kind: entry.kind(),
+                    name: entry.display_name(),
+                })
+                .collect()
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
             let entries = list_tar_file(&args.archive, stream_format, cancel, &limits)?;
-            print_list_header();
-            for entry in entries {
-                print_tar_list_row(&entry);
-            }
+            entries
+                .into_iter()
+                .map(|entry| ListRow {
+                    size: entry.size(),
+                    modified: entry.modified().map(|time| time.to_string()),
+                    kind: entry.kind(),
+                    name: entry.display_name(),
+                })
+                .collect()
+        }
+    };
+    if args.json {
+        print_list_json(&rows);
+    } else {
+        print_list_header();
+        for row in &rows {
+            let modified = row.modified.as_deref().unwrap_or("-------------------");
+            print_list_row(row.size, modified, row.kind, &row.name);
         }
     }
     Ok(())
+}
+
+/// One format-neutral row collected before human or JSON list output.
+struct ListRow {
+    size: u64,
+    modified: Option<String>,
+    kind: EntryKind,
+    name: String,
+}
+
+/// Prints the list result as a stable JSON array.
+fn print_list_json(rows: &[ListRow]) {
+    print!("[");
+    for (index, row) in rows.iter().enumerate() {
+        if index != 0 {
+            print!(",");
+        }
+        let modified = match &row.modified {
+            Some(value) => format!("\"{}\"", json_escape(value)),
+            None => "null".to_owned(),
+        };
+        print!(
+            "{{\"size\":{},\"modified\":{},\"kind\":\"{}\",\"name\":\"{}\"}}",
+            row.size,
+            modified,
+            entry_kind_label(row.kind),
+            json_escape(&row.name)
+        );
+    }
+    println!("]");
 }
 
 /// Prints archive-level information for humans.
@@ -520,12 +768,23 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 )?;
                 open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?.info()
             };
-            println!("Format: ZIP");
-            println!("Entries: {}", info.entries);
-            println!("Uncompressed size: {}", info.uncompressed_size);
-            println!("Compressed size: {}", info.compressed_size);
-            println!("ZIP64: {}", if info.zip64 { "yes" } else { "no" });
-            println!("Comment length: {}", info.comment_length);
+            if args.json {
+                println!(
+                    "{{\"format\":\"ZIP\",\"entries\":{},\"uncompressed_size\":{},\"compressed_size\":{},\"zip64\":{},\"comment_length\":{}}}",
+                    info.entries,
+                    info.uncompressed_size,
+                    info.compressed_size,
+                    info.zip64,
+                    info.comment_length
+                );
+            } else {
+                println!("Format: ZIP");
+                println!("Entries: {}", info.entries);
+                println!("Uncompressed size: {}", info.uncompressed_size);
+                println!("Compressed size: {}", info.compressed_size);
+                println!("ZIP64: {}", if info.zip64 { "yes" } else { "no" });
+                println!("Comment length: {}", info.comment_length);
+            }
         }
         ReadFormat::SevenZ => {
             let info = if is_volume_path(&args.archive) {
@@ -541,11 +800,18 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 )?;
                 open_sevenz_with_password(&args.archive, &password)?.info()
             };
-            println!("Format: 7z");
-            println!("Entries: {}", info.entries);
-            println!("Regular files: {}", info.files);
-            println!("Directories: {}", info.directories);
-            println!("File bytes: {}", info.file_bytes);
+            if args.json {
+                println!(
+                    "{{\"format\":\"7z\",\"entries\":{},\"files\":{},\"directories\":{},\"file_bytes\":{}}}",
+                    info.entries, info.files, info.directories, info.file_bytes
+                );
+            } else {
+                println!("Format: 7z");
+                println!("Entries: {}", info.entries);
+                println!("Regular files: {}", info.files);
+                println!("Directories: {}", info.directories);
+                println!("File bytes: {}", info.file_bytes);
+            }
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             let stream_format = format
@@ -566,11 +832,19 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 .iter()
                 .filter(|entry| entry.kind() == EntryKind::File)
                 .fold(0_u64, |total, entry| total.saturating_add(entry.size()));
-            println!("Format: {}", format.label());
-            println!("Entries: {}", entries.len());
-            println!("Regular files: {files}");
-            println!("Directories: {directories}");
-            println!("File bytes: {file_bytes}");
+            if args.json {
+                println!(
+                    "{{\"format\":\"{}\",\"entries\":{},\"files\":{files},\"directories\":{directories},\"file_bytes\":{file_bytes}}}",
+                    format.label(),
+                    entries.len()
+                );
+            } else {
+                println!("Format: {}", format.label());
+                println!("Entries: {}", entries.len());
+                println!("Regular files: {files}");
+                println!("Directories: {directories}");
+                println!("File bytes: {file_bytes}");
+            }
         }
     }
     Ok(())
@@ -591,7 +865,7 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
     validate_archive_password_file(format, args.password_file.as_deref())?;
     validate_volume_format(format, &args.archive)?;
-    match format {
+    let (files, bytes, note) = match format {
         ReadFormat::Zip => {
             let summary = if is_volume_path(&args.archive) {
                 let options = ZipReadOptions {
@@ -617,10 +891,7 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                     open_zip_with_password(&args.archive, args.zip_name_encoding, &password)?;
                 archive.test(cancel)?
             };
-            println!(
-                "OK: {} files, {} bytes verified",
-                summary.files, summary.bytes
-            );
+            (summary.files, summary.bytes, "zip crc/size verified")
         }
         ReadFormat::SevenZ => {
             let summary = if is_volume_path(&args.archive) {
@@ -637,28 +908,32 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 let mut archive = open_sevenz_with_password(&args.archive, &password)?;
                 archive.test(cancel)?
             };
-            println!(
-                "OK: {} files, {} bytes verified",
-                summary.files, summary.bytes
-            );
+            (summary.files, summary.bytes, "7z crc/size verified")
         }
         ReadFormat::Tar | ReadFormat::TarGz | ReadFormat::TarBz2 | ReadFormat::TarXz => {
             let stream_format = format
                 .tar_stream_format()
                 .ok_or_else(|| RnError::new(ErrorCode::InternalError, "tar format is missing"))?;
             let summary = test_tar_file(&args.archive, stream_format, cancel, &limits)?;
-            let wrapper_note = match format {
+            let note = match format {
                 ReadFormat::Tar => "tar has no per-file checksum",
                 ReadFormat::TarGz => "gzip CRC verified; tar has no per-file checksum",
                 ReadFormat::TarBz2 => "bzip2 CRC verified; tar has no per-file checksum",
                 ReadFormat::TarXz => "xz stream validated; tar has no per-file checksum",
                 ReadFormat::Zip | ReadFormat::SevenZ => unreachable!("non-tar handled above"),
             };
-            println!(
-                "OK: {} files, {} bytes checked ({wrapper_note})",
-                summary.files, summary.bytes
-            );
+            (summary.files, summary.bytes, note)
         }
+    };
+    if args.json {
+        println!(
+            "{{\"operation\":\"test\",\"files\":{files},\"bytes\":{bytes},\"note\":\"{}\"}}",
+            json_escape(note)
+        );
+    } else if matches!(format, ReadFormat::Zip | ReadFormat::SevenZ) {
+        println!("OK: {files} files, {bytes} bytes verified");
+    } else {
+        println!("OK: {files} files, {bytes} bytes checked ({note})");
     }
     Ok(())
 }
@@ -681,24 +956,6 @@ fn print_list_row(size: u64, modified: &str, kind: EntryKind, name: &str) {
         EntryKind::Directory => "dir",
     };
     println!("{size:>10}  {modified:<29}  {kind:<4}  {name}");
-}
-
-/// Formats one tar entry as a table row (including nanosecond mtime when set).
-fn print_tar_list_row(entry: &TarEntry) {
-    let modified = entry
-        .modified()
-        .map(|time| time.to_string())
-        .unwrap_or_else(|| "-------------------".to_owned());
-    print_list_row(entry.size(), &modified, entry.kind(), &entry.display_name());
-}
-
-/// Formats one 7z entry as a table row.
-fn print_sevenz_list_row(entry: &SevenZEntry) {
-    let modified = entry
-        .modified()
-        .map(|time| time.to_string())
-        .unwrap_or_else(|| "-------------------".to_owned());
-    print_list_row(entry.size(), &modified, entry.kind(), &entry.display_name());
 }
 
 /// Rejects `--zip-name-encoding` when the detected archive is not ZIP.

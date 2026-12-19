@@ -65,6 +65,7 @@ use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pendi
 use crate::archive::zip_aes::{
     AES_EXTRA_ID, METHOD_AES, STRENGTH_256, ZipAesDecryptReader, ZipAesEncryptWriter, ZipAesInfo,
 };
+use crate::operation::ExtractOptions;
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 // Record signatures (little-endian four-byte values at the start of each record).
@@ -1105,6 +1106,25 @@ impl<R: Read + Seek> ZipArchive<R> {
         overwrite: bool,
         cancel: &CancelToken,
     ) -> Result<ExtractSummary, RnError> {
+        let mut options = ExtractOptions::from_overwrite(overwrite);
+        self.extract_with_options(target, &mut options, cancel)
+    }
+
+    /// Extracts selected entries with progress and destination-conflict policy.
+    ///
+    /// Selection is checked before any payload decode or destination write;
+    /// unselected ZIP entries remain untouched and are not CRC-validated by
+    /// this operation (use `test` for whole-archive verification). For a
+    /// selected file the conflict policy resolves only the destination path and
+    /// overwrite choice; `PendingFile` still performs the final race-safe
+    /// check and commit. A skipped destination emits finished progress with
+    /// zero bytes and does not decode its payload.
+    pub fn extract_with_options(
+        &mut self,
+        target: &TargetDir,
+        options: &mut ExtractOptions<'_>,
+        cancel: &CancelToken,
+    ) -> Result<ExtractSummary, RnError> {
         let Self {
             reader,
             entries,
@@ -1113,15 +1133,38 @@ impl<R: Read + Seek> ZipArchive<R> {
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
-        for entry in entries.iter() {
+        let selected: Vec<&ZipEntry> = entries
+            .iter()
+            .filter(|entry| options.selection.matches(entry.path.as_path()))
+            .collect();
+        let total_entries = u64::try_from(selected.len()).ok();
+        let total_bytes = selected
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+            .try_fold(0_u64, |total, entry| {
+                total.checked_add(entry.uncompressed_size)
+            });
+        options.emit_started(total_entries, total_bytes);
+        let mut processed = 0_u64;
+        for entry in selected {
             let result = (|| -> Result<(), RnError> {
                 cancel.check()?;
+                let index = processed;
+                options.emit_entry_started(index, entry.path.as_path(), entry.kind);
                 match entry.kind {
                     EntryKind::Directory => {
                         target.create_dir_all(&entry.path)?;
+                        options.emit_entry_finished(index, entry.path.as_path(), entry.kind, 0);
                     }
                     EntryKind::File => {
-                        let mut pending = target.create_file(&entry.path, overwrite)?;
+                        let Some(destination) =
+                            options.resolve_file_destination(target, &entry.path, entry.kind)?
+                        else {
+                            options.emit_entry_finished(index, entry.path.as_path(), entry.kind, 0);
+                            return Ok(());
+                        };
+                        let mut pending =
+                            target.create_file(&destination.path, destination.overwrite)?;
                         copy_entry(reader, entry, &mut pending, cancel, password)?;
                         apply_metadata(&pending, entry)?;
                         pending.commit()?;
@@ -1129,6 +1172,12 @@ impl<R: Read + Seek> ZipArchive<R> {
                         bytes = bytes
                             .checked_add(entry.uncompressed_size)
                             .ok_or_else(|| limit_error("extracted byte count overflows"))?;
+                        options.emit_entry_finished(
+                            index,
+                            entry.path.as_path(),
+                            entry.kind,
+                            entry.uncompressed_size,
+                        );
                     }
                 }
                 Ok(())
@@ -1145,9 +1194,14 @@ impl<R: Read + Seek> ZipArchive<R> {
                     ),
                 ));
             }
+            processed = processed
+                .checked_add(1)
+                .ok_or_else(|| limit_error("ZIP processed entry count overflows"))?;
         }
         for entry in entries.iter() {
-            if entry.kind != EntryKind::Directory {
+            if entry.kind != EntryKind::Directory
+                || !options.selection.matches(entry.path.as_path())
+            {
                 continue;
             }
             let Some(modified) = entry.modified.and_then(ZipTime::to_system_time) else {
@@ -1167,6 +1221,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                 ));
             }
         }
+        options.emit_finished(processed);
         Ok(ExtractSummary { files, bytes })
     }
 }
@@ -1693,6 +1748,33 @@ pub fn extract_zip_file_with_options_and_password(
     archive.extract(&target, overwrite, cancel)
 }
 
+/// Opens a ZIP file and extracts with explicit read and extraction controls.
+///
+/// `read_options` controls ZIP-name decoding; `extract_options` carries
+/// selection, conflict policy, conflict callback and progress. The archive is
+/// fully validated before the confined destination root is opened, matching
+/// the existing extraction order.
+pub fn extract_zip_file_with_extract_options(
+    archive_path: &Path,
+    destination: &Path,
+    read_options: &ZipReadOptions,
+    password: &str,
+    extract_options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<ExtractSummary, RnError> {
+    let file = File::open(archive_path).map_err(|error| {
+        io_failure(
+            &format!("failed to open archive '{}'", archive_path.display()),
+            error,
+        )
+    })?;
+    let mut archive =
+        ZipArchive::open_with_options_and_password(file, read_options, password, limits)?;
+    let target = TargetDir::open(destination)?;
+    archive.extract_with_options(&target, extract_options, cancel)
+}
+
 /// Opens a `.zip.001` multi-volume stream with optional name-encoding options.
 fn open_zip_volume_archive(
     first: &Path,
@@ -1751,6 +1833,21 @@ pub fn extract_zip_volumes_with_options_and_password(
     let mut archive = open_zip_volume_archive(first, options, password, limits)?;
     let target = TargetDir::open(destination)?;
     archive.extract(&target, overwrite, cancel)
+}
+
+/// Extracts a `.zip.001` multi-volume set with read and extraction controls.
+pub fn extract_zip_volumes_with_extract_options(
+    first: &Path,
+    destination: &Path,
+    read_options: &ZipReadOptions,
+    password: &str,
+    extract_options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<ExtractSummary, RnError> {
+    let mut archive = open_zip_volume_archive(first, read_options, password, limits)?;
+    let target = TargetDir::open(destination)?;
+    archive.extract_with_options(&target, extract_options, cancel)
 }
 
 /// Metadata retained while writing until the central directory is emitted.

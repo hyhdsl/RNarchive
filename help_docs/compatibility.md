@@ -27,6 +27,28 @@ Formats are detected from content; creation infers the extension unless `-t` is
 explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 `unsupported-feature` and has no backend.
 
+## Extraction and machine-readable controls
+
+- `extract --include GLOB` / `--exclude GLOB` (repeatable) select entries by
+  normalized archive path. `*` matches any sequence including `/`, `?` matches
+  one character, matching is case-sensitive, and excludes win. Selection is
+  currently applied by `extract`; unselected stream entries are still drained
+  and unselected archive entries are not written or CRC-validated by this
+  operation.
+- `extract --conflict fail|overwrite|skip|rename|ask` controls existing
+  destinations. `fail` is the default; `--overwrite` remains the compatibility
+  spelling for `--conflict overwrite` and cannot be combined with `--conflict`.
+  `rename` chooses a unique sibling such as `name (1).ext`; `ask` prompts on
+  standard error/input. Skips never follow or replace links, directories or
+  special entries; overwrite remains restricted to regular files.
+- `extract --progress` emits start/entry/finish observations on standard error.
+  `--json` emits one JSON object (create/extract/info/test) or array (list) on
+  standard output. `--json` is accepted by create, extract, list, info and test;
+  `--progress` is currently an extraction-only option.
+- JSON output is not a streaming protocol yet: progress remains human-readable
+  on stderr, and errors keep the stable bracket code on stderr. No JSON error
+  envelope is defined in this slice.
+
 ## Read methods and rejected features
 
 | Format | Accepted read methods | Explicitly rejected |

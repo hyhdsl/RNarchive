@@ -128,6 +128,9 @@ pub struct CreateArgs {
     /// an `already-exists` error.
     #[arg(long)]
     pub overwrite: bool,
+    /// Emit one JSON result object on standard output instead of human text.
+    #[arg(long)]
+    pub json: bool,
     /// Files or directories to archive.
     ///
     /// At least one input is required. Paths are interpreted relative to the
@@ -156,6 +159,28 @@ pub struct ExtractArgs {
     /// Replace existing destination files.
     #[arg(long)]
     pub overwrite: bool,
+    /// Existing-destination policy: fail, overwrite, skip, rename or ask.
+    ///
+    /// Defaults to fail. `--overwrite` is kept as the compatibility spelling
+    /// for `--conflict overwrite` and cannot be combined with `--conflict`.
+    #[arg(long = "conflict", value_name = "POLICY", value_enum)]
+    pub conflict: Option<ConflictArg>,
+    /// Include entries matching a wildcard pattern; repeat for multiple patterns.
+    ///
+    /// Patterns match the full archive path with `/` separators. `*` matches
+    /// any sequence (including `/`), `?` matches one character, and matching is
+    /// case-sensitive. Excludes take precedence over includes.
+    #[arg(long = "include", value_name = "GLOB", action = clap::ArgAction::Append)]
+    pub include: Vec<String>,
+    /// Exclude entries matching a wildcard pattern; repeat for multiple patterns.
+    #[arg(long = "exclude", value_name = "GLOB", action = clap::ArgAction::Append)]
+    pub exclude: Vec<String>,
+    /// Report extraction progress to standard error.
+    #[arg(long)]
+    pub progress: bool,
+    /// Emit one JSON result object on standard output instead of human text.
+    #[arg(long)]
+    pub json: bool,
     /// Explicit encoding for ZIP entry names that lack the UTF-8 flag.
     ///
     /// Read-only and valid only for ZIP input: unmarked names use this
@@ -209,6 +234,9 @@ pub struct ReadArgs {
     /// unencrypted archives and metadata-only reads never prompt.
     #[arg(long = "password-file", value_name = "PATH")]
     pub password_file: Option<PathBuf>,
+    /// Emit one JSON object/array on standard output instead of human text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Archive format names accepted by `create --format`.
@@ -235,6 +263,21 @@ pub enum Format {
     /// tar compressed with xz.
     #[value(name = "tar.xz")]
     TarXz,
+}
+
+/// Existing-destination policy accepted by `extract --conflict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConflictArg {
+    /// Abort on the first existing destination (default).
+    Fail,
+    /// Replace existing regular files.
+    Overwrite,
+    /// Leave existing destinations untouched.
+    Skip,
+    /// Generate a unique sibling name for the extracted file.
+    Rename,
+    /// Prompt on standard input for each conflict.
+    Ask,
 }
 
 /// Parses `--volume-size` with optional binary K/M/G/T suffixes.
