@@ -61,8 +61,8 @@ pub use tar::{
     test_tar_with_options, test_tar_xz_with_options,
 };
 pub use zip::{
-    CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipEntry, ZipInfo,
-    ZipNameEncoding, ZipReadOptions, ZipTime, create_zip, create_zip_file,
+    CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipDeflateStrategy,
+    ZipEntry, ZipInfo, ZipNameEncoding, ZipReadOptions, ZipTime, create_zip, create_zip_file,
     create_zip_file_with_control, create_zip_file_with_password, create_zip_volumes_with_control,
     create_zip_volumes_with_password, create_zip_with_password, extract_zip_file,
     extract_zip_file_with_extract_options, extract_zip_file_with_options,

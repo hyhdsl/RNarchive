@@ -9,7 +9,7 @@ RNarchive supports ZIP archives alongside 7z and the tar family. This is an earl
 ## Commands
 
 ```sh
-rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--reproducible] [--addpassword | --password-file PATH] [--volume-size SIZE] [--overwrite] <inputs...>
+rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--zip-strategy auto|store|deflate] [--reproducible] [--addpassword | --password-file PATH] [--volume-size SIZE] [--overwrite] <inputs...>
 rnarchive extract [-C destination] [--overwrite] [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
 rnarchive list [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
 rnarchive info [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
@@ -22,7 +22,7 @@ The archive format is detected from content, not from the filename. For `create`
 
 - Recurses into directories, including hidden files and empty directories. Entries are written in deterministic path order.
 - Regular files and directories are accepted. Symbolic links, devices, FIFOs, sockets, and other special inputs are rejected rather than followed. Hard-linked inputs are rejected on Unix where the link count is available.
-- Default compression is Deflate level 6. `--level 0` stores every file. For levels 1–9, a file falls back to Store when Deflate does not make it smaller.
+- Default compression is Deflate level 6 with strategy `auto`: `--level 0` stores every file, and levels 1–9 fall back to Store when Deflate does not make a file smaller. `--zip-strategy store` always writes Store; `--zip-strategy deflate` always attempts Deflate and keeps it even when larger. The strategy is valid only for ZIP creation.
 - WinZip AES AE-2 encryption is enabled by `--addpassword` (hidden, double
   confirmation) or `--password-file PATH` (UTF-8, removes one trailing LF/CRLF).
   Creation uses AES-256; passwords are never accepted in argv and the two

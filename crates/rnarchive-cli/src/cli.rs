@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rnarchive::archive::zip::ZipNameEncoding;
+use rnarchive::archive::zip::{ZipDeflateStrategy, ZipNameEncoding};
 use rnarchive::archive::{SevenZCodec, SevenZFilter};
 
 /// RNarchive command-line interface.
@@ -66,6 +66,17 @@ pub struct CreateArgs {
         value_parser = clap::value_parser!(u8).range(0..=9)
     )]
     pub level: Option<u8>,
+    /// Compression worker threads for 7z LZMA2 or tar.xz (1..=256).
+    ///
+    /// The default is 1. 7z LZMA2 levels 1..=9 and tar.xz use the
+    /// multi-threaded LZMA2 encoder; other codecs/wrappers remain
+    /// single-threaded.
+    #[arg(
+        long = "threads",
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=256)
+    )]
+    pub threads: Option<u32>,
     /// Fixed timestamps and normalised metadata for reproducible output.
     #[arg(long)]
     pub reproducible: bool,
@@ -77,6 +88,31 @@ pub struct CreateArgs {
     /// multi-volume output.
     #[arg(long = "volume-size", value_name = "SIZE", value_parser = parse_volume_size)]
     pub volume_size: Option<u64>,
+    /// 7z LZMA2 dictionary size in bytes or with a binary suffix (7z only).
+    #[arg(
+        long = "7z-dict-size",
+        value_name = "SIZE",
+        value_parser = parse_byte_size
+    )]
+    pub sevenz_dict_size: Option<u64>,
+    /// 7z PPMd model order, 2..=64 (PPMd codec only).
+    #[arg(
+        long = "7z-ppmd-order",
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(2..=64)
+    )]
+    pub sevenz_ppmd_order: Option<u32>,
+    /// 7z PPMd model memory in bytes or with a binary suffix (PPMd only).
+    #[arg(
+        long = "7z-ppmd-memory",
+        value_name = "SIZE",
+        value_parser = parse_byte_size
+    )]
+    pub sevenz_ppmd_memory: Option<u64>,
+    /// ZIP regular-file method policy: auto (try Deflate, fall back to Store),
+    /// store, or deflate.
+    #[arg(long = "zip-strategy", value_name = "POLICY", value_enum)]
+    pub zip_strategy: Option<ZipStrategyArg>,
     /// Pack 7z file payloads into one solid block (7z format only).
     ///
     /// The default remains non-solid per-file blocks. Solid blocks can improve
@@ -105,8 +141,8 @@ pub struct CreateArgs {
     /// 7z compressor codec (7z format only; default LZMA2).
     ///
     /// LZMA2 keeps the existing level-0 COPY fallback. BZip2/Deflate/PPMd use
-    /// their backend level presets; PPMd order/memory are currently fixed
-    /// presets bounded by the shared memory budget.
+    /// their backend level presets; PPMd order/memory can be overridden by
+    /// --7z-ppmd-order and --7z-ppmd-memory.
     #[arg(long = "7z-codec", value_name = "CODEC", value_enum)]
     pub sevenz_codec: Option<SevenZCodecArg>,
     /// 7z BCJ/Delta filter applied before compression; repeat to build a chain.
@@ -340,6 +376,64 @@ pub fn parse_volume_size(value: &str) -> Result<u64, String> {
         return Err("volume size must be greater than zero".to_owned());
     }
     Ok(size)
+}
+
+/// Parses a byte size with optional binary K/M/G/T suffixes.
+pub fn parse_byte_size(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("size must not be empty".to_owned());
+    }
+    let digits_end = value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len());
+    if digits_end == 0 {
+        return Err("size must start with a number".to_owned());
+    }
+    let number = value[..digits_end]
+        .parse::<u64>()
+        .map_err(|_| "size number is too large".to_owned())?;
+    let suffix = value[digits_end..].to_ascii_lowercase();
+    let multiplier = match suffix.as_str() {
+        "" | "b" => 1_u64,
+        "k" | "kb" | "kib" => 1_u64 << 10,
+        "m" | "mb" | "mib" => 1_u64 << 20,
+        "g" | "gb" | "gib" => 1_u64 << 30,
+        "t" | "tb" | "tib" => 1_u64 << 40,
+        _ => {
+            return Err(format!(
+                "unsupported size suffix '{suffix}'; use B, K/KB/KiB, M/MB/MiB, G/GB/GiB or T/TB/TiB"
+            ));
+        }
+    };
+    let size = number
+        .checked_mul(multiplier)
+        .ok_or_else(|| "size is too large".to_owned())?;
+    if size == 0 {
+        return Err("size must be greater than zero".to_owned());
+    }
+    Ok(size)
+}
+
+/// ZIP regular-file method policy accepted by `--zip-strategy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ZipStrategyArg {
+    /// Try Deflate and fall back to Store when it does not shrink.
+    Auto,
+    /// Always Store.
+    Store,
+    /// Always Deflate.
+    Deflate,
+}
+
+impl From<ZipStrategyArg> for ZipDeflateStrategy {
+    fn from(value: ZipStrategyArg) -> Self {
+        match value {
+            ZipStrategyArg::Auto => Self::Auto,
+            ZipStrategyArg::Store => Self::Store,
+            ZipStrategyArg::Deflate => Self::Deflate,
+        }
+    }
 }
 
 /// 7z creation filters accepted by `--7z-filter`.

@@ -25,7 +25,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use lzma_rust2::LzmaOptions;
+use lzma_rust2::{DICT_SIZE_MAX, DICT_SIZE_MIN, LzmaOptions};
 use rnarchive_io::{PendingFile, SafePath, SymlinkKind, TargetDir};
 use sevenz_rust2::encoder_options::{
     AesEncoderOptions, Bzip2Options, DeflateOptions, DeltaOptions, Lzma2Options, PpmdOptions,
@@ -88,7 +88,7 @@ const ALLOWED_CODER_IDS: &[&[u8]] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SevenZCreateOptions {
     /// Compression level: 0 is COPY; 1..=9 select tested LZMA2 quality presets
-    /// with the profile's fixed 16 MiB dictionary.
+    /// with the profile's default 16 MiB dictionary.
     pub level: u8,
     /// Fixes timestamps to 1980-01-01T00:00:00Z for reproducible output.
     pub reproducible: bool,
@@ -120,6 +120,15 @@ pub struct SevenZCreateOptions {
     /// chain in reverse because 7z coder 0 is innermost and the final coder is
     /// the folder's main output coder.
     pub filters: Vec<SevenZFilter>,
+    /// Optional LZMA2 dictionary size in bytes; `None` uses the profile's
+    /// 16 MiB default.
+    pub lzma_dict_size: Option<u32>,
+    /// LZMA2 worker threads (1..=256); other codecs remain single-threaded.
+    pub threads: u32,
+    /// Optional PPMd model order (2..=64).
+    pub ppmd_order: Option<u32>,
+    /// Optional PPMd model memory size in bytes.
+    pub ppmd_memory: Option<u32>,
 }
 
 impl Default for SevenZCreateOptions {
@@ -132,6 +141,10 @@ impl Default for SevenZCreateOptions {
             solid: false,
             encrypt_headers: false,
             filters: Vec::new(),
+            lzma_dict_size: None,
+            threads: 1,
+            ppmd_order: None,
+            ppmd_memory: None,
         }
     }
 }
@@ -141,8 +154,9 @@ impl Default for SevenZCreateOptions {
 /// `Lzma2` is the default and may still fall back to COPY at level 0 for
 /// backward compatibility. BZip2, Deflate and PPMd are additional creation
 /// codecs; all of them were already readable in the 7z whitelist and are now
-/// accepted on the write side too. Ppmd has no extra order/memory CLI in this
-/// batch: its safe backend presets are used and bounded by `Limits`.
+/// accepted on the write side too. Ppmd order/memory are configurable through
+/// [`SevenZCreateOptions::ppmd_order`] and
+/// [`SevenZCreateOptions::ppmd_memory`] and bounded by `Limits`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SevenZCodec {
     /// LZMA2 (or COPY at level 0), the v0.1.0 default.
@@ -1190,8 +1204,46 @@ fn validate_sevenz_create(
             ));
         }
     }
-    let mut content_methods =
-        sevenz_content_methods(options.codec, options.level, &options.filters, limits)?;
+    if !(1..=256).contains(&options.threads) {
+        return Err(RnError::usage(
+            "7z worker threads must be between 1 and 256",
+        ));
+    }
+    if options.threads > 1 && (options.codec != SevenZCodec::Lzma2 || options.level == 0) {
+        return Err(RnError::usage(
+            "--threads for 7z applies only to LZMA2 compression with level 1..=9",
+        ));
+    }
+    if options.lzma_dict_size.is_some() && options.codec != SevenZCodec::Lzma2 {
+        return Err(RnError::usage(
+            "--7z-dict-size only applies to the LZMA2 codec",
+        ));
+    }
+    if (options.ppmd_order.is_some() || options.ppmd_memory.is_some())
+        && options.codec != SevenZCodec::Ppmd
+    {
+        return Err(RnError::usage(
+            "--7z-ppmd-order and --7z-ppmd-memory only apply to the PPMd codec",
+        ));
+    }
+    if let Some(dict_size) = options.lzma_dict_size
+        && !(DICT_SIZE_MIN..=DICT_SIZE_MAX).contains(&dict_size)
+    {
+        return Err(RnError::usage(
+            "7z LZMA2 dictionary size is outside the supported range",
+        ));
+    }
+    if let Some(order) = options.ppmd_order
+        && !(2..=64).contains(&order)
+    {
+        return Err(RnError::usage("7z PPMd order must be between 2 and 64"));
+    }
+    if let Some(memory) = options.ppmd_memory
+        && memory < 2048
+    {
+        return Err(RnError::usage("7z PPMd memory must be at least 2048 bytes"));
+    }
+    let mut content_methods = sevenz_content_methods(options, limits)?;
     if let Some(password) = password.filter(|password| !password.is_empty()) {
         // The backend's own encrypted writer uses [AES, compressor]; adding
         // AES at the front keeps the destination-facing coder first. With
@@ -1364,57 +1416,74 @@ pub fn create_sevenz_volumes_with_control(
 /// final coder = main output coder, matching `sevenz-rust2`'s own encoder
 /// layout and its decoder's bind-pair walk.
 fn sevenz_content_methods(
-    codec: SevenZCodec,
-    level: u8,
-    filters: &[SevenZFilter],
+    options: &SevenZCreateOptions,
     limits: &Limits,
 ) -> Result<Vec<EncoderConfiguration>, RnError> {
-    let compressor = match codec {
+    let compressor = match options.codec {
         SevenZCodec::Lzma2 => {
-            if level == 0 {
+            if options.level == 0 {
                 EncoderConfiguration::new(EncoderMethod::COPY)
             } else {
-                let mut estimate = LzmaOptions::with_preset(u32::from(level));
-                estimate.dict_size = SEVENZ_DICTIONARY_BYTES;
+                let dict_size = options.lzma_dict_size.unwrap_or(SEVENZ_DICTIONARY_BYTES);
+                let threads = options.threads;
+                let mut estimate = LzmaOptions::with_preset(u32::from(options.level));
+                estimate.dict_size = dict_size;
                 let memory_bytes = u64::from(estimate.get_memory_usage())
-                    .checked_mul(1024)
+                    .checked_mul(u64::from(threads))
+                    .and_then(|bytes| bytes.checked_mul(1024))
                     .and_then(|bytes| bytes.checked_add(SEVENZ_WRAPPER_OVERHEAD_BYTES))
                     .ok_or_else(|| limit_error("7z encoder memory estimate overflows"))?;
                 limits.check_memory(memory_bytes)?;
-                let mut options = Lzma2Options::from_level(u32::from(level));
-                options.set_dictionary_size(SEVENZ_DICTIONARY_BYTES);
-                options.into()
+                let mut lzma2 = if threads > 1 {
+                    Lzma2Options::from_level_mt(
+                        u32::from(options.level),
+                        threads,
+                        u64::from(dict_size),
+                    )
+                } else {
+                    Lzma2Options::from_level(u32::from(options.level))
+                };
+                lzma2.set_dictionary_size(dict_size);
+                lzma2.into()
             }
         }
         SevenZCodec::Bzip2 => {
             // BZip2 has legal block levels 1..=9; level 0 is mapped to 1 just
             // like the tar.bz2 profile rather than passing an invalid value.
-            Bzip2Options::from_level(u32::from(level.max(1))).into()
+            Bzip2Options::from_level(u32::from(options.level.max(1))).into()
         }
-        SevenZCodec::Deflate => DeflateOptions::from_level(u32::from(level)).into(),
+        SevenZCodec::Deflate => DeflateOptions::from_level(u32::from(options.level)).into(),
         SevenZCodec::Ppmd => {
-            // PPMd's backend preset at level N uses 1 << (N + 19) bytes of
-            // model memory. The CLI does not expose order/memory yet, but the
-            // existing shared budget must still reject over-budget presets
-            // before opening the output. Level 0 would fall below the backend's
-            // safe minimum, so use level 1 minimum like BZip2.
-            let ppm_level = u32::from(level.max(1));
+            // PPMd's backend preset at level N uses order ORDERS[N] and
+            // 1 << (N + 19) bytes of model memory. Explicit order/memory
+            // override only that component; the shared budget is checked
+            // before output is opened. Level 0 maps to level 1 like BZip2.
+            const ORDERS: [u32; 10] = [3, 4, 4, 5, 5, 6, 8, 16, 24, 32];
+            let ppm_level = u32::from(options.level.max(1));
             let ppm_memory = 1_u64
                 .checked_shl(ppm_level + 19)
                 .ok_or_else(|| limit_error("PPMd memory estimate overflows"))?;
-            let memory_bytes = ppm_memory
+            let order = options.ppmd_order.unwrap_or(ORDERS[ppm_level as usize]);
+            let memory = options.ppmd_memory.map(u64::from).unwrap_or(ppm_memory);
+            let memory_bytes = memory
                 .checked_add(SEVENZ_WRAPPER_OVERHEAD_BYTES)
                 .ok_or_else(|| limit_error("PPMd memory estimate overflows"))?;
             limits.check_memory(memory_bytes)?;
-            PpmdOptions::from_level(ppm_level).into()
+            PpmdOptions::from_order_memory_size(
+                order,
+                u32::try_from(memory)
+                    .map_err(|_| RnError::usage("7z PPMd memory size is too large"))?,
+            )
+            .into()
         }
     };
-    let mut methods = Vec::with_capacity(1 + filters.len());
+    let mut methods = Vec::with_capacity(1 + options.filters.len());
     methods.push(compressor);
     // See the function comment: the backend treats the last method as the
     // folder's main coder, so reverse the data-flow list before appending.
     methods.extend(
-        filters
+        options
+            .filters
             .iter()
             .rev()
             .map(|filter| filter.encoder_configuration()),
@@ -2345,18 +2414,24 @@ mod tests {
 
     #[test]
     /// Level 0 maps to COPY; every quality level maps to LZMA2 with the fixed
-    /// profile dictionary and stays within the default memory budget.
+    /// default profile dictionary and stays within the default memory budget.
     fn creation_levels_map_to_copy_or_fixed_dictionary_lzma2() {
         let limits = Limits::default();
-        let copy = sevenz_content_methods(SevenZCodec::Lzma2, 0, &[], &limits)
-            .expect("COPY configuration");
+        let copy_options = SevenZCreateOptions {
+            level: 0,
+            ..Default::default()
+        };
+        let copy = sevenz_content_methods(&copy_options, &limits).expect("COPY configuration");
         assert_eq!(copy.len(), 1);
         let copy = &copy[0];
         assert_eq!(copy.method, EncoderMethod::COPY);
         assert!(copy.options.is_none());
         for level in 1..=9 {
-            let methods = sevenz_content_methods(SevenZCodec::Lzma2, level, &[], &limits)
-                .expect("LZMA2 configuration");
+            let options = SevenZCreateOptions {
+                level,
+                ..Default::default()
+            };
+            let methods = sevenz_content_methods(&options, &limits).expect("LZMA2 configuration");
             assert_eq!(methods.len(), 1);
             let configuration = &methods[0];
             assert_eq!(configuration.method, EncoderMethod::LZMA2);
@@ -2369,16 +2444,71 @@ mod tests {
     /// Filters are stored after the compressor in reverse data-flow order so
     /// the first user-listed filter is the first filter applied to input.
     fn filter_chain_is_reversed_after_the_compressor() {
-        let methods = sevenz_content_methods(
-            SevenZCodec::Lzma2,
-            6,
-            &[SevenZFilter::Delta, SevenZFilter::BcjX86],
-            &Limits::default(),
-        )
-        .expect("filter chain");
+        let options = SevenZCreateOptions {
+            filters: vec![SevenZFilter::Delta, SevenZFilter::BcjX86],
+            ..Default::default()
+        };
+        let methods = sevenz_content_methods(&options, &Limits::default()).expect("filter chain");
         assert_eq!(methods.len(), 3);
         assert_eq!(methods[0].method, EncoderMethod::LZMA2);
         assert_eq!(methods[1].method, EncoderMethod::BCJ_X86_FILTER);
         assert_eq!(methods[2].method, EncoderMethod::DELTA_FILTER);
+    }
+
+    #[test]
+    /// The LZMA2 dictionary override reaches the backend encoder options.
+    fn lzma_dictionary_override_is_reflected() {
+        let options = SevenZCreateOptions {
+            level: 1,
+            lzma_dict_size: Some(4096),
+            ..Default::default()
+        };
+        let methods =
+            sevenz_content_methods(&options, &Limits::default()).expect("LZMA2 configuration");
+        let configuration = methods[0].options.as_ref().expect("LZMA2 options");
+        assert_eq!(configuration.get_lzma_dict_size(), 4096);
+    }
+
+    #[test]
+    /// Worker threads and explicit PPMd order/memory pass the shared preflight.
+    fn threading_and_ppmd_tuning_pass_preflight() {
+        let lzma = SevenZCreateOptions {
+            level: 1,
+            lzma_dict_size: Some(4096),
+            threads: 2,
+            ..Default::default()
+        };
+        assert!(validate_sevenz_create(&lzma, None, &Limits::default()).is_ok());
+
+        let ppmd = SevenZCreateOptions {
+            codec: SevenZCodec::Ppmd,
+            ppmd_order: Some(6),
+            ppmd_memory: Some(1 << 20),
+            ..Default::default()
+        };
+        assert!(validate_sevenz_create(&ppmd, None, &Limits::default()).is_ok());
+    }
+
+    #[test]
+    /// Codec-specific tuning options are rejected on other codecs.
+    fn codec_specific_tuning_is_rejected_on_other_codecs() {
+        let bzip2 = SevenZCreateOptions {
+            codec: SevenZCodec::Bzip2,
+            threads: 2,
+            ..Default::default()
+        };
+        assert!(validate_sevenz_create(&bzip2, None, &Limits::default()).is_err());
+
+        let lzma = SevenZCreateOptions {
+            codec: SevenZCodec::Bzip2,
+            lzma_dict_size: Some(4096),
+            ..Default::default()
+        };
+        let ppmd = SevenZCreateOptions {
+            ppmd_order: Some(6),
+            ..Default::default()
+        };
+        assert!(validate_sevenz_create(&lzma, None, &Limits::default()).is_err());
+        assert!(validate_sevenz_create(&ppmd, None, &Limits::default()).is_err());
     }
 }

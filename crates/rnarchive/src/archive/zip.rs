@@ -292,6 +292,22 @@ pub struct ZipCreateOptions {
     pub level: u8,
     /// Fixes timestamps to 1980-01-01 00:00:00 UTC for reproducible output.
     pub reproducible: bool,
+    /// Method selection policy for regular files.
+    pub strategy: ZipDeflateStrategy,
+}
+
+/// ZIP regular-file method selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZipDeflateStrategy {
+    /// Try Deflate at levels 1..=9 and fall back to Store when it does not
+    /// shrink; level 0 and empty files use Store.
+    #[default]
+    Auto,
+    /// Always write Store entries, regardless of level (except directories).
+    Store,
+    /// Always attempt Deflate for regular files, even when the result is
+    /// larger than the source. Level 0 still selects Deflate's stored blocks.
+    Deflate,
 }
 
 impl Default for ZipCreateOptions {
@@ -300,6 +316,7 @@ impl Default for ZipCreateOptions {
         Self {
             level: 6,
             reproducible: false,
+            strategy: ZipDeflateStrategy::Auto,
         }
     }
 }
@@ -1532,10 +1549,13 @@ pub fn create_zip_with_password_and_control(
                             >= ZIP64_U32_LIMIT);
                 // Zero-length files never benefit from Deflate; level 0 is the
                 // explicit Store request. Other files optimistically try Deflate.
-                let initial_method = if options.level == 0 || source.size == 0 {
-                    METHOD_STORE
-                } else {
-                    METHOD_DEFLATE
+                let initial_method = match options.strategy {
+                    ZipDeflateStrategy::Store => METHOD_STORE,
+                    ZipDeflateStrategy::Deflate => METHOD_DEFLATE,
+                    ZipDeflateStrategy::Auto if options.level == 0 || source.size == 0 => {
+                        METHOD_STORE
+                    }
+                    ZipDeflateStrategy::Auto => METHOD_DEFLATE,
                 };
                 write_local_header(
                     output,
@@ -1594,7 +1614,7 @@ pub fn create_zip_with_password_and_control(
                     // to the reserved data area, truncate the encoded tail, and
                     // rewrite the original bytes as Store so the header's method
                     // can be patched to Store consistently.
-                    if compressed >= written {
+                    if options.strategy == ZipDeflateStrategy::Auto && compressed >= written {
                         output.seek(SeekFrom::Start(data_start))?;
                         output.truncate(data_start)?;
                         output.seek(SeekFrom::Start(data_start))?;

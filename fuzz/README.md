@@ -11,6 +11,11 @@ The targets use smaller limits than the CLI defaults to keep fuzzing bounded.
 They require a nightly toolchain and `cargo-fuzz`; they are a release-hardening
 tool, not a blocking normal CI gate.
 
+On Windows, `cargo fuzz` also needs the LLVM/ASAN runtime matching the
+toolchain (for example `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib`);
+without it the target still checks with `cargo check`, but the sanitizer build
+fails at link time.
+
 ```sh
 cargo install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz run zip -- -max_total_time=30

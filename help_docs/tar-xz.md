@@ -7,7 +7,7 @@ as a backup tool.
 ## Commands
 
 ```text
-rnarchive create [-t tar.xz] -o ../out.tar.xz [-l 0..9] [--reproducible] [--overwrite] <inputs...>
+rnarchive create [-t tar.xz] -o ../out.tar.xz [-l 0..9] [--threads N] [--reproducible] [--overwrite] <inputs...>
 rnarchive list    ../out.tar.xz
 rnarchive info    ../out.tar.xz
 rnarchive test    ../out.tar.xz
@@ -24,6 +24,9 @@ when the tar layer parses it.
 - Default **LZMA2 preset 6** with the **CRC64** XZ check. `-l 0..9` selects
   the corresponding lzma-rust2 LZMA2 preset; the project XZ container writer
   uses a single LZMA2 filter and no pre-filters for tar creation.
+- `--threads N` (1..=256, default 1) selects the multi-threaded LZMA2 encoder;
+  per-worker memory is included in the shared budget check. Threads may create
+  independent LZMA2 chunks, trading compression ratio for throughput.
 - Preset dictionary sizes are 256 KiB (0), 1 MiB (1), 2 MiB (2), 4 MiB (3, 4),
   8 MiB (5, 6), 16 MiB (7), 32 MiB (8) and 64 MiB (9).
 - The encoder memory estimate must fit the shared memory budget. The default
