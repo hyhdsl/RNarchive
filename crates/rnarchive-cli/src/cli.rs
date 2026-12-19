@@ -18,7 +18,7 @@ use rnarchive::archive::zip::ZipNameEncoding;
 #[command(
     name = "rnarchive",
     version,
-    about = "Archive tool core for x86 Windows and Linux",
+    about = "Archive tool core for x86-64 Windows and Linux",
     disable_help_subcommand = true
 )]
 pub struct Cli {
@@ -116,7 +116,7 @@ pub struct ExtractArgs {
     /// The option is part of the accepted grammar now; the RAR backend is not
     /// implemented in v0.1.0 (RAR is deferred), so it currently has no effect
     /// for any supported format.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", hide = true)]
     pub unrar: Option<PathBuf>,
     /// Archive to extract.
     #[arg(value_name = "ARCHIVE")]
@@ -134,7 +134,7 @@ pub struct ReadArgs {
     ///
     /// Reserved for the future RAR read-only candidate; currently ignored by
     /// the implemented formats.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", hide = true)]
     pub unrar: Option<PathBuf>,
     /// Explicit encoding for ZIP entry names that lack the UTF-8 flag.
     ///
