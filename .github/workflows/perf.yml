@@ -1,0 +1,67 @@
+name: Performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: "Write the current results as the initial baselines instead of checking"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  perf-stage3:
+    name: perf (stage3 baseline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Install pinned NASM 3.02
+        run: |
+          curl -fsSL "https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz" -o /tmp/nasm.tar.xz
+          echo "87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  /tmp/nasm.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/nasm.tar.xz -C /tmp
+          cd /tmp/nasm-3.02
+          ./configure --prefix="$RUNNER_TEMP/nasm-3.02" >/dev/null
+          make -j"$(nproc)" >/dev/null
+          make install >/dev/null
+          echo "$RUNNER_TEMP/nasm-3.02/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Build release CLI
+        run: cargo build --release -p rnarchive-cli --locked
+
+      - name: Check or bootstrap Stage 3 performance baseline
+        shell: bash
+        run: |
+          common=(
+            --bin target/release/rnarchive
+            --size-mib 8
+            --formats 7z,tar.xz,zip
+            --threads 1,2
+            --7z-dict-size 4M
+            --rounds 1
+          )
+          if [[ "${{ inputs.bootstrap }}" == "true" ]]; then
+            python3 scripts/bench_stage3.py "${common[@]}" --write-baseline perf-baseline.json
+            echo "--- baseline ---"
+            cat perf-baseline.json
+          else
+            test -f scripts/perf_baseline.json
+            python3 scripts/bench_stage3.py "${common[@]}" \
+              --baseline scripts/perf_baseline.json \
+              --min-throughput-ratio 0.5 \
+              --max-size-growth 1.05
+          fi
