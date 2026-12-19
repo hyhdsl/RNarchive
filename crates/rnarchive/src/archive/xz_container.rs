@@ -10,15 +10,15 @@
 //! to this module until the container pair is validated against the old
 //! reader/writer and reference tools.
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
-use lzma_rust2::filter::bcj::BcjWriter;
-use lzma_rust2::filter::delta::DeltaWriter;
-use lzma_rust2::{FilterConfig, FilterType, Lzma2Options, Lzma2Writer, LzmaOptions};
+use lzma_rust2::filter::bcj::{BcjReader, BcjWriter};
+use lzma_rust2::filter::delta::{DeltaReader, DeltaWriter};
+use lzma_rust2::{FilterConfig, FilterType, Lzma2Options, Lzma2Reader, Lzma2Writer, LzmaOptions};
 use rnarchive_kernels::{Crc32, Crc64, crc32};
 use sha2::{Digest, Sha256};
 
-use crate::{ErrorCode, RnError};
+use crate::{CancelToken, ErrorCode, Limits, RnError};
 
 const XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const XZ_FOOTER_MAGIC: [u8; 2] = [0x59, 0x5A];
@@ -55,6 +55,19 @@ impl XzCheck {
             Self::Crc32 => 4,
             Self::Crc64 => 8,
             Self::Sha256 => 32,
+        }
+    }
+
+    fn from_id(id: u8) -> io::Result<Self> {
+        match id {
+            0x00 => Ok(Self::None),
+            0x01 => Ok(Self::Crc32),
+            0x04 => Ok(Self::Crc64),
+            0x0A => Ok(Self::Sha256),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported XZ check type",
+            )),
         }
     }
 }
@@ -684,14 +697,648 @@ fn encode_lzma2_dict_size(dict_size: u32) -> Result<u8, RnError> {
     ))
 }
 
+/// Streaming XZ reader using project checks and lzma-rust2 public decoders.
+pub struct XzReader<R: Read> {
+    inner: Option<BufReader<R>>,
+    block: Option<FilterReader<BufReader<R>>>,
+    state: ReaderState,
+    check: XzCheck,
+    checksum: Checksum,
+    index_records: Vec<(u64, u64)>,
+    block_header_size: u64,
+    block_uncompressed: u64,
+    expected_compressed: Option<u64>,
+    expected_uncompressed: Option<u64>,
+    allow_multiple_streams: bool,
+    mem_limit_kb: u32,
+    cancel: CancelToken,
+    finished: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderState {
+    StreamHeader,
+    BlockStart,
+    InterStream,
+    Finished,
+}
+
+impl<R: Read> XzReader<R> {
+    /// Creates an XZ reader with the project memory budget and cancellation
+    /// token. Parsing starts lazily on the first read.
+    pub fn new(
+        inner: R,
+        limits: &Limits,
+        allow_multiple_streams: bool,
+        cancel: &CancelToken,
+    ) -> Self {
+        let mem_limit_kb = u32::try_from(limits.max_memory_bytes / 1024)
+            .unwrap_or(u32::MAX - 1)
+            .min(u32::MAX - 1);
+        Self {
+            inner: Some(BufReader::new(inner)),
+            block: None,
+            state: ReaderState::StreamHeader,
+            check: XzCheck::Crc64,
+            checksum: Checksum::None,
+            index_records: Vec::new(),
+            block_header_size: 0,
+            block_uncompressed: 0,
+            expected_compressed: None,
+            expected_uncompressed: None,
+            allow_multiple_streams,
+            mem_limit_kb,
+            cancel: cancel.clone(),
+            finished: false,
+        }
+    }
+
+    /// Reads decoded bytes and maps XZ errors to stable crate error codes.
+    pub fn read_data(&mut self, buffer: &mut [u8]) -> Result<usize, RnError> {
+        self.read_inner(buffer).map_err(map_reader_error)
+    }
+
+    fn read_inner(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.finished {
+            return Ok(0);
+        }
+        loop {
+            self.cancel
+                .check()
+                .map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error.to_string()))?;
+            if let Some(block) = self.block.as_mut() {
+                let count = block.read(buffer)?;
+                if count > 0 {
+                    self.checksum.update(&buffer[..count]);
+                    self.block_uncompressed = self
+                        .block_uncompressed
+                        .checked_add(count as u64)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "XZ output size overflows")
+                        })?;
+                    return Ok(count);
+                }
+                self.finish_block()?;
+                continue;
+            }
+            match self.state {
+                ReaderState::StreamHeader => {
+                    self.parse_stream_header()?;
+                    self.state = ReaderState::BlockStart;
+                }
+                ReaderState::BlockStart => {
+                    let first = self.read_byte()?;
+                    if first == 0 {
+                        self.parse_index_and_footer()?;
+                        self.state = ReaderState::InterStream;
+                    } else {
+                        self.start_block(first)?;
+                    }
+                }
+                ReaderState::InterStream => {
+                    if self.finish_after_stream()? {
+                        self.finished = true;
+                        self.state = ReaderState::Finished;
+                        return Ok(0);
+                    }
+                    self.state = ReaderState::StreamHeader;
+                }
+                ReaderState::Finished => return Ok(0),
+            }
+        }
+    }
+
+    fn parse_stream_header(&mut self) -> io::Result<()> {
+        let mut header = [0_u8; 12];
+        self.read_required(&mut header)?;
+        if header[..6] != XZ_MAGIC {
+            return Err(corrupt_io("invalid XZ stream header magic"));
+        }
+        if header[6] != 0 {
+            return Err(corrupt_io("reserved XZ stream flags are set"));
+        }
+        let check = XzCheck::from_id(header[7])?;
+        let expected = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        if crc32(&header[6..8]) != expected {
+            return Err(corrupt_io("XZ stream header CRC32 mismatch"));
+        }
+        self.check = check;
+        self.checksum = Checksum::None;
+        self.index_records.clear();
+        Ok(())
+    }
+
+    fn start_block(&mut self, first_size_byte: u8) -> io::Result<()> {
+        let header_size = (usize::from(first_size_byte) + 1) * 4;
+        let mut header = vec![0_u8; header_size];
+        header[0] = first_size_byte;
+        self.read_required(&mut header[1..])?;
+        let crc_offset = header_size - 4;
+        let expected = u32::from_le_bytes([
+            header[crc_offset],
+            header[crc_offset + 1],
+            header[crc_offset + 2],
+            header[crc_offset + 3],
+        ]);
+        if crc32(&header[..crc_offset]) != expected {
+            return Err(corrupt_io("XZ block header CRC32 mismatch"));
+        }
+        let (filters, compressed, uncompressed) = parse_block_header(&header[1..crc_offset])?;
+        let inner = self
+            .inner
+            .take()
+            .ok_or_else(|| io::Error::other("XZ inner reader is missing"))?;
+        let chain = FilterReader::create(CountingRead::new(inner), &filters, self.mem_limit_kb)?;
+        self.block = Some(chain);
+        self.block_header_size = header_size as u64;
+        self.block_uncompressed = 0;
+        self.expected_compressed = compressed;
+        self.expected_uncompressed = uncompressed;
+        self.checksum = Checksum::new(self.check);
+        Ok(())
+    }
+
+    fn finish_block(&mut self) -> io::Result<()> {
+        let chain = self
+            .block
+            .take()
+            .ok_or_else(|| io::Error::other("XZ block is missing"))?;
+        let counting = chain.into_counting();
+        let compressed = counting.count;
+        let mut inner = counting.inner;
+        let check_size = self.check.size() as u64;
+        let content_size = self
+            .block_header_size
+            .checked_add(compressed)
+            .and_then(|value| value.checked_add(check_size))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "XZ block size overflows"))?;
+        let padding = (4 - (content_size % 4)) % 4;
+        let mut padding_bytes = [0_u8; 3];
+        inner
+            .read_exact(&mut padding_bytes[..padding as usize])
+            .map_err(|error| truncated_io("XZ block padding", error))?;
+        if padding_bytes[..padding as usize]
+            .iter()
+            .any(|&byte| byte != 0)
+        {
+            return Err(corrupt_io("XZ block padding is not zero"));
+        }
+        let mut check_bytes = [0_u8; 32];
+        inner
+            .read_exact(&mut check_bytes[..check_size as usize])
+            .map_err(|error| truncated_io("XZ block check", error))?;
+        let actual = self.checksum.finalize();
+        if actual != check_bytes[..check_size as usize] {
+            return Err(corrupt_io("XZ block check mismatch"));
+        }
+        if self
+            .expected_compressed
+            .is_some_and(|expected| expected != compressed)
+        {
+            return Err(corrupt_io("XZ block compressed size does not match header"));
+        }
+        if self
+            .expected_uncompressed
+            .is_some_and(|expected| expected != self.block_uncompressed)
+        {
+            return Err(corrupt_io(
+                "XZ block uncompressed size does not match header",
+            ));
+        }
+        self.index_records
+            .push((content_size, self.block_uncompressed));
+        self.inner = Some(inner);
+        self.block_uncompressed = 0;
+        Ok(())
+    }
+
+    fn parse_index_and_footer(&mut self) -> io::Result<()> {
+        let mut index = Vec::new();
+        index.push(0_u8);
+        let count = self.read_vli_into(&mut index)?;
+        if count != self.index_records.len() as u64 {
+            return Err(corrupt_io("XZ index record count does not match blocks"));
+        }
+        let expected_records = self.index_records.clone();
+        for &(expected_unpadded, expected_uncompressed) in &expected_records {
+            let unpadded = self.read_vli_into(&mut index)?;
+            let uncompressed = self.read_vli_into(&mut index)?;
+            if unpadded != expected_unpadded || uncompressed != expected_uncompressed {
+                return Err(corrupt_io("XZ index record does not match block"));
+            }
+        }
+        let padding = (4 - (index.len() % 4)) % 4;
+        let mut padding_bytes = [0_u8; 3];
+        self.read_required(&mut padding_bytes[..padding])?;
+        if padding_bytes[..padding].iter().any(|&byte| byte != 0) {
+            return Err(corrupt_io("XZ index padding is not zero"));
+        }
+        index.extend_from_slice(&padding_bytes[..padding]);
+        let mut crc_bytes = [0_u8; 4];
+        self.read_required(&mut crc_bytes)?;
+        let expected_crc = u32::from_le_bytes(crc_bytes);
+        if crc32(&index) != expected_crc {
+            return Err(corrupt_io("XZ index CRC32 mismatch"));
+        }
+        let index_size = index.len() as u64 + 4;
+        let mut footer = [0_u8; 12];
+        self.read_required(&mut footer)?;
+        if footer[10..12] != XZ_FOOTER_MAGIC {
+            return Err(corrupt_io("invalid XZ stream footer magic"));
+        }
+        if footer[8] != 0 {
+            return Err(corrupt_io("reserved XZ footer flags are set"));
+        }
+        if XzCheck::from_id(footer[9])? != self.check {
+            return Err(corrupt_io("XZ footer check type does not match header"));
+        }
+        let expected_footer_crc = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]);
+        if crc32(&footer[4..10]) != expected_footer_crc {
+            return Err(corrupt_io("XZ footer CRC32 mismatch"));
+        }
+        let backward_size = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
+        let expected_index_size = (u64::from(backward_size) + 1) * 4;
+        if expected_index_size != index_size {
+            return Err(corrupt_io("XZ footer index size is inconsistent"));
+        }
+        self.index_records.clear();
+        Ok(())
+    }
+
+    fn finish_after_stream(&mut self) -> io::Result<bool> {
+        let mut zeros = 0_u64;
+        loop {
+            let inner = self
+                .inner
+                .as_mut()
+                .ok_or_else(|| io::Error::other("XZ inner reader is missing"))?;
+            let (empty, zero_count) = {
+                let buffer = inner.fill_buf()?;
+                if buffer.is_empty() {
+                    (true, 0)
+                } else if buffer[0] == 0 {
+                    (false, buffer.iter().take_while(|&&byte| byte == 0).count())
+                } else {
+                    (false, 0)
+                }
+            };
+            if empty {
+                if !zeros.is_multiple_of(4) {
+                    return Err(corrupt_io("XZ stream padding is not a multiple of four"));
+                }
+                return Ok(true);
+            }
+            if zero_count > 0 {
+                inner.consume(zero_count);
+                zeros = zeros.checked_add(zero_count as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "XZ padding overflows")
+                })?;
+                continue;
+            }
+            if !zeros.is_multiple_of(4) {
+                return Err(corrupt_io("XZ stream padding is not a multiple of four"));
+            }
+            if !self.allow_multiple_streams {
+                return Err(corrupt_io("trailing data after XZ stream"));
+            }
+            return Ok(false);
+        }
+    }
+
+    fn read_byte(&mut self) -> io::Result<u8> {
+        let mut byte = [0_u8; 1];
+        self.read_required(&mut byte)?;
+        Ok(byte[0])
+    }
+
+    fn read_required(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| io::Error::other("XZ inner reader is missing"))?;
+        inner
+            .read_exact(buffer)
+            .map_err(|error| truncated_io("XZ stream", error))
+    }
+
+    fn read_vli_into(&mut self, output: &mut Vec<u8>) -> io::Result<u64> {
+        let mut value = 0_u64;
+        let mut shift = 0_u32;
+        for _ in 0..9 {
+            let byte = self.read_byte()?;
+            output.push(byte);
+            value |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+        Err(corrupt_io("XZ variable-length integer is too long"))
+    }
+}
+
+impl<R: Read> Read for XzReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.read_inner(buffer)
+    }
+}
+
+/// Decodes a variable-length integer from a block header slice.
+fn decode_vli(data: &[u8], offset: &mut usize) -> io::Result<u64> {
+    let mut value = 0_u64;
+    let mut shift = 0_u32;
+    for _ in 0..9 {
+        let Some(&byte) = data.get(*offset) else {
+            return Err(corrupt_io("truncated XZ block header"));
+        };
+        *offset += 1;
+        value |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+    Err(corrupt_io("XZ block variable-length integer is too long"))
+}
+
+fn parse_block_header(data: &[u8]) -> io::Result<(Vec<FilterConfig>, Option<u64>, Option<u64>)> {
+    let Some(&flags) = data.first() else {
+        return Err(corrupt_io("XZ block header is empty"));
+    };
+    if flags & 0x3C != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "reserved XZ block flag bits are set",
+        ));
+    }
+    let filter_count = usize::from(flags & 0x03) + 1;
+    let mut offset = 1;
+    let compressed = if flags & 0x40 != 0 {
+        Some(decode_vli(data, &mut offset)?)
+    } else {
+        None
+    };
+    let uncompressed = if flags & 0x80 != 0 {
+        Some(decode_vli(data, &mut offset)?)
+    } else {
+        None
+    };
+    let mut filters: Vec<FilterConfig> = Vec::with_capacity(filter_count);
+    for index in 0..filter_count {
+        let id = decode_vli(data, &mut offset)?;
+        let filter_type = match id {
+            0x03 => FilterType::Delta,
+            0x04 => FilterType::BcjX86,
+            0x05 => FilterType::BcjPpc,
+            0x06 => FilterType::BcjIa64,
+            0x07 => FilterType::BcjArm,
+            0x08 => FilterType::BcjArmThumb,
+            0x09 => FilterType::BcjSparc,
+            0x0A => FilterType::BcjArm64,
+            0x0B => FilterType::BcjRiscv,
+            0x21 => FilterType::Lzma2,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unsupported XZ block filter",
+                ));
+            }
+        };
+        let property_size = usize::try_from(decode_vli(data, &mut offset)?)
+            .map_err(|_| corrupt_io("XZ filter properties size overflows"))?;
+        let end = offset
+            .checked_add(property_size)
+            .filter(|&end| end <= data.len())
+            .ok_or_else(|| corrupt_io("truncated XZ filter properties"))?;
+        let properties = &data[offset..end];
+        offset = end;
+        let property = match filter_type {
+            FilterType::Delta => {
+                if properties.len() != 1 {
+                    return Err(corrupt_io("invalid XZ Delta properties size"));
+                }
+                u32::from(properties[0]) + 1
+            }
+            FilterType::BcjX86
+            | FilterType::BcjPpc
+            | FilterType::BcjIa64
+            | FilterType::BcjArm
+            | FilterType::BcjArmThumb
+            | FilterType::BcjSparc
+            | FilterType::BcjArm64
+            | FilterType::BcjRiscv => match properties.len() {
+                0 => 0,
+                4 => {
+                    let value = u32::from_le_bytes([
+                        properties[0],
+                        properties[1],
+                        properties[2],
+                        properties[3],
+                    ]);
+                    if !value.is_multiple_of(bcj_alignment(filter_type)) {
+                        return Err(corrupt_io("XZ BCJ start offset is not aligned"));
+                    }
+                    value
+                }
+                _ => return Err(corrupt_io("invalid XZ BCJ properties size")),
+            },
+            FilterType::Lzma2 => {
+                if properties.len() != 1 || properties[0] > 40 {
+                    return Err(corrupt_io("invalid XZ LZMA2 properties"));
+                }
+                let prop = properties[0];
+                if prop == 40 {
+                    u32::MAX
+                } else {
+                    (2 | u32::from(prop & 1)) << (prop / 2 + 11)
+                }
+            }
+        };
+        if filter_type == FilterType::Lzma2 && index + 1 != filter_count {
+            return Err(corrupt_io("LZMA2 must be the last XZ block filter"));
+        }
+        if filter_type != FilterType::Lzma2
+            && filters.iter().any(|f| f.filter_type == FilterType::Lzma2)
+        {
+            return Err(corrupt_io("XZ block has filters after LZMA2"));
+        }
+        filters.push(FilterConfig {
+            filter_type,
+            property,
+        });
+    }
+    if filters.last().map(|filter| filter.filter_type) != Some(FilterType::Lzma2) {
+        return Err(corrupt_io(
+            "XZ block is missing the terminating LZMA2 filter",
+        ));
+    }
+    if data[offset..].iter().any(|&byte| byte != 0) {
+        return Err(corrupt_io("XZ block header padding is not zero"));
+    }
+    Ok((filters, compressed, uncompressed))
+}
+
+fn bcj_alignment(filter: FilterType) -> u32 {
+    match filter {
+        FilterType::BcjX86 => 1,
+        FilterType::BcjPpc | FilterType::BcjArm | FilterType::BcjSparc | FilterType::BcjArm64 => 4,
+        FilterType::BcjIa64 => 16,
+        FilterType::BcjArmThumb | FilterType::BcjRiscv => 2,
+        _ => 1,
+    }
+}
+
+enum FilterReader<R: Read> {
+    Counting(CountingRead<R>),
+    Lzma2(Box<Lzma2Reader<Box<FilterReader<R>>>>),
+    Delta(Box<DeltaReader<Box<FilterReader<R>>>>),
+    Bcj(Box<BcjReader<Box<FilterReader<R>>>>),
+}
+
+impl<R: Read> FilterReader<R> {
+    fn create(
+        inner: CountingRead<R>,
+        filters: &[FilterConfig],
+        mem_limit_kb: u32,
+    ) -> io::Result<Self> {
+        let mut chain = Self::Counting(inner);
+        for config in filters.iter().rev() {
+            chain = match config.filter_type {
+                FilterType::Delta => Self::Delta(Box::new(DeltaReader::new(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjX86 => Self::Bcj(Box::new(BcjReader::new_x86(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjPpc => Self::Bcj(Box::new(BcjReader::new_ppc(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjIa64 => Self::Bcj(Box::new(BcjReader::new_ia64(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjArm => Self::Bcj(Box::new(BcjReader::new_arm(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjArmThumb => Self::Bcj(Box::new(BcjReader::new_arm_thumb(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjSparc => Self::Bcj(Box::new(BcjReader::new_sparc(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjArm64 => Self::Bcj(Box::new(BcjReader::new_arm64(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::BcjRiscv => Self::Bcj(Box::new(BcjReader::new_riscv(
+                    Box::new(chain),
+                    config.property as usize,
+                ))),
+                FilterType::Lzma2 => Self::Lzma2(Box::new(
+                    Lzma2Reader::new_mem_limit(
+                        Box::new(chain),
+                        config.property,
+                        mem_limit_kb,
+                        None,
+                    )
+                    .map_err(|error| {
+                        io::Error::new(error.kind(), format!("XZ LZMA2 decoder: {error}"))
+                    })?,
+                )),
+            };
+        }
+        Ok(chain)
+    }
+
+    fn into_counting(self) -> CountingRead<R> {
+        match self {
+            Self::Counting(reader) => reader,
+            Self::Lzma2(reader) => (*reader.into_inner()).into_counting(),
+            Self::Delta(reader) => (*reader.into_inner()).into_counting(),
+            Self::Bcj(reader) => (*reader.into_inner()).into_counting(),
+        }
+    }
+}
+
+impl<R: Read> Read for FilterReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Counting(reader) => reader.read(buffer),
+            Self::Lzma2(reader) => reader.read(buffer),
+            Self::Delta(reader) => reader.read(buffer),
+            Self::Bcj(reader) => reader.read(buffer),
+        }
+    }
+}
+
+struct CountingRead<R> {
+    inner: R,
+    count: u64,
+}
+
+impl<R> CountingRead<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, count: 0 }
+    }
+}
+
+impl<R: Read> Read for CountingRead<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.count = self.count.saturating_add(count as u64);
+        Ok(count)
+    }
+}
+
+fn corrupt_io(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn truncated_io(what: &str, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        corrupt_io(format!("truncated {what}"))
+    } else {
+        error
+    }
+}
+
+fn map_reader_error(error: io::Error) -> RnError {
+    match error.kind() {
+        io::ErrorKind::Interrupted => RnError::new(ErrorCode::Interrupted, "operation cancelled"),
+        io::ErrorKind::Unsupported => {
+            RnError::new(ErrorCode::UnsupportedFeature, error.to_string())
+        }
+        io::ErrorKind::OutOfMemory => RnError::new(
+            ErrorCode::LimitExceeded,
+            format!("xz memory limit exceeded: {error}"),
+        ),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            RnError::new(ErrorCode::CorruptData, error.to_string())
+        }
+        _ => RnError::new(ErrorCode::IoError, error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{XzCheck, XzWriteOptions, XzWriter};
-    use lzma_rust2::{FilterConfig, XzReader};
-    use std::io::{Cursor, Read};
+    use super::{XzCheck, XzReader, XzWriteOptions, XzWriter};
+    use crate::{CancelToken, ErrorCode, Limits};
+    use lzma_rust2::{
+        CheckType, FilterConfig, XzOptions, XzReader as OldXzReader, XzWriter as OldXzWriter,
+    };
+    use std::io::{Cursor, Read, Write};
 
     fn decode(bytes: Vec<u8>) -> Vec<u8> {
-        let mut reader = XzReader::new(Cursor::new(bytes), true);
+        let mut reader = OldXzReader::new(Cursor::new(bytes), true);
         let mut output = Vec::new();
         reader
             .read_to_end(&mut output)
@@ -755,5 +1402,130 @@ mod tests {
             ..Default::default()
         };
         assert!(XzWriter::new(Vec::new(), options).is_err());
+    }
+
+    fn our_stream(data: &[u8], check: XzCheck) -> Vec<u8> {
+        let mut options = XzWriteOptions::with_preset(1);
+        options.check = check;
+        let mut writer = XzWriter::new(Vec::new(), options).expect("writer");
+        writer.write_data(data).expect("write");
+        writer.finish().expect("finish")
+    }
+
+    fn old_stream(data: &[u8], check: CheckType) -> Vec<u8> {
+        let mut options = XzOptions::with_preset(1);
+        options.set_check_sum_type(check);
+        let mut writer = OldXzWriter::new(Vec::new(), options).expect("old writer");
+        writer.write_all(data).expect("old write");
+        writer.finish().expect("old finish")
+    }
+
+    #[test]
+    /// The project reader decodes its own writer for every check type.
+    fn reader_round_trips_project_writer() {
+        let data = b"xz reader payload \x00\x01\xfe".repeat(23);
+        for check in [
+            XzCheck::None,
+            XzCheck::Crc32,
+            XzCheck::Crc64,
+            XzCheck::Sha256,
+        ] {
+            let bytes = our_stream(&data, check);
+            let mut reader = XzReader::new(
+                Cursor::new(bytes),
+                &Limits::default(),
+                true,
+                &CancelToken::new(),
+            );
+            let mut decoded = Vec::new();
+            reader.read_to_end(&mut decoded).expect("reader decodes");
+            assert_eq!(decoded, data, "check {check:?}");
+        }
+    }
+
+    #[test]
+    /// The project reader is interoperable with the old lzma-rust2 writer.
+    fn reader_decodes_old_writer() {
+        let data = b"old writer interoperability payload".repeat(31);
+        for (check, old_check) in [
+            (XzCheck::None, CheckType::None),
+            (XzCheck::Crc32, CheckType::Crc32),
+            (XzCheck::Crc64, CheckType::Crc64),
+            (XzCheck::Sha256, CheckType::Sha256),
+        ] {
+            let bytes = old_stream(&data, old_check);
+            let mut reader = XzReader::new(
+                Cursor::new(bytes),
+                &Limits::default(),
+                true,
+                &CancelToken::new(),
+            );
+            let mut decoded = Vec::new();
+            reader
+                .read_to_end(&mut decoded)
+                .expect("reader decodes old");
+            assert_eq!(decoded, data, "old check {check:?}");
+        }
+    }
+
+    #[test]
+    /// The project reader applies a Delta filter chain written by the old
+    /// encoder.
+    fn reader_decodes_old_writer_with_delta() {
+        let data: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+        let mut options = XzOptions::with_preset(1);
+        options.filters.push(FilterConfig::new_delta(1));
+        let mut writer = OldXzWriter::new(Vec::new(), options).expect("old writer");
+        writer.write_all(&data).expect("old write");
+        let bytes = writer.finish().expect("old finish");
+        let mut reader = XzReader::new(
+            Cursor::new(bytes),
+            &Limits::default(),
+            true,
+            &CancelToken::new(),
+        );
+        let mut decoded = Vec::new();
+        reader
+            .read_to_end(&mut decoded)
+            .expect("reader decodes delta");
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    /// Concatenated streams and four-zero stream padding are accepted.
+    fn reader_decodes_concatenated_streams_with_padding() {
+        let first = our_stream(b"first stream", XzCheck::Crc64);
+        let second = our_stream(b"second stream", XzCheck::Sha256);
+        let mut bytes = first;
+        bytes.extend_from_slice(&[0_u8; 4]);
+        bytes.extend_from_slice(&second);
+        let mut reader = XzReader::new(
+            Cursor::new(bytes),
+            &Limits::default(),
+            true,
+            &CancelToken::new(),
+        );
+        let mut decoded = Vec::new();
+        reader
+            .read_to_end(&mut decoded)
+            .expect("reader decodes concatenation");
+        assert_eq!(decoded, b"first streamsecond stream");
+    }
+
+    #[test]
+    /// Stream-header corruption is reported as corrupt data.
+    fn reader_rejects_corrupt_stream_header() {
+        let mut bytes = our_stream(b"payload", XzCheck::Crc64);
+        bytes[11] ^= 0x55;
+        let mut reader = XzReader::new(
+            Cursor::new(bytes),
+            &Limits::default(),
+            true,
+            &CancelToken::new(),
+        );
+        let error = reader
+            .read_data(&mut [0_u8; 16])
+            .expect_err("corrupt header must fail");
+        assert_eq!(error.code(), ErrorCode::CorruptData);
     }
 }
