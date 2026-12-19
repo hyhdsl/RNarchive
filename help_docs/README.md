@@ -12,6 +12,8 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 - [Format and metadata compatibility matrix](compatibility.md) — command matrix, read methods, rejected features and metadata restoration.
 - [Installing RNarchive](installation.md) — Windows MSI variants, Linux glibc/musl archives, checksum and build provenance guidance.
 - [Roadmap and v0.1.0 scope status](roadmap.md) — current implementation versus planned, delayed v0.1.0 work.
+- [Repository automation workflows](workflows.md) — CI, secret scan, fuzz,
+  performance, and release workflow roles and triggers.
 - [Contributing](../CONTRIBUTING.md) — development workflow, DCO, and contribution requirements.
 - [Security policy](../SECURITY.md) — private vulnerability reporting and supported versions.
 - [License](../LICENSE) — GNU General Public License, version 3 or later.
