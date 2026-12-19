@@ -16,8 +16,8 @@ use std::io::Read;
 use std::path::Path;
 
 use rnarchive::archive::sevenz::{
-    SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZEntry, SevenZFilter, create_sevenz_file,
-    extract_sevenz_file,
+    Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZEntry, SevenZFilter,
+    create_sevenz_file_with_password, extract_sevenz_file_with_password,
 };
 use rnarchive::archive::tar::{
     TarCompression, TarCreateOptions, TarEntry, TarStreamFormat, create_tar_file, extract_tar_file,
@@ -30,6 +30,7 @@ use rnarchive::archive::zip::{
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 use crate::cli::{Command, CreateArgs, ExtractArgs, Format, ReadArgs};
+use crate::password::{prompt_existing_password, resolve_create_password, resolve_read_password};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Archive families the content-based read dispatcher can currently handle.
@@ -114,10 +115,16 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
         None => infer_format(&args.output)?,
     };
     if format != Format::SevenZ
-        && (args.solid || args.sevenz_codec.is_some() || !args.sevenz_filters.is_empty())
+        && (args.solid
+            || args.sevenz_codec.is_some()
+            || !args.sevenz_filters.is_empty()
+            || args.addpassword
+            || args.password_file.is_some()
+            || args.encrypt_headers)
     {
         return Err(RnError::usage(
-            "--solid, --7z-codec and --7z-filter are only valid when creating 7z archives",
+            "--solid, --7z-codec, --7z-filter, --addpassword, --password-file and \
+             --encrypt-headers are only valid when creating 7z archives",
         ));
     }
     let limits = Limits::default();
@@ -210,6 +217,13 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
         }
         Format::SevenZ => {
+            let password =
+                resolve_create_password(args.addpassword, args.password_file.as_deref())?;
+            if args.encrypt_headers && password.is_none() {
+                return Err(RnError::usage(
+                    "--encrypt-headers requires --addpassword or --password-file",
+                ));
+            }
             let filters: Vec<SevenZFilter> = args
                 .sevenz_filters
                 .iter()
@@ -225,13 +239,15 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 codec,
                 solid: args.solid,
+                encrypt_headers: args.encrypt_headers,
                 filters,
             };
-            create_sevenz_file(
+            create_sevenz_file_with_password(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
                 &options,
+                password.as_ref(),
                 cancel,
                 &limits,
             )?;
@@ -252,6 +268,7 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
+    validate_sevenz_password_file(format, args.password_file.as_deref())?;
     match format {
         ReadFormat::Zip => {
             extract_zip_file_with_options(
@@ -266,8 +283,11 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
             )?;
         }
         ReadFormat::SevenZ => {
-            extract_sevenz_file(
+            let password =
+                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), true)?;
+            extract_sevenz_file_with_password(
                 &args.archive,
+                &password,
                 &args.directory,
                 args.overwrite,
                 cancel,
@@ -301,6 +321,7 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
+    validate_sevenz_password_file(format, args.password_file.as_deref())?;
     match format {
         ReadFormat::Zip => {
             let archive = open_zip(&args.archive, args.zip_name_encoding)?;
@@ -319,7 +340,9 @@ fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             }
         }
         ReadFormat::SevenZ => {
-            let archive = open_sevenz(&args.archive)?;
+            let password =
+                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), false)?;
+            let archive = open_sevenz_with_password(&args.archive, &password)?;
             print_list_header();
             for entry in archive.entries() {
                 print_sevenz_list_row(entry);
@@ -350,6 +373,7 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
+    validate_sevenz_password_file(format, args.password_file.as_deref())?;
     match format {
         ReadFormat::Zip => {
             let archive = open_zip(&args.archive, args.zip_name_encoding)?;
@@ -362,7 +386,9 @@ fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             println!("Comment length: {}", info.comment_length);
         }
         ReadFormat::SevenZ => {
-            let archive = open_sevenz(&args.archive)?;
+            let password =
+                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), false)?;
+            let archive = open_sevenz_with_password(&args.archive, &password)?;
             let info = archive.info();
             println!("Format: 7z");
             println!("Entries: {}", info.entries);
@@ -412,6 +438,7 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
     let format = detect_read_format(&args.archive)?;
     validate_zip_name_encoding(format, args.zip_name_encoding)?;
+    validate_sevenz_password_file(format, args.password_file.as_deref())?;
     match format {
         ReadFormat::Zip => {
             let mut archive = open_zip(&args.archive, args.zip_name_encoding)?;
@@ -422,7 +449,9 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
             );
         }
         ReadFormat::SevenZ => {
-            let mut archive = open_sevenz(&args.archive)?;
+            let password =
+                resolve_sevenz_read_password(&args.archive, args.password_file.as_deref(), true)?;
+            let mut archive = open_sevenz_with_password(&args.archive, &password)?;
             let summary = archive.test(cancel)?;
             println!(
                 "OK: {} files, {} bytes verified",
@@ -529,13 +558,72 @@ fn open_zip(
 /// are reported as `io-error` with the path; malformed/unsupported structures
 /// are classified by `SevenZArchive::open` itself.
 fn open_sevenz(path: &Path) -> Result<SevenZArchive<File>, RnError> {
+    open_sevenz_with_password(path, &Password::empty())
+}
+
+/// Opens a 7z archive with an explicit password.
+///
+/// The password is passed only to the library adapter; this helper never logs
+/// it and retains the same `io-error` classification for file-open failures.
+fn open_sevenz_with_password(
+    path: &Path,
+    password: &Password,
+) -> Result<SevenZArchive<File>, RnError> {
     let file = File::open(path).map_err(|error| {
         RnError::new(
             ErrorCode::IoError,
             format!("failed to open archive '{}': {error}", path.display()),
         )
     })?;
-    SevenZArchive::open(file, &Limits::default())
+    SevenZArchive::open_with_password(file, password, &Limits::default())
+}
+
+/// Rejects a password file for formats that do not implement encryption yet.
+fn validate_sevenz_password_file(
+    format: ReadFormat,
+    password_file: Option<&Path>,
+) -> Result<(), RnError> {
+    if password_file.is_some() && format != ReadFormat::SevenZ {
+        return Err(RnError::usage(
+            "--password-file is currently supported only for 7z archives",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the password needed by a read-only or extracting 7z operation.
+///
+/// Header-encrypted archives fail to open with an empty password, so we prompt
+/// after observing `password-required`/`bad-password` (empty input for an
+/// encrypted header is reported as a bad password by the backend). Content-only
+/// encryption opens with metadata visible; `require_content` then decides
+/// whether a password is required for the actual decode. Unencrypted archives
+/// never prompt. There is deliberately no silent retry after a supplied
+/// password fails.
+fn resolve_sevenz_read_password(
+    path: &Path,
+    password_file: Option<&Path>,
+    require_content: bool,
+) -> Result<Password, RnError> {
+    if let Some(password) = resolve_read_password(password_file)? {
+        return Ok(password);
+    }
+    match open_sevenz(path) {
+        Ok(archive) => {
+            if require_content && archive.requires_password_for_content() {
+                prompt_existing_password()
+            } else {
+                Ok(Password::empty())
+            }
+        }
+        Err(error)
+            if error.code() == ErrorCode::PasswordRequired
+                || error.code() == ErrorCode::BadPassword =>
+        {
+            prompt_existing_password()
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Classifies an archive by its first eight bytes.

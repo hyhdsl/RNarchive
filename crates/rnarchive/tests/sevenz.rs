@@ -189,12 +189,9 @@ fn whitelisted_method_and_filter_fixtures_are_accepted() {
 }
 
 #[test]
-/// Encrypted headers and unlisted filters are rejected before payload decode.
+/// Encrypted headers require a password; unlisted filters are still rejected.
 fn encrypted_and_unlisted_filters_are_rejected() {
-    assert_code(
-        open_all(ENCRYPTED).map(|_| ()),
-        ErrorCode::UnsupportedFeature,
-    );
+    assert_code(open_all(ENCRYPTED).map(|_| ()), ErrorCode::PasswordRequired);
     assert_code(open_all(SWAP2).map(|_| ()), ErrorCode::UnsupportedMethod);
 }
 

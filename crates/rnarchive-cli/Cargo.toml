@@ -18,4 +18,5 @@ workspace = true
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = "3.4"
+rpassword = "7.5.5"
 rnarchive = { path = "../rnarchive", version = "0.1.0" }

@@ -5,9 +5,10 @@ The followings
 tables summarize the implemented CLI surface; format-specific details remain in
 the linked guides.
 
-> **Scope status:** v0.1.0 is delayed while encryption, split volumes, further 7z
-> support and NASM kernels are developed. Those features are **not implemented
-> yet**; the tables below describe the current implementation. See the
+> **Scope status:** v0.1.0 is delayed while ZIP encryption, split volumes,
+> further 7z support and NASM kernels are developed. 7z AES-256 encryption is
+> implemented now; features not listed as available remain unimplemented. The
+> tables below describe the current implementation. See the
 > [roadmap](roadmap.md).
 
 ## Commands by format
@@ -15,7 +16,7 @@ the linked guides.
 | Format | create | extract | list | info | test | Creation defaults and boundaries |
 | --- | --- | --- | --- | --- | --- | --- |
 | ZIP | yes | yes | yes | yes | yes | Store/Deflate, default level 6, ZIP64; optional read-only legacy name encoding. See [ZIP usage](zip.md). |
-| 7z | yes | yes | yes | yes | yes | LZMA2 level 6 default, fixed 16 MiB dictionary; level 0 is COPY; `--7z-codec` can select BZip2/Deflate/PPMd; optional solid blocks and repeatable BCJ/Delta filter chains; no encryption. See [7z usage](sevenz.md). |
+| 7z | yes | yes | yes | yes | yes | LZMA2 level 6 default, fixed 16 MiB dictionary; level 0 is COPY; `--7z-codec` can select BZip2/Deflate/PPMd; optional solid blocks and repeatable BCJ/Delta filter chains; AES-256 payload encryption with optional header encryption via `--addpassword`/`--password-file`. See [7z usage](sevenz.md). |
 | tar | yes | yes | yes | yes | yes | No compression level; ustar with a bounded PAX subset and GNU long names. See [tar and gzip usage](tar-gzip.md). |
 | tar.gz | yes | yes | yes | yes | yes | gzip level 6 default, fixed header fields. |
 | tar.bz2 | yes | yes | yes | yes | yes | bzip2 block level 9 default, 0 maps to 1; concatenated streams read. See [tar.bz2 usage](tar-bz2.md). |
@@ -30,7 +31,7 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 | Format | Accepted read methods | Explicitly rejected |
 | --- | --- | --- |
 | ZIP | Store, Deflate; ZIP64 | encryption, unsupported methods, links/special entries, unsafe names, unknown extra fields per profile |
-| 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only | AES/header encryption, Swap/Brotli/LZ4/Zstd and other unlisted methods, links/special attributes, unsafe/duplicate paths |
+| 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only; AES-256 content/header encryption | Swap/Brotli/LZ4/Zstd and other unlisted methods, links/special attributes, unsafe/duplicate paths, missing/wrong passwords |
 | tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, links/special entries, sparse tar, unknown methods/filters, unsafe paths |
 
 Non-encrypted solid 7z archives and filter chains are read; `--solid` and

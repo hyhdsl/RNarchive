@@ -26,12 +26,19 @@ use std::time::{Duration, SystemTime};
 use lzma_rust2::LzmaOptions;
 use rnarchive_io::{PendingFile, SafePath, TargetDir};
 use sevenz_rust2::encoder_options::{
-    Bzip2Options, DeflateOptions, DeltaOptions, Lzma2Options, PpmdOptions,
+    AesEncoderOptions, Bzip2Options, DeflateOptions, DeltaOptions, Lzma2Options, PpmdOptions,
 };
 use sevenz_rust2::{
     Archive, ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
-    Error as SevenZError, NtTime, Password, SourceReader,
+    Error as SevenZError, NtTime, SourceReader,
 };
+
+/// Password type accepted by the 7z adapter.
+///
+/// Re-exported so the CLI can build and pass passwords without depending
+/// directly on `sevenz-rust2`; the adapter still owns the UTF-16 encoding and
+/// backend decryption contract.
+pub use sevenz_rust2::Password;
 
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
 use crate::archive::tar::TarTime;
@@ -54,6 +61,7 @@ const ALLOWED_CODER_IDS: &[&[u8]] = &[
     EncoderMethod::ID_BZIP2,
     EncoderMethod::ID_DEFLATE,
     EncoderMethod::ID_PPMD,
+    EncoderMethod::ID_AES256_SHA256,
     EncoderMethod::ID_DELTA,
     EncoderMethod::ID_BCJ_X86,
     EncoderMethod::ID_BCJ_PPC,
@@ -88,6 +96,13 @@ pub struct SevenZCreateOptions {
     /// abandons the whole block rather than just one file. The default stays
     /// non-solid so existing output and per-file behavior remain unchanged.
     pub solid: bool,
+    /// Encrypts the 7z header (including entry names) when a password is set.
+    ///
+    /// The default stays false so a password protects payloads only and
+    /// `list`/`info` can still read metadata. Header encryption requires a
+    /// non-empty password; `create_sevenz_file_with_password` rejects this
+    /// combination otherwise.
+    pub encrypt_headers: bool,
     /// Optional BCJ/Delta filter chain applied before the compressor.
     ///
     /// Filters are listed in data-flow order: the first filter is applied to
@@ -105,6 +120,7 @@ impl Default for SevenZCreateOptions {
             reproducible: false,
             codec: SevenZCodec::Lzma2,
             solid: false,
+            encrypt_headers: false,
             filters: Vec::new(),
         }
     }
@@ -289,6 +305,19 @@ pub struct SevenZArchive<R: Read + Seek> {
     entries: Vec<SevenZEntry>,
     /// Lookup by decoded name for callbacks that receive `ArchiveEntry` by value.
     by_name: HashMap<String, usize>,
+    /// Whether any folder contains the AES-256/SHA-256 coder.
+    ///
+    /// Header encryption is handled while opening: an empty password fails
+    /// before this value is observable. This flag is therefore specifically
+    /// about payload decryption, which lets `list`/`info` succeed for
+    /// content-only encryption while `test`/`extract` can ask for a password.
+    encrypted_content: bool,
+    /// Whether a non-empty password was supplied when opening.
+    ///
+    /// Used only to distinguish missing-password failures from a supplied
+    /// password that failed to decode encrypted payloads. The password itself
+    /// remains inside the backend reader and is not retained here.
+    password_present: bool,
 }
 
 impl<R: Read + Seek> SevenZArchive<R> {
@@ -298,25 +327,52 @@ impl<R: Read + Seek> SevenZArchive<R> {
     /// before entries are decoded. The coder whitelist, encryption rules, link
     /// and name rules, entry/size/path limits and duplicate checks are applied
     /// before returning. Decoding is configured single-threaded.
-    pub fn open(mut reader: R, limits: &Limits) -> Result<Self, RnError> {
+    pub fn open(reader: R, limits: &Limits) -> Result<Self, RnError> {
+        Self::open_with_password(reader, &Password::empty(), limits)
+    }
+
+    /// Opens and validates a 7z archive with an explicit password.
+    ///
+    /// The password is only needed for encrypted headers or encrypted
+    /// content; an empty password is valid for unencrypted archives. A
+    /// password that cannot decrypt the header maps to `bad-password`, while a
+    /// missing password for an encrypted header maps to `password-required`.
+    /// Content-only encryption can be opened with an empty password so that
+    /// metadata-only commands succeed; decoded payloads then require the real
+    /// password.
+    pub fn open_with_password(
+        mut reader: R,
+        password: &Password,
+        limits: &Limits,
+    ) -> Result<Self, RnError> {
         let memory_limit_kb = usize::try_from(limits.max_memory_bytes / 1024).unwrap_or(usize::MAX);
-        let password = Password::empty();
-        let archive = Archive::read_with_memory_limit(&mut reader, &password, memory_limit_kb)
+        let archive = Archive::read_with_memory_limit(&mut reader, password, memory_limit_kb)
             .map_err(map_sevenz_error)?;
-        let entries = validate_archive(&archive, limits)?;
+        let (entries, encrypted_content) = validate_archive(&archive, limits)?;
         let mut by_name = HashMap::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
             if by_name.insert(entry.name.clone(), index).is_some() {
                 return Err(policy_error("duplicate 7z entry name"));
             }
         }
-        let mut archive_reader = ArchiveReader::from_archive(archive, reader, password);
+        let mut archive_reader = ArchiveReader::from_archive(archive, reader, password.clone());
         archive_reader.set_thread_count(1);
         Ok(Self {
             reader: archive_reader,
             entries,
             by_name,
+            encrypted_content,
+            password_present: !password.is_empty(),
         })
+    }
+
+    /// Returns whether decoded payloads require the archive's password.
+    ///
+    /// This is false for unencrypted archives and for content-only archives
+    /// whose names are visible; a header-encrypted archive cannot be opened
+    /// without a password at all, so the flag describes payload coders only.
+    pub const fn requires_password_for_content(&self) -> bool {
+        self.encrypted_content
     }
 
     /// Returns the validated entries in archive order.
@@ -350,6 +406,9 @@ impl<R: Read + Seek> SevenZArchive<R> {
             reader,
             entries,
             by_name,
+            encrypted_content,
+            password_present,
+            ..
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
@@ -364,7 +423,9 @@ impl<R: Read + Seek> SevenZArchive<R> {
                 return Ok(true);
             }
             let mut sink = io::sink();
-            match drain_entry(entry_reader, entry.size, &mut sink, cancel) {
+            match drain_entry(entry_reader, entry.size, &mut sink, cancel).map_err(|error| {
+                map_encrypted_decode_error(error, *encrypted_content, *password_present)
+            }) {
                 Ok(written) => {
                     files = files.saturating_add(1);
                     bytes = bytes.saturating_add(written);
@@ -379,7 +440,9 @@ impl<R: Read + Seek> SevenZArchive<R> {
         if let Some(error) = failure {
             return Err(error);
         }
-        result.map_err(map_sevenz_error)?;
+        result.map_err(map_sevenz_error).map_err(|error| {
+            map_encrypted_decode_error(error, *encrypted_content, *password_present)
+        })?;
         Ok(SevenZTestSummary { files, bytes })
     }
 
@@ -399,6 +462,9 @@ impl<R: Read + Seek> SevenZArchive<R> {
             reader,
             entries,
             by_name,
+            encrypted_content,
+            password_present,
+            ..
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
@@ -417,7 +483,10 @@ impl<R: Read + Seek> SevenZArchive<R> {
                     }
                     EntryKind::File => {
                         let mut pending = target.create_file(&entry.path, overwrite)?;
-                        let written = drain_entry(entry_reader, entry.size, &mut pending, cancel)?;
+                        let written = drain_entry(entry_reader, entry.size, &mut pending, cancel)
+                            .map_err(|error| {
+                            map_encrypted_decode_error(error, *encrypted_content, *password_present)
+                        })?;
                         apply_metadata(&pending, entry)?;
                         pending.commit()?;
                         files = files.saturating_add(1);
@@ -452,25 +521,34 @@ impl<R: Read + Seek> SevenZArchive<R> {
                 }
                 Ok(SevenZExtractSummary { files, bytes })
             }
-            Err(error) => Err(incomplete_extraction(map_sevenz_error(error), files)),
+            Err(error) => Err(incomplete_extraction(
+                map_encrypted_decode_error(
+                    map_sevenz_error(error),
+                    *encrypted_content,
+                    *password_present,
+                ),
+                files,
+            )),
         }
     }
 }
 
 /// Validates all header metadata and converts entries into safe paths.
-fn validate_archive(archive: &Archive, limits: &Limits) -> Result<Vec<SevenZEntry>, RnError> {
+fn validate_archive(
+    archive: &Archive,
+    limits: &Limits,
+) -> Result<(Vec<SevenZEntry>, bool), RnError> {
     let entries_count =
         u64::try_from(archive.files.len()).map_err(|_| limit_error("7z entry count overflows"))?;
     if entries_count > limits.max_entries {
         return Err(limit_error("7z entry count exceeds limit"));
     }
+    let mut encrypted_content = false;
     for block in &archive.blocks {
         for coder in &block.coders {
             let id = coder.encoder_method_id();
             if id == EncoderMethod::ID_AES256_SHA256 {
-                return Err(unsupported_feature(
-                    "encrypted 7z archives are not supported",
-                ));
+                encrypted_content = true;
             }
             if !ALLOWED_CODER_IDS.contains(&id) {
                 return Err(unsupported_method(format!(
@@ -513,7 +591,7 @@ fn validate_archive(archive: &Archive, limits: &Limits) -> Result<Vec<SevenZEntr
             unix_mode,
         });
     }
-    Ok(entries)
+    Ok((entries, encrypted_content))
 }
 
 /// Validates one 7z entry name, file type and Unix/Windows attributes.
@@ -592,14 +670,11 @@ fn validate_entry(
     ))
 }
 
-/// Creates a non-solid 7z archive at `output_path` through the shared output
-/// layer.
+/// Creates a 7z archive without encryption through the shared output layer.
 ///
-/// Level 0 uses COPY; levels 1..=9 use LZMA2 with the profile's fixed 16 MiB
-/// dictionary and non-solid per-file blocks. Header encryption is disabled.
-/// Each source file is reopened and checked against its collection snapshot
-/// before and after the payload is consumed. Encoder memory is estimated before
-/// opening the output; over-budget levels fail with `limit-exceeded`.
+/// This is the compatibility wrapper around
+/// [`create_sevenz_file_with_password`] with no password. Per-file blocks are
+/// the default; `--solid` and `--7z-filter` are opt-in through the options.
 pub fn create_sevenz_file(
     output_path: &Path,
     inputs: &[PathBuf],
@@ -608,9 +683,46 @@ pub fn create_sevenz_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZCreateSummary, RnError> {
+    create_sevenz_file_with_password(
+        output_path,
+        inputs,
+        overwrite,
+        options,
+        None,
+        cancel,
+        limits,
+    )
+}
+
+/// Creates a 7z archive, optionally with AES-256 content encryption.
+///
+/// `password` is a secret handled separately from the serializable options:
+/// it is never stored in [`SevenZCreateOptions`], which is safe to log or
+/// compare. A non-empty password adds an AES-256/SHA-256 coder as the first
+/// coder in the chain so payloads are compressed (and filtered) before being
+/// encrypted. Header encryption is opt-in through
+/// [`SevenZCreateOptions::encrypt_headers`] and requires the same password.
+///
+/// Each source file is reopened and checked against its collection snapshot
+/// before and after the payload is consumed. Encoder memory is estimated before
+/// opening the output; over-budget levels fail with `limit-exceeded`.
+pub fn create_sevenz_file_with_password(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &SevenZCreateOptions,
+    password: Option<&Password>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZCreateSummary, RnError> {
     if options.level > 9 {
         return Err(RnError::usage(
             "7z compression level must be between 0 and 9",
+        ));
+    }
+    if options.encrypt_headers && password.is_none_or(Password::is_empty) {
+        return Err(password_required(
+            "7z header encryption requires a non-empty password",
         ));
     }
     validate_output_path(output_path, inputs)?;
@@ -625,8 +737,14 @@ pub fn create_sevenz_file(
             ));
         }
     }
-    let content_methods =
+    let mut content_methods =
         sevenz_content_methods(options.codec, options.level, &options.filters, limits)?;
+    if let Some(password) = password.filter(|password| !password.is_empty()) {
+        // The backend's own encrypted writer uses [AES, compressor]; adding
+        // AES at the front keeps the destination-facing coder first. With
+        // filters the effective data flow is filter -> compressor -> AES.
+        content_methods.insert(0, AesEncoderOptions::new(password.clone()).into());
+    }
     let file_name = output_path
         .file_name()
         .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
@@ -644,7 +762,9 @@ pub fn create_sevenz_file(
     {
         let mut writer = ArchiveWriter::new(&mut pending)
             .map_err(|error| sevenz_write_error("failed to create 7z archive", error))?;
-        writer.set_encrypt_header(false);
+        writer.set_encrypt_header(
+            options.encrypt_headers && password.is_some_and(|password| !password.is_empty()),
+        );
         writer.set_content_methods(content_methods);
 
         // Solid mode uses one 7z folder for all payloads. The backend API takes
@@ -951,7 +1071,21 @@ pub fn list_sevenz_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<Vec<SevenZEntry>, RnError> {
-    let archive = SevenZArchive::open(open_archive_file(path)?, limits)?;
+    list_sevenz_file_with_password(path, &Password::empty(), cancel, limits)
+}
+
+/// Lists a 7z file using an explicit password.
+///
+/// This is the password-aware variant of [`list_sevenz_file`]. It is used
+/// when a header-encrypted archive needs a password to reveal entry names;
+/// content-only encryption still lists names without prompting the caller.
+pub fn list_sevenz_file_with_password(
+    path: &Path,
+    password: &Password,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<Vec<SevenZEntry>, RnError> {
+    let archive = SevenZArchive::open_with_password(open_archive_file(path)?, password, limits)?;
     cancel.check()?;
     Ok(archive.entries().to_vec())
 }
@@ -962,7 +1096,22 @@ pub fn test_sevenz_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZTestSummary, RnError> {
-    let mut archive = SevenZArchive::open(open_archive_file(path)?, limits)?;
+    test_sevenz_file_with_password(path, &Password::empty(), cancel, limits)
+}
+
+/// Tests a 7z file using an explicit password.
+///
+/// Content-only encrypted archives need the password here even though
+/// [`list_sevenz_file`] may succeed with metadata only; wrong passwords map
+/// to `bad-password`, and newly decoded bytes are never written to disk.
+pub fn test_sevenz_file_with_password(
+    path: &Path,
+    password: &Password,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZTestSummary, RnError> {
+    let mut archive =
+        SevenZArchive::open_with_password(open_archive_file(path)?, password, limits)?;
     archive.test(cancel)
 }
 
@@ -974,7 +1123,31 @@ pub fn extract_sevenz_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZExtractSummary, RnError> {
-    let mut archive = SevenZArchive::open(open_archive_file(archive_path)?, limits)?;
+    extract_sevenz_file_with_password(
+        archive_path,
+        &Password::empty(),
+        destination,
+        overwrite,
+        cancel,
+        limits,
+    )
+}
+
+/// Extracts a 7z file using an explicit password.
+///
+/// The destination transaction and overwrite rules are identical to
+/// [`extract_sevenz_file`]. A wrong password fails while decoding entries and
+/// therefore never publishes a successful-looking extraction.
+pub fn extract_sevenz_file_with_password(
+    archive_path: &Path,
+    password: &Password,
+    destination: &Path,
+    overwrite: bool,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZExtractSummary, RnError> {
+    let mut archive =
+        SevenZArchive::open_with_password(open_archive_file(archive_path)?, password, limits)?;
     let target = TargetDir::open(destination)?;
     archive.extract(&target, overwrite, cancel)
 }
@@ -1072,7 +1245,7 @@ fn map_sevenz_error(error: SevenZError) -> RnError {
         SevenZError::Other(message) => {
             let lower = message.to_ascii_lowercase();
             if lower.contains("password") || lower.contains("encrypted") || lower.contains("aes") {
-                unsupported_feature("encrypted 7z archives are not supported")
+                bad_password("7z password is missing or incorrect")
             } else if lower.contains("unsupported") || lower.contains("alternative method") {
                 unsupported_feature(format!("7z feature is not supported: {message}"))
             } else {
@@ -1089,14 +1262,15 @@ fn map_sevenz_error(error: SevenZError) -> RnError {
         }
         SevenZError::UnsupportedCompressionMethod(method) => {
             if method.to_ascii_lowercase().contains("aes") {
-                unsupported_feature("encrypted 7z archives are not supported")
+                bad_password("7z AES compression method could not be initialized")
             } else {
                 unsupported_method(format!("7z compression method is not supported: {method}"))
             }
         }
         SevenZError::MaxMemLimited { .. } => limit_error("7z memory limit exceeded"),
-        SevenZError::PasswordRequired | SevenZError::MaybeBadPassword(_) => {
-            unsupported_feature("encrypted 7z archives are not supported")
+        SevenZError::PasswordRequired => password_required("7z password is required"),
+        SevenZError::MaybeBadPassword(_) => {
+            bad_password("7z password is incorrect or the encrypted header is corrupt")
         }
         SevenZError::Unsupported(message) => {
             unsupported_feature(format!("7z feature is not supported: {message}"))
@@ -1124,14 +1298,17 @@ fn map_sevenz_io_error(error: io::Error, context: &str) -> RnError {
             }
             SevenZError::UnsupportedCompressionMethod(method) => {
                 if method.to_ascii_lowercase().contains("aes") {
-                    return unsupported_feature("encrypted 7z archives are not supported");
+                    return bad_password("7z AES compression method could not be initialized");
                 }
                 return unsupported_method(format!(
                     "7z compression method is not supported: {method}"
                 ));
             }
-            SevenZError::PasswordRequired | SevenZError::MaybeBadPassword(_) => {
-                return unsupported_feature("encrypted 7z archives are not supported");
+            SevenZError::PasswordRequired => {
+                return password_required("7z password is required");
+            }
+            SevenZError::MaybeBadPassword(_) => {
+                return bad_password("7z password is incorrect or the encrypted header is corrupt");
             }
             _ => {}
         }
@@ -1215,6 +1392,52 @@ fn policy_error(message: impl Into<String>) -> RnError {
 /// Constructs a `limit-exceeded` error.
 fn limit_error(message: impl Into<String>) -> RnError {
     RnError::new(ErrorCode::LimitExceeded, message)
+}
+
+/// Constructs a missing-password error for encrypted 7z input.
+fn password_required(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::PasswordRequired, message)
+}
+
+/// Constructs a wrong-password error (or an authenticated-header mismatch).
+fn bad_password(message: impl Into<String>) -> RnError {
+    RnError::new(ErrorCode::BadPassword, message)
+}
+
+/// Reclassifies decode failures from encrypted payloads.
+///
+/// AES-256 content encryption has no separate password-authentication tag:
+/// CBC decryption with a wrong password produces garbage that the LZMA2
+/// stage or CRC usually reports as corrupt data. When the folder contains AES
+/// and the payload was actually being decoded, that corruption is almost
+/// always the password; without a supplied password it is a missing-password
+/// error. Genuine corruption after a correct password is indistinguishable at
+/// this layer, so the message mentions both possibilities while still using
+/// the stable `bad-password` class requested for the CLI contract.
+fn map_encrypted_decode_error(
+    error: RnError,
+    encrypted_content: bool,
+    password_present: bool,
+) -> RnError {
+    if !encrypted_content {
+        return error;
+    }
+    match error.code() {
+        ErrorCode::CorruptData | ErrorCode::ChecksumMismatch => {
+            if password_present {
+                bad_password(format!(
+                    "7z password is incorrect (or encrypted content is corrupt): {}",
+                    error.message()
+                ))
+            } else {
+                password_required(format!(
+                    "7z password is required to decode encrypted content: {}",
+                    error.message()
+                ))
+            }
+        }
+        _ => error,
+    }
 }
 
 /// Constructs an environmental source-change error.
