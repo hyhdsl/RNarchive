@@ -22,6 +22,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] 
 getrandom = "0.4.4"
 hmac = "0.13.0"
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "encoder", "xz"] }
+lz4_flex = "0.14.2"
 pbkdf2 = "0.13.0"
 rnarchive-io = { path = "../rnarchive-io", version = "0.1.0" }
 rnarchive-kernels = { path = "../rnarchive-kernels", version = "0.1.0" }

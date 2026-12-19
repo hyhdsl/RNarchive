@@ -22,6 +22,8 @@ pub mod bzip2;
 mod cp437;
 /// Standalone single-file gzip support.
 pub mod gzip;
+/// Standalone single-file LZ4 Frame support.
+pub mod lz4;
 /// 7z whitelist container and codec handling.
 pub mod sevenz;
 /// Shared standalone single-file helpers.
@@ -53,6 +55,11 @@ pub use gzip::{
     create_gzip_file, create_gzip_file_with_control, extract_gzip_file,
     extract_gzip_file_with_options, gzip_contains_tar, info_gzip_file, list_gzip_file,
     test_gzip_file, test_gzip_file_with_options,
+};
+pub use lz4::{
+    Lz4CreateOptions, Lz4CreateSummary, Lz4Entry, Lz4ExtractSummary, Lz4Info, Lz4TestSummary,
+    create_lz4_file, create_lz4_file_with_control, extract_lz4_file, extract_lz4_file_with_options,
+    info_lz4_file, list_lz4_file, test_lz4_file, test_lz4_file_with_options,
 };
 pub use sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry,
