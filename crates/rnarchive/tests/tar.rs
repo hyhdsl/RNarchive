@@ -894,6 +894,15 @@ fn directory_mtime_is_restored_after_children() {
             .expect("child mtime"),
         UNIX_EPOCH + Duration::from_secs(1_700_000_000)
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(temp.path().join("dir"))
+            .expect("stat directory")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o711);
+    }
 }
 
 #[test]

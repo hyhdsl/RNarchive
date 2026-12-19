@@ -1342,6 +1342,31 @@ impl<R: Read + Seek> ZipArchive<R> {
                 ));
             }
         }
+        #[cfg(unix)]
+        for entry in entries.iter() {
+            if entry.kind != EntryKind::Directory
+                || !options.selection.matches(entry.path.as_path())
+            {
+                continue;
+            }
+            let Some(mode) = entry.unix_mode else {
+                continue;
+            };
+            let safe_mode = 0o700 | (mode & 0o111);
+            if let Err(error) = target.set_dir_permissions(&entry.path, safe_mode) {
+                let error: RnError = error.into();
+                if files == 0 {
+                    return Err(error);
+                }
+                return Err(RnError::new(
+                    error.code(),
+                    format!(
+                        "extraction incomplete after {files} committed files: {}",
+                        error.message()
+                    ),
+                ));
+            }
+        }
         options.emit_finished(processed);
         Ok(ExtractSummary { files, bytes })
     }

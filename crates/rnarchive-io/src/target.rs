@@ -153,6 +153,31 @@ impl TargetDir {
             .map_err(|error| io_error("failed to set destination directory time", error))
     }
 
+    /// Sets permissions on an existing destination directory.
+    ///
+    /// The caller supplies a safe mode (never an archive's raw mode). Every
+    /// component is opened without following symbolic links/reparse points and
+    /// the final directory handle receives the mode, intended for deferred
+    /// directory metadata after child entries are committed.
+    #[cfg(unix)]
+    pub fn set_dir_permissions(&self, path: &SafePath, mode: u32) -> Result<(), IoError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut current = self
+            .root
+            .try_clone()
+            .map_err(|error| io_error("failed to clone destination root handle", error))?;
+        for component in path.components() {
+            current = open_existing_child_dir(&current, component)?;
+        }
+        current
+            .set_permissions(
+                Path::new("."),
+                cap_std::fs::Permissions::from_std(std::fs::Permissions::from_mode(mode)),
+            )
+            .map_err(|error| io_error("failed to set destination directory permissions", error))
+    }
+
     /// Starts an exclusive temporary file for a regular-file destination.
     ///
     /// Missing parent directories are created safely. Unless `overwrite` is

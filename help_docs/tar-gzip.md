@@ -37,7 +37,7 @@ Input paths must be relative to the current directory and must not contain `..`.
 - Entry names are validated before each entry is written. Absolute paths, `..`, NUL, duplicate normalized paths, and names rejected by the host path policy (including Windows reserved names and backslashes on Windows) are rejected. A leading `./` is normalized; `./` root directory markers are ignored.
 - Regular files are streamed into the same exclusive temporary file/commit layer as ZIP. Declared sizes, actual produced bytes, entry counts, name/path lengths, total bytes, PAX metadata (1 MiB cap), and memory budgets are checked. A later failure leaves previously committed files in place and reports `extraction incomplete after N committed files`.
 - Hard links are created through the confined destination layer only after their target regular file exists; targets outside the root, missing/non-regular targets, cross-device hard-link failures, conflicts and unsupported filesystems fail the extraction strictly. There is no fallback that silently copies the file as an independent regular file. With `--overwrite`, an existing regular destination may be replaced by a temporary link + rename; directories/symlinks/special destinations and an existing link target that is not an archive regular file are rejected. Symbolic links use the same confined destination layer; an existing regular file is replaced only with `--overwrite`, and existing symlinks/directories are never followed or replaced.
-- Extracted files receive safe Unix permissions (owner read/write plus stored executable bits) and stored modification times (nanoseconds where the filesystem supports them). Directory modification times are restored after all entries; directory group/world permission bits are not restored yet.
+- Extracted files receive safe Unix permissions (owner read/write plus stored executable bits) and stored modification times (nanoseconds where the filesystem supports them). Directory modification times are restored after all entries; directory modes are restored as owner rwx plus stored executable bits, never group/world read/write bits.
 - `test` checks tar structure and stream readability only. Raw tar has no per-entry content checksum, so it cannot detect an arbitrary bit flip inside file data; tar.gz additionally relies on gzip's whole-stream CRC-32/ISIZE check. There is still no per-file checksum and CRC is not an authenticity mechanism.
 
 ## gzip / tar.gz
@@ -50,7 +50,7 @@ Input paths must be relative to the current directory and must not contain `..`.
 ## Not yet supported
 
 - encryption/signatures, multi-volume archives, special entries, sparse tar, xattrs/ACLs, and archive modification.
-- Directory group/world permission bits and whole-archive rollback are not restored or promised.
+- Directory group/world read/write permission bits and whole-archive rollback are not restored or promised.
 - tar `test` cannot detect arbitrary content corruption; compressed tar wrappers
   check whole-stream CRCs only. Use ZIP when per-entry CRC validation is needed.
 

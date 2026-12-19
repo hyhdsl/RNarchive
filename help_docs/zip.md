@@ -64,7 +64,7 @@ The archive format is detected from content, not from the filename. For `create`
 - `--password-file` follows the same contract as the 7z guide: UTF-8, exactly
   one trailing LF/CRLF removed, empty result rejected, and the password is
   never accepted in argv.
-- Extracted files receive safe permissions (owner read/write plus stored executable bits on Unix) and their stored modification time. Directory modification times are restored after all entries are extracted; directory group/world permission bits are not restored yet.
+- Extracted files receive safe permissions (owner read/write plus stored executable bits on Unix) and their stored modification time. Directory modification times are restored after all entries are extracted; directory modes are restored as owner rwx plus stored executable bits on Unix, never group/world read/write bits.
 - Integrity is not authenticity: CRC-32 detects accidental corruption and some malformed data, not deliberate tampering. WinZip AES adds an HMAC-SHA1-80 authentication code over ciphertext; ZipCrypto, signing and header/name encryption are not supported.
 
 ## Legacy filename encodings

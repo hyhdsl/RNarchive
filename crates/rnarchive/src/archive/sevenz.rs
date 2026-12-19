@@ -787,6 +787,21 @@ impl<R: Read + Seek> SevenZArchive<R> {
                         return Err(incomplete_extraction(error.into(), files));
                     }
                 }
+                #[cfg(unix)]
+                for entry in entries.iter() {
+                    if entry.kind != EntryKind::Directory
+                        || !options.selection.matches(entry.path.as_path())
+                    {
+                        continue;
+                    }
+                    let Some(mode) = entry.unix_mode else {
+                        continue;
+                    };
+                    let safe_mode = 0o700 | (mode & 0o111);
+                    if let Err(error) = target.set_dir_permissions(&entry.path, safe_mode) {
+                        return Err(incomplete_extraction(error.into(), files));
+                    }
+                }
                 options.emit_finished(processed);
                 Ok(SevenZExtractSummary { files, bytes })
             }

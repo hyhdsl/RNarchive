@@ -81,7 +81,7 @@ layouts are not supported and SFX content is rejected rather than unwrapped.
 | Regular-file mtime | retained, with format precision; `--reproducible` fixes timestamps for ZIP/7z/tar-family creation | restored where representable |
 | Regular-file executable bits | stored as the profile's safe mode | restored as owner read/write plus stored executable bits on Unix |
 | Directory mtime | retained where the format supports it | restored after all entries are extracted |
-| Directory/group/other permissions | not retained beyond the safe create mode | not restored; adapters use the safe permission policy |
+| Directory/group/other permissions | directory executable bits only; other group/other bits are not retained | directories restored as owner rwx plus stored executable bits on Unix; group/other read/write bits are not restored |
 | Ownership, ACLs, extended attributes, setuid/setgid/sticky | stripped | not restored |
 
 7z hard-link metadata is not exposed by the selected backend: archive entries
