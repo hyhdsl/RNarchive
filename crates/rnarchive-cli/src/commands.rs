@@ -18,26 +18,26 @@ use std::path::Path;
 use rnarchive::archive::is_volume_path;
 use rnarchive::archive::sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZFilter,
-    create_sevenz_file_with_password, create_sevenz_volumes_with_password,
+    create_sevenz_file_with_control, create_sevenz_volumes_with_control,
     extract_sevenz_file_with_extract_options, extract_sevenz_volumes_with_extract_options,
     info_sevenz_volumes_with_password, list_sevenz_volumes_with_password,
     test_sevenz_file_with_test_options, test_sevenz_volumes_with_test_options,
 };
 use rnarchive::archive::tar::{
-    TarCompression, TarCreateOptions, TarStreamFormat, create_tar_file,
+    TarCompression, TarCreateOptions, TarStreamFormat, create_tar_file_with_control,
     extract_tar_file_with_options, list_tar_file, test_tar_file_with_options,
 };
 use rnarchive::archive::zip::{
-    ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_password,
-    create_zip_volumes_with_password, extract_zip_file_with_extract_options,
+    ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_control,
+    create_zip_volumes_with_control, extract_zip_file_with_extract_options,
     extract_zip_volumes_with_extract_options, info_zip_volumes_with_options_and_password,
     list_zip_volumes_with_options_and_password, test_zip_file_with_test_options,
     test_zip_volumes_with_test_options,
 };
 use rnarchive::{
-    CancelToken, ConflictContext, ConflictDecision, ConflictPolicy, ConflictResolver, EntryKind,
-    ErrorCode, ExtractOptions, Limits, ProgressEvent, ProgressSink, RnError, Selection,
-    TestOptions,
+    CancelToken, ConflictContext, ConflictDecision, ConflictPolicy, ConflictResolver,
+    CreateControl, EntryKind, ErrorCode, ExtractOptions, Limits, ProgressEvent, ProgressSink,
+    RnError, Selection, TestOptions,
 };
 
 use crate::cli::{Command, ConflictArg, CreateArgs, ExtractArgs, Format, ReadArgs};
@@ -149,6 +149,14 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
         ));
     }
     let limits = Limits::default();
+    let mut progress = CliProgress::new("create");
+    let mut json_progress = JsonProgress::new("create");
+    let mut control = CreateControl::new();
+    if args.progress {
+        control.progress = Some(&mut progress);
+    } else if args.json_progress {
+        control.progress = Some(&mut json_progress);
+    }
     let report = match format {
         Format::Zip => {
             let password =
@@ -158,23 +166,25 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
             };
             let summary = if let Some(volume_size) = args.volume_size {
-                create_zip_volumes_with_password(
+                create_zip_volumes_with_control(
                     &args.output,
                     &args.inputs,
                     args.overwrite,
                     &options,
                     password.as_deref(),
                     volume_size,
+                    &mut control,
                     cancel,
                     &limits,
                 )?
             } else {
-                create_zip_file_with_password(
+                create_zip_file_with_control(
                     &args.output,
                     &args.inputs,
                     args.overwrite,
                     &options,
                     password.as_deref(),
+                    &mut control,
                     cancel,
                     &limits,
                 )?
@@ -196,11 +206,12 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::None,
             };
-            let summary = create_tar_file(
+            let summary = create_tar_file_with_control(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
                 &options,
+                &mut control,
                 cancel,
                 &limits,
             )?;
@@ -217,11 +228,12 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::Gzip(level),
             };
-            let summary = create_tar_file(
+            let summary = create_tar_file_with_control(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
                 &options,
+                &mut control,
                 cancel,
                 &limits,
             )?;
@@ -238,11 +250,12 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::Bzip2(level),
             };
-            let summary = create_tar_file(
+            let summary = create_tar_file_with_control(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
                 &options,
+                &mut control,
                 cancel,
                 &limits,
             )?;
@@ -260,11 +273,12 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
                 reproducible: args.reproducible,
                 compression: TarCompression::Xz(level),
             };
-            let summary = create_tar_file(
+            let summary = create_tar_file_with_control(
                 &args.output,
                 &args.inputs,
                 args.overwrite,
                 &options,
+                &mut control,
                 cancel,
                 &limits,
             )?;
@@ -301,23 +315,25 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             };
             let sevenz_password = password.as_deref().map(Password::from);
             let summary = if let Some(volume_size) = args.volume_size {
-                create_sevenz_volumes_with_password(
+                create_sevenz_volumes_with_control(
                     &args.output,
                     &args.inputs,
                     args.overwrite,
                     &options,
                     sevenz_password.as_ref(),
                     volume_size,
+                    &mut control,
                     cancel,
                     &limits,
                 )?
             } else {
-                create_sevenz_file_with_password(
+                create_sevenz_file_with_control(
                     &args.output,
                     &args.inputs,
                     args.overwrite,
                     &options,
                     sevenz_password.as_ref(),
+                    &mut control,
                     cancel,
                     &limits,
                 )?
@@ -444,6 +460,74 @@ impl ProgressSink for CliProgress {
     }
 }
 
+/// Newline-delimited JSON progress sink used by `--json-progress`.
+///
+/// Events are written to stderr so stdout remains the final JSON result (or a
+/// list array). The protocol is intentionally small: one object per line with
+/// an `event` field. It is separate from the final `--json` result and does
+/// not add a JSON error envelope to stdout.
+struct JsonProgress {
+    /// Operation label included in every event.
+    prefix: &'static str,
+}
+
+impl JsonProgress {
+    /// Creates a JSON progress sink for one operation label.
+    fn new(prefix: &'static str) -> Self {
+        Self { prefix }
+    }
+}
+
+impl ProgressSink for JsonProgress {
+    fn report(&mut self, event: &ProgressEvent) {
+        match event {
+            ProgressEvent::Started {
+                total_entries,
+                total_bytes,
+                ..
+            } => {
+                let entries = total_entries
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "null".to_owned());
+                let bytes = total_bytes
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "null".to_owned());
+                eprintln!(
+                    "{{\"event\":\"started\",\"operation\":\"{}\",\"total_entries\":{entries},\"total_bytes\":{bytes}}}",
+                    self.prefix
+                );
+            }
+            ProgressEvent::EntryStarted { index, path, kind } => {
+                eprintln!(
+                    "{{\"event\":\"entry_started\",\"operation\":\"{}\",\"index\":{index},\"kind\":\"{}\",\"path\":\"{}\"}}",
+                    self.prefix,
+                    entry_kind_label(*kind),
+                    json_escape(&path.to_string_lossy())
+                );
+            }
+            ProgressEvent::EntryFinished {
+                index,
+                path,
+                kind,
+                bytes,
+            } => {
+                eprintln!(
+                    "{{\"event\":\"entry_finished\",\"operation\":\"{}\",\"index\":{index},\"kind\":\"{}\",\"bytes\":{bytes},\"path\":\"{}\"}}",
+                    self.prefix,
+                    entry_kind_label(*kind),
+                    json_escape(&path.to_string_lossy())
+                );
+            }
+            ProgressEvent::Finished { entries } => {
+                eprintln!(
+                    "{{\"event\":\"finished\",\"operation\":\"{}\",\"entries\":{entries}}}",
+                    self.prefix
+                );
+            }
+        }
+    }
+}
+
 /// Returns the short human label used by progress output.
 fn entry_kind_label(kind: EntryKind) -> &'static str {
     match kind {
@@ -467,7 +551,7 @@ fn display_progress_path(path: &std::path::Path) -> String {
 }
 
 /// Escapes a string for inclusion in a JSON string literal.
-fn json_escape(value: &str) -> String {
+pub(crate) fn json_escape(value: &str) -> String {
     let mut result = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -515,6 +599,7 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let selection = Selection::from_patterns(&args.include, &args.exclude)?;
     let mut ask_resolver = AskConflictResolver;
     let mut progress = CliProgress::new("extract");
+    let mut json_progress = JsonProgress::new("extract");
     let mut extract_options = ExtractOptions::new();
     extract_options.selection = selection;
     extract_options.conflict = conflict;
@@ -523,6 +608,8 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
     }
     if args.progress {
         extract_options.progress = Some(&mut progress);
+    } else if args.json_progress {
+        extract_options.progress = Some(&mut json_progress);
     }
     let (files, bytes) = match format {
         ReadFormat::Zip => {
@@ -624,9 +711,9 @@ fn extract(args: ExtractArgs, cancel: &CancelToken) -> Result<(), RnError> {
 /// `display_name` before printing.
 fn list(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
-    if args.progress {
+    if args.progress || args.json_progress {
         return Err(RnError::usage(
-            "--progress is supported by extract, test and create, not list",
+            "--progress/--json-progress are supported by extract, test and create, not list",
         ));
     }
     let selection = Selection::from_patterns(&args.include, &args.exclude)?;
@@ -765,9 +852,9 @@ fn print_list_json(rows: &[ListRow]) {
 /// stable enough for tests but is not a JSON/machine-readable API.
 fn info(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     let limits = Limits::default();
-    if args.progress || !args.include.is_empty() || !args.exclude.is_empty() {
+    if args.progress || args.json_progress || !args.include.is_empty() || !args.exclude.is_empty() {
         return Err(RnError::usage(
-            "--include/--exclude/--progress are not valid for info",
+            "--include/--exclude/--progress/--json-progress are not valid for info",
         ));
     }
     let format = detect_read_format(&args.archive)?;
@@ -896,10 +983,13 @@ fn test(args: ReadArgs, cancel: &CancelToken) -> Result<(), RnError> {
     validate_volume_format(format, &args.archive)?;
     let selection = Selection::from_patterns(&args.include, &args.exclude)?;
     let mut progress = CliProgress::new("test");
+    let mut json_progress = JsonProgress::new("test");
     let mut test_options = TestOptions::new();
     test_options.selection = selection;
     if args.progress {
         test_options.progress = Some(&mut progress);
+    } else if args.json_progress {
+        test_options.progress = Some(&mut json_progress);
     }
     let (files, bytes, note) = match format {
         ReadFormat::Zip => {

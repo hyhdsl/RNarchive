@@ -131,6 +131,12 @@ pub struct CreateArgs {
     /// Emit one JSON result object on standard output instead of human text.
     #[arg(long)]
     pub json: bool,
+    /// Report creation progress to standard error.
+    #[arg(long)]
+    pub progress: bool,
+    /// Emit newline-delimited JSON progress events on standard error.
+    #[arg(long = "json-progress", conflicts_with = "progress")]
+    pub json_progress: bool,
     /// Files or directories to archive.
     ///
     /// At least one input is required. Paths are interpreted relative to the
@@ -178,6 +184,9 @@ pub struct ExtractArgs {
     /// Report extraction progress to standard error.
     #[arg(long)]
     pub progress: bool,
+    /// Emit newline-delimited JSON progress events on standard error.
+    #[arg(long = "json-progress", conflicts_with = "progress")]
+    pub json_progress: bool,
     /// Emit one JSON result object on standard output instead of human text.
     #[arg(long)]
     pub json: bool,
@@ -243,6 +252,9 @@ pub struct ReadArgs {
     /// Report test progress to standard error; valid for `test` only.
     #[arg(long)]
     pub progress: bool,
+    /// Emit newline-delimited JSON progress events on standard error.
+    #[arg(long = "json-progress", conflicts_with = "progress")]
+    pub json_progress: bool,
     /// Emit one JSON object/array on standard output instead of human text.
     #[arg(long)]
     pub json: bool,

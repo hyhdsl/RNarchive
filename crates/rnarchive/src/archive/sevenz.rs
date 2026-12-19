@@ -44,7 +44,7 @@ use crate::archive::source::{SourceEntry, collect_sources, validate_output_path}
 use crate::archive::tar::TarTime;
 use crate::archive::volumes::{MultiVolumeReader, open_volume_reader, split_pending_archive};
 use crate::operation::{
-    ExtractOptions, PasswordContext, PasswordProvider, PasswordPurpose, TestOptions,
+    CreateControl, ExtractOptions, PasswordContext, PasswordProvider, PasswordPurpose, TestOptions,
 };
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
@@ -845,12 +845,19 @@ fn write_sevenz_archive(
     options: &SevenZCreateOptions,
     password: Option<&Password>,
     content_methods: Vec<EncoderConfiguration>,
+    control: &mut CreateControl<'_>,
     cancel: &CancelToken,
 ) -> Result<SevenZCreateSummary, RnError> {
     output.truncate(0)?;
     output.seek(SeekFrom::Start(0))?;
     let mut entries = 0_u64;
     let mut file_bytes = 0_u64;
+    let total_entries = u64::try_from(sources.len()).ok();
+    let total_bytes = sources
+        .iter()
+        .filter(|source| source.kind == EntryKind::File)
+        .try_fold(0_u64, |total, source| total.checked_add(source.size));
+    control.emit_started(total_entries, total_bytes);
     {
         let mut writer = ArchiveWriter::new(&mut *output)
             .map_err(|error| sevenz_write_error("failed to create 7z archive", error))?;
@@ -869,8 +876,11 @@ fn write_sevenz_archive(
         if use_solid {
             let mut solid_entries = Vec::with_capacity(sources.len());
             let mut solid_readers = Vec::with_capacity(sources.len());
-            for source in sources {
+            for (index, source) in sources.iter().enumerate() {
                 cancel.check()?;
+                let index =
+                    u64::try_from(index).map_err(|_| limit_error("7z entry index overflows"))?;
+                control.emit_entry_started(index, Path::new(&source.stored_path), source.kind);
                 let archive_entry = source_to_archive_entry(source, options.reproducible);
                 match source.kind {
                     EntryKind::Directory => {
@@ -891,6 +901,16 @@ fn write_sevenz_archive(
                 entries = entries
                     .checked_add(1)
                     .ok_or_else(|| limit_error("7z entry count overflows"))?;
+                control.emit_entry_finished(
+                    index,
+                    Path::new(&source.stored_path),
+                    source.kind,
+                    if source.kind == EntryKind::File {
+                        source.size
+                    } else {
+                        0
+                    },
+                );
             }
             writer
                 .push_archive_entries(solid_entries, solid_readers)
@@ -902,8 +922,11 @@ fn write_sevenz_archive(
                     }
                 })?;
         } else {
-            for source in sources {
+            for (index, source) in sources.iter().enumerate() {
                 cancel.check()?;
+                let index =
+                    u64::try_from(index).map_err(|_| limit_error("7z entry index overflows"))?;
+                control.emit_entry_started(index, Path::new(&source.stored_path), source.kind);
                 let archive_entry = source_to_archive_entry(source, options.reproducible);
                 match source.kind {
                     EntryKind::Directory => {
@@ -932,12 +955,23 @@ fn write_sevenz_archive(
                 entries = entries
                     .checked_add(1)
                     .ok_or_else(|| limit_error("7z entry count overflows"))?;
+                control.emit_entry_finished(
+                    index,
+                    Path::new(&source.stored_path),
+                    source.kind,
+                    if source.kind == EntryKind::File {
+                        source.size
+                    } else {
+                        0
+                    },
+                );
             }
         }
         writer
             .finish()
             .map_err(|error| io_failure("failed to finish 7z archive", error))?;
     }
+    control.emit_finished(entries);
     Ok(SevenZCreateSummary {
         entries,
         file_bytes,
@@ -1001,6 +1035,31 @@ pub fn create_sevenz_file_with_password(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZCreateSummary, RnError> {
+    let mut control = CreateControl::new();
+    create_sevenz_file_with_control(
+        output_path,
+        inputs,
+        overwrite,
+        options,
+        password,
+        &mut control,
+        cancel,
+        limits,
+    )
+}
+
+/// Creates a 7z file with optional progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn create_sevenz_file_with_control(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &SevenZCreateOptions,
+    password: Option<&Password>,
+    control: &mut CreateControl<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZCreateSummary, RnError> {
     let content_methods = validate_sevenz_create(options, password, limits)?;
     validate_output_path(output_path, inputs)?;
     let sources = collect_sources(inputs, limits)?;
@@ -1020,6 +1079,7 @@ pub fn create_sevenz_file_with_password(
         options,
         password,
         content_methods,
+        control,
         cancel,
     )?;
     pending.commit()?;
@@ -1045,6 +1105,33 @@ pub fn create_sevenz_volumes_with_password(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<SevenZCreateSummary, RnError> {
+    let mut control = CreateControl::new();
+    create_sevenz_volumes_with_control(
+        output_path,
+        inputs,
+        overwrite,
+        options,
+        password,
+        volume_size,
+        &mut control,
+        cancel,
+        limits,
+    )
+}
+
+/// Creates a 7z volume set with optional progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn create_sevenz_volumes_with_control(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &SevenZCreateOptions,
+    password: Option<&Password>,
+    volume_size: u64,
+    control: &mut CreateControl<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<SevenZCreateSummary, RnError> {
     let content_methods = validate_sevenz_create(options, password, limits)?;
     validate_output_path(output_path, inputs)?;
     let sources = collect_sources(inputs, limits)?;
@@ -1063,6 +1150,7 @@ pub fn create_sevenz_volumes_with_password(
         options,
         password,
         content_methods,
+        control,
         cancel,
     )?;
     split_pending_archive(

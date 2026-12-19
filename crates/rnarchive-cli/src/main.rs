@@ -55,11 +55,18 @@ fn run(arguments: impl IntoIterator<Item = OsString>) -> u8 {
 /// the test-only argv runner with a fresh token so they do not install a
 /// process-global handler.
 fn run_with_cancel(arguments: impl IntoIterator<Item = OsString>, cancel: &CancelToken) -> u8 {
+    let arguments: Vec<OsString> = arguments.into_iter().collect();
+    // Runtime and usage failures are diagnostics on stderr. When the caller
+    // requested JSON, keep that channel machine-readable; stdout stays reserved
+    // for successful results and progress output.
+    let json_error = arguments
+        .iter()
+        .any(|argument| argument == std::ffi::OsStr::new("--json"));
     match Cli::try_parse_from(arguments) {
         Ok(parsed) => match commands::execute(parsed.command, cancel) {
             Ok(()) => 0,
             Err(error) => {
-                emit_error(&error);
+                emit_error(&error, json_error);
                 error.exit_code()
             }
         },
@@ -69,7 +76,7 @@ fn run_with_cancel(arguments: impl IntoIterator<Item = OsString>, cancel: &Cance
             // the trailing line break, then use the same error prefix as
             // runtime failures so the CLI has one diagnostic shape.
             let error = RnError::usage(message.trim_end().to_owned());
-            emit_error(&error);
+            emit_error(&error, json_error);
             error.exit_code()
         }
         Err(error) => {
@@ -85,8 +92,16 @@ fn run_with_cancel(arguments: impl IntoIterator<Item = OsString>, cancel: &Cance
 ///
 /// The exact prefix and bracketed code are parsed by tests and scripts; human
 /// message wording after the code is intentionally not stable.
-fn emit_error(error: &RnError) {
-    eprintln!("rnarchive: {error}");
+fn emit_error(error: &RnError, json: bool) {
+    if json {
+        eprintln!(
+            "{{\"error\":{{\"code\":\"{}\",\"message\":\"{}\"}}}}",
+            error.code().as_str(),
+            commands::json_escape(error.message())
+        );
+    } else {
+        eprintln!("rnarchive: {error}");
+    }
 }
 
 #[cfg(test)]

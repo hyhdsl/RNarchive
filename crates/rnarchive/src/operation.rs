@@ -476,6 +476,70 @@ impl Default for TestOptions<'_> {
     }
 }
 
+/// Options for archive creation progress.
+///
+/// Creation has no selection/conflict state; the only shared control is the
+/// progress sink. Format-specific options remain in `ZipCreateOptions`,
+/// `SevenZCreateOptions` and `TarCreateOptions`.
+pub struct CreateControl<'a> {
+    /// Optional progress sink receiving per-entry events.
+    pub progress: Option<&'a mut dyn ProgressSink>,
+}
+
+impl<'a> CreateControl<'a> {
+    /// Creates a control with no progress sink.
+    pub fn new() -> Self {
+        Self { progress: None }
+    }
+
+    /// Reports a started event to the configured sink.
+    pub fn emit_started(&mut self, total_entries: Option<u64>, total_bytes: Option<u64>) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::Started {
+                operation: Operation::Create,
+                total_entries,
+                total_bytes,
+            });
+        }
+    }
+
+    /// Reports that one entry started being written.
+    pub fn emit_entry_started(&mut self, index: u64, path: &Path, kind: EntryKind) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::EntryStarted {
+                index,
+                path: path.to_path_buf(),
+                kind,
+            });
+        }
+    }
+
+    /// Reports that one entry was written.
+    pub fn emit_entry_finished(&mut self, index: u64, path: &Path, kind: EntryKind, bytes: u64) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::EntryFinished {
+                index,
+                path: path.to_path_buf(),
+                kind,
+                bytes,
+            });
+        }
+    }
+
+    /// Reports successful completion.
+    pub fn emit_finished(&mut self, entries: u64) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::Finished { entries });
+        }
+    }
+}
+
+impl Default for CreateControl<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Default for ExtractOptions<'_> {
     fn default() -> Self {
         Self::new()

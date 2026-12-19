@@ -64,7 +64,7 @@ use lzma_rust2::{XzOptions, XzReader, XzWriter};
 use rnarchive_io::{PendingFile, SafePath, TargetDir};
 
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
-use crate::operation::{ExtractOptions, TestOptions};
+use crate::operation::{CreateControl, ExtractOptions, TestOptions};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 /// Tar records and payload padding are defined in 512-byte blocks.
@@ -2006,12 +2006,23 @@ fn write_tar_stream<W: Write>(
     writer: &mut W,
     sources: &[TarSourceEntry],
     options: &TarCreateOptions,
+    control: &mut CreateControl<'_>,
     cancel: &CancelToken,
 ) -> Result<TarCreateSummary, RnError> {
     let mut entries = 0_u64;
     let mut file_bytes = 0_u64;
+    let total_entries = u64::try_from(sources.len()).ok();
+    let total_bytes = sources
+        .iter()
+        .filter(|source| source.kind == EntryKind::File && source.hard_link_target.is_none())
+        .try_fold(0_u64, |total, source| total.checked_add(source.size));
+    control.emit_started(total_entries, total_bytes);
     for source in sources {
         cancel.check()?;
+        let index = entries;
+        let progress_path =
+            std::path::PathBuf::from(String::from_utf8_lossy(&source.stored_path).into_owned());
+        control.emit_entry_started(index, &progress_path, source.kind);
         // Archive names use `/` separators; directories get the conventional
         // trailing slash in the header (the collector stores no trailing slash).
         let mut name = source.stored_path.clone();
@@ -2131,6 +2142,7 @@ fn write_tar_stream<W: Write>(
                         .checked_add(source.size)
                         .ok_or_else(|| limit_error("tar file byte count overflows"))?;
                 }
+                control.emit_entry_finished(index, &progress_path, source.kind, payload_size);
                 continue;
             }
         };
@@ -2167,7 +2179,9 @@ fn write_tar_stream<W: Write>(
                 .checked_add(source.size)
                 .ok_or_else(|| limit_error("tar file byte count overflows"))?;
         }
+        control.emit_entry_finished(index, &progress_path, source.kind, payload_size);
     }
+    control.emit_finished(entries);
     // End-of-archive marker: exactly two zero blocks, then flush. Callers
     // that wrap in gzip finish the encoder afterward, producing its trailer.
     let trailer = [0_u8; BLOCK_SIZE * 2];
@@ -2337,6 +2351,29 @@ pub fn create_tar_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarCreateSummary, RnError> {
+    let mut control = CreateControl::new();
+    create_tar_file_with_control(
+        output_path,
+        inputs,
+        overwrite,
+        options,
+        &mut control,
+        cancel,
+        limits,
+    )
+}
+
+/// Creates a tar-family archive with optional progress reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn create_tar_file_with_control(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &TarCreateOptions,
+    control: &mut CreateControl<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarCreateSummary, RnError> {
     validate_tar_compression(options)?;
     validate_output_path(output_path, inputs)?;
     let sources = collect_tar_sources(inputs, limits)?;
@@ -2357,7 +2394,7 @@ pub fn create_tar_file(
     let target = TargetDir::open(parent)?;
     let mut pending = target.create_file(&safe_name, overwrite)?;
     let summary = match options.compression {
-        TarCompression::None => write_tar_stream(&mut pending, &sources, options, cancel)?,
+        TarCompression::None => write_tar_stream(&mut pending, &sources, options, control, cancel)?,
         TarCompression::Gzip(level) => {
             // Fixed gzip header fields for the profile: zero MTIME, OS=unknown.
             // `GzBuilder::write` emits no FNAME/FEXTRA/FCOMMENT/FHCRC; XFL is
@@ -2366,7 +2403,7 @@ pub fn create_tar_file(
                 .mtime(0)
                 .operating_system(255)
                 .write(&mut pending, Compression::new(u32::from(level)));
-            let summary = write_tar_stream(&mut encoder, &sources, options, cancel)?;
+            let summary = write_tar_stream(&mut encoder, &sources, options, control, cancel)?;
             encoder
                 .finish()
                 .map_err(|error| write_failure("failed to finish gzip stream", error))?;
@@ -2378,7 +2415,7 @@ pub fn create_tar_file(
             // timestamp/name to fix and no extra metadata to strip.
             let bzip_level = if level == 0 { 1 } else { u32::from(level) };
             let mut encoder = BzEncoder::new(&mut pending, Bzip2Compression::new(bzip_level));
-            let summary = write_tar_stream(&mut encoder, &sources, options, cancel)?;
+            let summary = write_tar_stream(&mut encoder, &sources, options, control, cancel)?;
             encoder
                 .finish()
                 .map_err(|error| write_failure("failed to finish bzip2 stream", error))?;
@@ -2391,7 +2428,7 @@ pub fn create_tar_file(
                 xz_options.ok_or_else(|| internal_error("xz options are missing"))?;
             let mut encoder = XzWriter::new(&mut pending, writer_options)
                 .map_err(|error| write_failure("failed to create xz stream", error))?;
-            let summary = write_tar_stream(&mut encoder, &sources, options, cancel)?;
+            let summary = write_tar_stream(&mut encoder, &sources, options, control, cancel)?;
             encoder
                 .finish()
                 .map_err(|error| write_failure("failed to finish xz stream", error))?;
