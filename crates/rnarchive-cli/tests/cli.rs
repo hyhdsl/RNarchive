@@ -9,8 +9,9 @@
 
 use std::fs;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rnarchive::Limits;
@@ -64,6 +65,25 @@ fn run_in(directory: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("run rnarchive")
+}
+
+/// Runs the binary with a working directory and piped standard input.
+fn run_in_with_input(directory: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rnarchive"))
+        .current_dir(directory)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rnarchive");
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())
+        .expect("write piped stdin");
+    child.wait_with_output().expect("wait for rnarchive")
 }
 
 /// Decodes process output for tolerant string assertions.
@@ -1811,4 +1831,220 @@ fn unix_tar_preserves_non_utf8_file_names() {
         fs::read(out.join("data").join(OsString::from_vec(raw_name))).unwrap(),
         b"raw bytes name"
     );
+}
+
+#[test]
+/// Extract selection, rename conflict, progress and JSON result work together.
+fn extract_selection_conflict_progress_and_json() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let out = temp.path().join("out");
+    fs::create_dir_all(work.join("dir")).expect("create input directory");
+    fs::create_dir_all(out.join("dir")).expect("create output directory");
+    fs::write(work.join("dir/a.txt"), b"new text").expect("write selected file");
+    fs::write(work.join("dir/b.bin"), b"not selected").expect("write unselected file");
+    fs::write(out.join("dir/a.txt"), b"old text").expect("write existing destination");
+
+    let created = run_in(&work, &["create", "-t", "tar", "-o", "../a.tar", "dir"]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let created_json = run_in(
+        &work,
+        &["create", "-t", "tar", "-o", "../json.tar", "--json", "dir"],
+    );
+    assert!(
+        created_json.status.success(),
+        "{}",
+        text(&created_json.stderr)
+    );
+    let created_json_text = text(&created_json.stdout);
+    assert!(created_json_text.contains("\"operation\":\"create\""));
+    assert!(created_json_text.contains("\"format\":\"tar\""));
+    let archive = temp.path().join("a.tar");
+    let archive_text = archive.to_string_lossy().into_owned();
+    let out_text = out.to_string_lossy().into_owned();
+
+    let listed = run(&["list", "--json", &archive_text]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    let listed_text = text(&listed.stdout);
+    assert!(listed_text.starts_with('['));
+    assert!(listed_text.contains("\"name\":\"dir/a.txt\""));
+    assert!(listed_text.contains("\"kind\":\"file\""));
+
+    let info = run(&["info", "--json", &archive_text]);
+    assert!(info.status.success(), "{}", text(&info.stderr));
+    assert!(text(&info.stdout).contains("\"format\":\"tar\""));
+
+    let tested = run(&["test", "--json", &archive_text]);
+    assert!(tested.status.success(), "{}", text(&tested.stderr));
+    assert!(text(&tested.stdout).contains("\"operation\":\"test\""));
+
+    let extracted = run_in(
+        &work,
+        &[
+            "extract",
+            "-C",
+            &out_text,
+            "--include",
+            "*.txt",
+            "--conflict",
+            "rename",
+            "--progress",
+            "--json",
+            &archive_text,
+        ],
+    );
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    let result = text(&extracted.stdout);
+    assert!(result.contains("\"operation\":\"extract\""));
+    assert!(result.contains("\"files\":1"));
+    assert!(result.contains("\"bytes\":8"));
+    let progress = text(&extracted.stderr);
+    assert!(progress.contains("extract: started"));
+    assert!(progress.contains("extract: finished"));
+    assert_eq!(fs::read(out.join("dir/a.txt")).unwrap(), b"old text");
+    assert_eq!(fs::read(out.join("dir/a (1).txt")).unwrap(), b"new text");
+    assert!(!out.join("dir/b.bin").exists());
+}
+
+#[test]
+/// Skip leaves a destination untouched; overwrite replaces only regular files;
+/// conflicting conflict flags are rejected as usage errors.
+fn extract_conflict_skip_overwrite_and_usage_error() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let out = temp.path().join("out");
+    fs::create_dir_all(&work).expect("create input directory");
+    fs::create_dir_all(&out).expect("create output directory");
+    fs::write(work.join("a.txt"), b"new").expect("write source");
+    fs::write(out.join("a.txt"), b"old").expect("write existing");
+    let created = run_in(&work, &["create", "-t", "tar", "-o", "../a.tar", "a.txt"]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let archive = temp.path().join("a.tar");
+    let archive_text = archive.to_string_lossy().into_owned();
+    let out_text = out.to_string_lossy().into_owned();
+
+    let conflict = run(&[
+        "extract",
+        "--overwrite",
+        "--conflict",
+        "skip",
+        "-C",
+        &out_text,
+        &archive_text,
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(text(&conflict.stderr).contains("[usage-error]"));
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"old");
+
+    let skipped = run(&[
+        "extract",
+        "--conflict",
+        "skip",
+        "-C",
+        &out_text,
+        &archive_text,
+    ]);
+    assert!(skipped.status.success(), "{}", text(&skipped.stderr));
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"old");
+
+    let overwritten = run(&[
+        "extract",
+        "--conflict",
+        "overwrite",
+        "-C",
+        &out_text,
+        &archive_text,
+    ]);
+    assert!(
+        overwritten.status.success(),
+        "{}",
+        text(&overwritten.stderr)
+    );
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"new");
+}
+
+#[test]
+/// Selection and conflict controls are format-neutral, including ZIP and 7z.
+fn extract_selection_and_rename_work_for_zip_and_sevenz() {
+    for format in ["zip", "7z"] {
+        let temp = TempDir::new();
+        let work = temp.path().join("work");
+        let out = temp.path().join("out");
+        fs::create_dir_all(work.join("dir")).expect("create input directory");
+        fs::create_dir_all(out.join("dir")).expect("create output directory");
+        fs::write(work.join("dir/a.txt"), b"archive text").expect("write selected file");
+        fs::write(work.join("dir/b.bin"), b"ignored").expect("write unselected file");
+        fs::write(out.join("dir/a.txt"), b"existing").expect("write existing destination");
+        let created = run_in(
+            &work,
+            &[
+                "create",
+                "-t",
+                format,
+                "-o",
+                &format!("../a.{format}"),
+                "dir",
+            ],
+        );
+        assert!(
+            created.status.success(),
+            "{format} create: {}",
+            text(&created.stderr)
+        );
+        let archive = temp.path().join(format!("a.{format}"));
+        let out_text = out.to_string_lossy().into_owned();
+        let extracted = run(&[
+            "extract",
+            "-C",
+            &out_text,
+            "--include",
+            "*.txt",
+            "--conflict",
+            "rename",
+            &archive.to_string_lossy(),
+        ]);
+        assert!(
+            extracted.status.success(),
+            "{format} extract: {}",
+            text(&extracted.stderr)
+        );
+        assert_eq!(fs::read(out.join("dir/a.txt")).unwrap(), b"existing");
+        assert_eq!(
+            fs::read(out.join("dir/a (1).txt")).unwrap(),
+            b"archive text"
+        );
+        assert!(!out.join("dir/b.bin").exists());
+    }
+}
+
+#[test]
+/// The ask conflict callback reads an answer from standard input.
+fn extract_conflict_ask_reads_stdin() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let out = temp.path().join("out");
+    fs::create_dir_all(&work).expect("create input directory");
+    fs::create_dir_all(&out).expect("create output directory");
+    fs::write(work.join("a.txt"), b"new").expect("write source");
+    fs::write(out.join("a.txt"), b"old").expect("write existing destination");
+    let created = run_in(&work, &["create", "-t", "tar", "-o", "../a.tar", "a.txt"]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let archive = temp.path().join("a.tar");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run_in_with_input(
+        &work,
+        &[
+            "extract",
+            "--conflict",
+            "ask",
+            "-C",
+            &out_text,
+            &archive.to_string_lossy(),
+        ],
+        "r\n",
+    );
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"old");
+    assert_eq!(fs::read(out.join("a (1).txt")).unwrap(), b"new");
+    assert!(text(&extracted.stderr).contains("destination exists"));
 }

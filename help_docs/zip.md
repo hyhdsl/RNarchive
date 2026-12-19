@@ -1,9 +1,8 @@
 # ZIP Usage and Limits
 
-> **Current status:** WinZip AES AE-2 creation (AES-256) and AE-1/AE-2
-> decryption (AES-128/192/256) are available. Split ZIP volumes (`.zip.001`
-> series) remain planned for the delayed v0.1.0 scope; see the
-> [roadmap](roadmap.md).
+> **Current status:** WinZip AES AE-2 creation (AES-256), AE-1/AE-2
+> decryption (AES-128/192/256) and raw ZIP volume sets (`.zip.001`/`.002`...)
+> are available; see the [roadmap](roadmap.md) for delayed v0.1.0 scope.
 
 RNarchive supports ZIP archives alongside 7z and the tar family. This is an early preview slice, not a complete archive manager.
 
@@ -114,7 +113,7 @@ windows-1252
 - Accepted methods: Store (0) and Deflate (8), including streamed Deflate written with data descriptors; AES method 99 with 0x9901 metadata wrapping those methods.
 - Accepted features: ZIP64, UTF-8 names, legacy CP437 names without the UTF-8 flag (or an explicit whitelisted legacy encoding), regular files, directories, arbitrary comments, WinZip AES AE-1/AE-2 payload encryption (AES-128/192/256 read; AES-256 AE-2 create).
 - Rejected with an explicit error: ZipCrypto/non-AES encryption, PKWARE strong-encryption flags/extra fields, multi-disk archives, SFX/prefixed archives (non-zero ZIP start offset), Deflate64 and all other methods, unknown security/patching flags, local/central-header conflicts, overlapping or out-of-range data, link/special entries, and duplicate or unsafe entry paths.
-- Not supported in this slice: splitting archives, modifying existing archives in place, streaming an archive from standard input or to standard output, and formats other than ZIP.
+- Not supported in this slice: modifying existing archives in place, streaming an archive from standard input or to standard output, and formats other than ZIP.
 
 ## Resource behavior
 

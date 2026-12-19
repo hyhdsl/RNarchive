@@ -37,7 +37,8 @@ pub use sevenz::{
     Password, SevenZArchive, SevenZCodec, SevenZCreateOptions, SevenZCreateSummary, SevenZEntry,
     SevenZExtractSummary, SevenZFilter, SevenZInfo, SevenZTestSummary, create_sevenz_file,
     create_sevenz_file_with_password, create_sevenz_volumes_with_password, extract_sevenz_file,
-    extract_sevenz_file_with_password, extract_sevenz_volumes_with_password,
+    extract_sevenz_file_with_extract_options, extract_sevenz_file_with_password,
+    extract_sevenz_volumes_with_extract_options, extract_sevenz_volumes_with_password,
     info_sevenz_volumes_with_password, list_sevenz_file, list_sevenz_file_with_password,
     list_sevenz_volumes_with_password, test_sevenz_file, test_sevenz_file_with_password,
     test_sevenz_volumes_with_password,
@@ -47,14 +48,17 @@ pub use source::{
 };
 pub use tar::{
     TarCompression, TarCreateOptions, TarCreateSummary, TarEntry, TarExtractSummary,
-    TarStreamFormat, TarTestSummary, TarTime, create_tar_file, extract_tar_file, list_tar_file,
-    test_tar_file,
+    TarStreamFormat, TarTestSummary, TarTime, create_tar_file, extract_tar, extract_tar_bz2,
+    extract_tar_bz2_with_options, extract_tar_file, extract_tar_file_with_options, extract_tar_gz,
+    extract_tar_gz_with_options, extract_tar_with_options, extract_tar_xz,
+    extract_tar_xz_with_options, list_tar_file, test_tar_file,
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipEntry, ZipInfo,
     ZipNameEncoding, ZipReadOptions, ZipTime, create_zip, create_zip_file,
     create_zip_file_with_password, create_zip_volumes_with_password, create_zip_with_password,
-    extract_zip_file, extract_zip_file_with_options, extract_zip_file_with_options_and_password,
+    extract_zip_file, extract_zip_file_with_extract_options, extract_zip_file_with_options,
+    extract_zip_file_with_options_and_password, extract_zip_volumes_with_extract_options,
     extract_zip_volumes_with_options_and_password, info_zip_volumes_with_options_and_password,
     list_zip_volumes_with_options_and_password, test_zip_volumes_with_options_and_password,
 };

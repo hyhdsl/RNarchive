@@ -34,6 +34,7 @@ pub mod capability;
 pub mod entry;
 pub mod error;
 pub mod limit;
+pub mod operation;
 pub mod progress;
 
 pub use cancel::CancelToken;
@@ -41,6 +42,10 @@ pub use capability::{Capability, CapabilitySet};
 pub use entry::{Entry, EntryKind};
 pub use error::{ErrorCode, RnError};
 pub use limit::Limits;
+pub use operation::{
+    ConflictContext, ConflictDecision, ConflictPolicy, ConflictResolver, ExtractOptions,
+    ResolvedDestination, Selection,
+};
 pub use progress::{NoProgress, Operation, ProgressEvent, ProgressSink};
 
 /// Package version of the core library, as compiled from `Cargo.toml`.

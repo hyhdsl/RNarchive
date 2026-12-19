@@ -49,7 +49,7 @@
 //! presets and CRC64); output is always an uncommitted `PendingFile` owned by
 //! the caller.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -64,6 +64,7 @@ use lzma_rust2::{XzOptions, XzReader, XzWriter};
 use rnarchive_io::{PendingFile, SafePath, TargetDir};
 
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
+use crate::operation::ExtractOptions;
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 /// Tar records and payload padding are defined in 512-byte blocks.
@@ -2465,22 +2466,42 @@ pub fn extract_tar_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
+    let mut options = ExtractOptions::from_overwrite(overwrite);
+    extract_tar_file_with_options(
+        archive_path,
+        destination,
+        format,
+        &mut options,
+        cancel,
+        limits,
+    )
+}
+
+/// Extracts a tar-family file with explicit entry/conflict/progress controls.
+pub fn extract_tar_file_with_options(
+    archive_path: &Path,
+    destination: &Path,
+    format: TarStreamFormat,
+    options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarExtractSummary, RnError> {
     let file = open_archive_file(archive_path)?;
     let target = TargetDir::open(destination)?;
     match format {
         TarStreamFormat::Tar => {
-            extract_from_source(PlainSource::new(file), &target, overwrite, cancel, limits)
+            extract_from_source(PlainSource::new(file), &target, options, cancel, limits)
         }
         TarStreamFormat::Gzip => {
-            extract_from_source(GzipSource::new(file), &target, overwrite, cancel, limits)
+            extract_from_source(GzipSource::new(file), &target, options, cancel, limits)
         }
         TarStreamFormat::Bzip2 => {
-            extract_from_source(Bzip2Source::new(file), &target, overwrite, cancel, limits)
+            extract_from_source(Bzip2Source::new(file), &target, options, cancel, limits)
         }
         TarStreamFormat::Xz => extract_from_source(
             XzSource::new(file, limits),
             &target,
-            overwrite,
+            options,
             cancel,
             limits,
         ),
@@ -2572,7 +2593,19 @@ pub fn extract_tar<R: Read>(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
-    extract_from_source(PlainSource::new(reader), target, overwrite, cancel, limits)
+    let mut options = ExtractOptions::from_overwrite(overwrite);
+    extract_tar_with_options(reader, target, &mut options, cancel, limits)
+}
+
+/// Extracts a raw tar stream with explicit entry/conflict/progress controls.
+pub fn extract_tar_with_options<R: Read>(
+    reader: R,
+    target: &TargetDir,
+    options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarExtractSummary, RnError> {
+    extract_from_source(PlainSource::new(reader), target, options, cancel, limits)
 }
 
 /// Extracts a tar.gz stream into an existing confined directory.
@@ -2586,7 +2619,19 @@ pub fn extract_tar_gz<R: Read>(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
-    extract_from_source(GzipSource::new(reader), target, overwrite, cancel, limits)
+    let mut options = ExtractOptions::from_overwrite(overwrite);
+    extract_tar_gz_with_options(reader, target, &mut options, cancel, limits)
+}
+
+/// Extracts a tar.gz stream with explicit entry/conflict/progress controls.
+pub fn extract_tar_gz_with_options<R: Read>(
+    reader: R,
+    target: &TargetDir,
+    options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarExtractSummary, RnError> {
+    extract_from_source(GzipSource::new(reader), target, options, cancel, limits)
 }
 
 /// Extracts a tar.bz2 stream into an existing confined directory.
@@ -2601,7 +2646,19 @@ pub fn extract_tar_bz2<R: Read>(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
-    extract_from_source(Bzip2Source::new(reader), target, overwrite, cancel, limits)
+    let mut options = ExtractOptions::from_overwrite(overwrite);
+    extract_tar_bz2_with_options(reader, target, &mut options, cancel, limits)
+}
+
+/// Extracts a tar.bz2 stream with explicit entry/conflict/progress controls.
+pub fn extract_tar_bz2_with_options<R: Read>(
+    reader: R,
+    target: &TargetDir,
+    options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarExtractSummary, RnError> {
+    extract_from_source(Bzip2Source::new(reader), target, options, cancel, limits)
 }
 
 /// Extracts a tar.xz stream into an existing confined directory.
@@ -2616,10 +2673,22 @@ pub fn extract_tar_xz<R: Read>(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
+    let mut options = ExtractOptions::from_overwrite(overwrite);
+    extract_tar_xz_with_options(reader, target, &mut options, cancel, limits)
+}
+
+/// Extracts a tar.xz stream with explicit entry/conflict/progress controls.
+pub fn extract_tar_xz_with_options<R: Read>(
+    reader: R,
+    target: &TargetDir,
+    options: &mut ExtractOptions<'_>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<TarExtractSummary, RnError> {
     extract_from_source(
         XzSource::new(reader, limits),
         target,
-        overwrite,
+        options,
         cancel,
         limits,
     )
@@ -2732,16 +2801,21 @@ fn validate_hard_link_targets(entries: &[TarEntry]) -> Result<(), RnError> {
 fn extract_from_source<S: ByteSource>(
     source: S,
     target: &TargetDir,
-    overwrite: bool,
+    options: &mut ExtractOptions<'_>,
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<TarExtractSummary, RnError> {
     let mut reader = TarReader::new(source, limits);
     let mut files = 0_u64;
     let mut bytes = 0_u64;
+    let mut processed = 0_u64;
     let mut directory_times: Vec<(SafePath, TarTime)> = Vec::new();
-    let mut regular_paths: HashSet<SafePath> = HashSet::new();
+    // Maps the archive path to the actual path chosen by conflict handling.
+    // Hard links resolve through this map so a renamed regular target and
+    // chains of hard links still point at the materialized file.
+    let mut materialized: HashMap<SafePath, SafePath> = HashMap::new();
     let mut pending_links: Vec<(SafePath, SafePath)> = Vec::new();
+    options.emit_started(None, None);
     loop {
         cancel.check()?;
         // Errors while reading the next header after files were committed carry
@@ -2752,16 +2826,25 @@ fn extract_from_source<S: ByteSource>(
             Ok(None) => break,
             Err(error) => return Err(incomplete_extraction(error, files)),
         };
+        if !options.selection.matches(entry.path.as_path()) {
+            // Streaming tar must still consume unselected payload/padding so
+            // the next header stays aligned; no destination is touched.
+            reader.skip_data()?;
+            continue;
+        }
         let result = (|| -> Result<(), RnError> {
+            let index = processed;
             match entry.kind {
                 EntryKind::Directory => {
                     // Consume any (normally zero) declared payload/padding before
                     // creating the directory. Existing directories are accepted.
                     reader.skip_data()?;
+                    options.emit_entry_started(index, entry.path.as_path(), entry.kind);
                     target.create_dir_all(&entry.path)?;
                     if let Some(modified) = entry.modified {
                         directory_times.push((entry.path.clone(), modified));
                     }
+                    options.emit_entry_finished(index, entry.path.as_path(), entry.kind, 0);
                 }
                 EntryKind::File => {
                     if let Some(link_target) = entry.link_target.clone() {
@@ -2772,9 +2855,21 @@ fn extract_from_source<S: ByteSource>(
                         pending_links.push((entry.path.clone(), link_target));
                         return Ok(());
                     }
-                    // Exclusive temp file; default no-overwrite policy is enforced
-                    // by the target and at commit. Dropped uncommitted on error.
-                    let mut pending = target.create_file(&entry.path, overwrite)?;
+                    options.emit_entry_started(index, entry.path.as_path(), entry.kind);
+                    let Some(destination) =
+                        options.resolve_file_destination(target, &entry.path, entry.kind)?
+                    else {
+                        // Skipped conflict still must consume the stream, but
+                        // no pending file or destination write is created.
+                        reader.skip_data()?;
+                        options.emit_entry_finished(index, entry.path.as_path(), entry.kind, 0);
+                        return Ok(());
+                    };
+                    // Exclusive temp file; the target and commit re-check the
+                    // resolved overwrite flag atomically. Dropped uncommitted
+                    // on error.
+                    let mut pending =
+                        target.create_file(&destination.path, destination.overwrite)?;
                     let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
                     let mut written = 0_u64;
                     loop {
@@ -2807,11 +2902,12 @@ fn extract_from_source<S: ByteSource>(
                     }
                     apply_tar_metadata(&pending, &entry)?;
                     pending.commit()?;
-                    regular_paths.insert(entry.path.clone());
+                    materialized.insert(entry.path.clone(), destination.path);
                     files += 1;
                     bytes = bytes
                         .checked_add(written)
                         .ok_or_else(|| limit_error("extracted byte count overflows"))?;
+                    options.emit_entry_finished(index, entry.path.as_path(), entry.kind, written);
                 }
             }
             Ok(())
@@ -2819,6 +2915,9 @@ fn extract_from_source<S: ByteSource>(
         if let Err(error) = result {
             return Err(incomplete_extraction(error, files));
         }
+        processed = processed
+            .checked_add(1)
+            .ok_or_else(|| limit_error("tar processed entry count overflows"))?;
     }
     // Resolve hard links after all regular files exist. Iterating once per
     // dependency depth accepts forward references and chains; missing targets,
@@ -2827,16 +2926,36 @@ fn extract_from_source<S: ByteSource>(
         let mut deferred = Vec::new();
         let mut progress = false;
         for (link_path, link_target) in std::mem::take(&mut pending_links) {
-            if !regular_paths.contains(&link_target) {
+            let Some(actual_target) = materialized.get(&link_target).cloned() else {
                 deferred.push((link_path, link_target));
                 continue;
-            }
-            if let Err(error) = target.hard_link(&link_target, &link_path, overwrite) {
+            };
+            let Some(destination) =
+                options.resolve_file_destination(target, &link_path, EntryKind::File)?
+            else {
+                let index = processed;
+                options.emit_entry_started(index, link_path.as_path(), EntryKind::File);
+                options.emit_entry_finished(index, link_path.as_path(), EntryKind::File, 0);
+                processed = processed.checked_add(1).ok_or_else(|| {
+                    incomplete_extraction(limit_error("tar processed entry count overflows"), files)
+                })?;
+                progress = true;
+                continue;
+            };
+            if let Err(error) =
+                target.hard_link(&actual_target, &destination.path, destination.overwrite)
+            {
                 return Err(incomplete_extraction(error.into(), files));
             }
-            regular_paths.insert(link_path);
+            materialized.insert(link_path.clone(), destination.path);
             files = files.checked_add(1).ok_or_else(|| {
                 incomplete_extraction(limit_error("tar file count overflows"), files)
+            })?;
+            let index = processed;
+            options.emit_entry_started(index, link_path.as_path(), EntryKind::File);
+            options.emit_entry_finished(index, link_path.as_path(), EntryKind::File, 0);
+            processed = processed.checked_add(1).ok_or_else(|| {
+                incomplete_extraction(limit_error("tar processed entry count overflows"), files)
             })?;
             progress = true;
         }
@@ -2859,6 +2978,7 @@ fn extract_from_source<S: ByteSource>(
             return Err(incomplete_extraction(error.into(), files));
         }
     }
+    options.emit_finished(processed);
     Ok(TarExtractSummary { files, bytes })
 }
 

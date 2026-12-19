@@ -43,6 +43,27 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// avoids an unbounded loop under directory tampering.
 const MAX_TEMP_ATTEMPTS: u32 = 64;
 
+/// Classification of a destination path without following its final leaf.
+///
+/// Extraction conflict handling needs to distinguish a missing path from an
+/// existing regular file while preserving the same no-follow boundary as
+/// [`TargetDir::create_file`]. Symlinks/reparse points and special files are
+/// reported separately and must never be treated as ordinary files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationStatus {
+    /// No entry exists at the path (and its parent directories are absent or
+    /// are real directories).
+    Missing,
+    /// A regular file exists at the path.
+    File,
+    /// A real directory exists at the path.
+    Directory,
+    /// A symbolic link or reparse point exists at the path; it is not followed.
+    Symlink,
+    /// A non-regular special entry exists at the path.
+    Other,
+}
+
 /// A handle to an existing, user-selected destination directory.
 ///
 /// All entry paths are resolved relative to this handle through the
@@ -226,6 +247,60 @@ impl TargetDir {
             IoErrorKind::Io,
             "failed to allocate a unique scratch file name",
         ))
+    }
+
+    /// Classifies a confined destination path without following its final leaf.
+    ///
+    /// Existing parent components are traversed through capability handles;
+    /// a missing parent means the destination is `Missing`. A symlink/reparse
+    /// point or non-directory in a parent component is rejected exactly as it
+    /// would be during extraction. The returned status is advisory: a
+    /// subsequent `create_file`/hard-link operation still enforces the final
+    /// policy atomically at publication time.
+    pub fn destination_status(&self, path: &SafePath) -> Result<DestinationStatus, IoError> {
+        let components = path.raw_components();
+        let (file_name, parent_components) = components
+            .split_last()
+            .ok_or_else(|| policy_error("a destination path must contain a file name"))?;
+        let mut parent = self
+            .root
+            .try_clone()
+            .map_err(|error| io_error("failed to clone destination root handle", error))?;
+        for component in parent_components {
+            match parent.symlink_metadata(component) {
+                Ok(metadata) => {
+                    let file_type = metadata.file_type();
+                    if file_type.is_symlink() || !file_type.is_dir() {
+                        return Err(policy_error(
+                            "a destination path component exists but is not a directory",
+                        ));
+                    }
+                    parent = open_existing_child_dir(&parent, component)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(DestinationStatus::Missing);
+                }
+                Err(error) => {
+                    return Err(io_error("failed to inspect destination path", error));
+                }
+            }
+        }
+        match parent.symlink_metadata(file_name) {
+            Ok(metadata) => {
+                let file_type = metadata.file_type();
+                if file_type.is_symlink() {
+                    Ok(DestinationStatus::Symlink)
+                } else if file_type.is_file() {
+                    Ok(DestinationStatus::File)
+                } else if file_type.is_dir() {
+                    Ok(DestinationStatus::Directory)
+                } else {
+                    Ok(DestinationStatus::Other)
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DestinationStatus::Missing),
+            Err(error) => Err(io_error("failed to inspect destination file", error)),
+        }
     }
 
     /// Creates one host hard link inside the destination root.
