@@ -12,11 +12,14 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use lzma_rust2::filter::bcj::{BcjReader, BcjWriter};
 use lzma_rust2::filter::delta::{DeltaReader, DeltaWriter};
 use lzma_rust2::{
-    FilterConfig, FilterType, Lzma2Options, Lzma2Reader, Lzma2Writer, Lzma2WriterMt, LzmaOptions,
+    FilterConfig, FilterType, Lzma2Options, Lzma2Reader, Lzma2ReaderMt, Lzma2Writer, Lzma2WriterMt,
+    LzmaOptions, lzma2_get_memory_usage,
 };
 use rnarchive_kernels::{Crc32, Crc64, crc32};
 use sha2::{Digest, Sha256};
@@ -774,20 +777,82 @@ fn encode_lzma2_dict_size(dict_size: u32) -> Result<u8, RnError> {
     ))
 }
 
+/// Buffered reader shared by the container parser and an optional
+/// multi-threaded LZMA2 decoder. The compressed-byte count lets the container
+/// recover block boundaries without unwrapping the decoder chain.
+struct SharedReader<R> {
+    inner: Arc<Mutex<BufReader<R>>>,
+    count: Arc<AtomicU64>,
+}
+
+impl<R> Clone for SharedReader<R> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            count: Arc::clone(&self.count),
+        }
+    }
+}
+
+impl<R: Read> SharedReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BufReader::new(inner))),
+            count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn read_count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn peek_byte(&self) -> io::Result<Option<u8>> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("XZ shared reader lock is poisoned"))?;
+        let buffer = inner.fill_buf()?;
+        Ok(buffer.first().copied())
+    }
+
+    fn consume_byte(&self) -> io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("XZ shared reader lock is poisoned"))?;
+        inner.consume(1);
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for SharedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("XZ shared reader lock is poisoned"))?;
+        let count = inner.read(buffer)?;
+        self.count.fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
 /// Streaming XZ reader using project checks and lzma-rust2 public decoders.
 pub struct XzReader<R: Read> {
-    inner: Option<BufReader<R>>,
-    block: Option<FilterReader<BufReader<R>>>,
+    inner: SharedReader<R>,
+    block: Option<FilterReader<R>>,
     state: ReaderState,
     check: XzCheck,
     checksum: Checksum,
     index_records: Vec<(u64, u64)>,
     block_header_size: u64,
     block_uncompressed: u64,
+    block_read_start: u64,
     expected_compressed: Option<u64>,
     expected_uncompressed: Option<u64>,
     allow_multiple_streams: bool,
     mem_limit_kb: u32,
+    threads: u32,
     cancel: CancelToken,
     finished: bool,
 }
@@ -813,7 +878,7 @@ impl<R: Read> XzReader<R> {
             .unwrap_or(u32::MAX - 1)
             .min(u32::MAX - 1);
         Self {
-            inner: Some(BufReader::new(inner)),
+            inner: SharedReader::new(inner),
             block: None,
             state: ReaderState::StreamHeader,
             check: XzCheck::Crc64,
@@ -821,13 +886,21 @@ impl<R: Read> XzReader<R> {
             index_records: Vec::new(),
             block_header_size: 0,
             block_uncompressed: 0,
+            block_read_start: 0,
             expected_compressed: None,
             expected_uncompressed: None,
             allow_multiple_streams,
             mem_limit_kb,
+            threads: 1,
             cancel: cancel.clone(),
             finished: false,
         }
+    }
+
+    /// Sets the LZMA2 decoder worker count (clamped to 1..=256).
+    pub fn with_threads(mut self, threads: u32) -> Self {
+        self.threads = threads.clamp(1, 256);
+        self
     }
 
     /// Reads decoded bytes and maps XZ errors to stable crate error codes.
@@ -924,11 +997,13 @@ impl<R: Read> XzReader<R> {
             return Err(corrupt_io("XZ block header CRC32 mismatch"));
         }
         let (filters, compressed, uncompressed) = parse_block_header(&header[1..crc_offset])?;
-        let inner = self
-            .inner
-            .take()
-            .ok_or_else(|| io::Error::other("XZ inner reader is missing"))?;
-        let chain = FilterReader::create(CountingRead::new(inner), &filters, self.mem_limit_kb)?;
+        self.block_read_start = self.inner.read_count();
+        let chain = FilterReader::create(
+            self.inner.clone(),
+            &filters,
+            self.mem_limit_kb,
+            self.threads,
+        )?;
         self.block = Some(chain);
         self.block_header_size = header_size as u64;
         self.block_uncompressed = 0;
@@ -943,9 +1018,14 @@ impl<R: Read> XzReader<R> {
             .block
             .take()
             .ok_or_else(|| io::Error::other("XZ block is missing"))?;
-        let counting = chain.into_counting();
-        let compressed = counting.count;
-        let mut inner = counting.inner;
+        drop(chain);
+        let compressed = self
+            .inner
+            .read_count()
+            .checked_sub(self.block_read_start)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "XZ block count underflow")
+            })?;
         let check_size = self.check.size() as u64;
         let content_size = self
             .block_header_size
@@ -954,7 +1034,7 @@ impl<R: Read> XzReader<R> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "XZ block size overflows"))?;
         let padding = (4 - (content_size % 4)) % 4;
         let mut padding_bytes = [0_u8; 3];
-        inner
+        self.inner
             .read_exact(&mut padding_bytes[..padding as usize])
             .map_err(|error| truncated_io("XZ block padding", error))?;
         if padding_bytes[..padding as usize]
@@ -964,7 +1044,7 @@ impl<R: Read> XzReader<R> {
             return Err(corrupt_io("XZ block padding is not zero"));
         }
         let mut check_bytes = [0_u8; 32];
-        inner
+        self.inner
             .read_exact(&mut check_bytes[..check_size as usize])
             .map_err(|error| truncated_io("XZ block check", error))?;
         let actual = self.checksum.finalize();
@@ -987,7 +1067,6 @@ impl<R: Read> XzReader<R> {
         }
         self.index_records
             .push((content_size, self.block_uncompressed));
-        self.inner = Some(inner);
         self.block_uncompressed = 0;
         Ok(())
     }
@@ -1048,29 +1127,15 @@ impl<R: Read> XzReader<R> {
     fn finish_after_stream(&mut self) -> io::Result<bool> {
         let mut zeros = 0_u64;
         loop {
-            let inner = self
-                .inner
-                .as_mut()
-                .ok_or_else(|| io::Error::other("XZ inner reader is missing"))?;
-            let (empty, zero_count) = {
-                let buffer = inner.fill_buf()?;
-                if buffer.is_empty() {
-                    (true, 0)
-                } else if buffer[0] == 0 {
-                    (false, buffer.iter().take_while(|&&byte| byte == 0).count())
-                } else {
-                    (false, 0)
-                }
-            };
-            if empty {
+            let Some(byte) = self.inner.peek_byte()? else {
                 if !zeros.is_multiple_of(4) {
                     return Err(corrupt_io("XZ stream padding is not a multiple of four"));
                 }
                 return Ok(true);
-            }
-            if zero_count > 0 {
-                inner.consume(zero_count);
-                zeros = zeros.checked_add(zero_count as u64).ok_or_else(|| {
+            };
+            if byte == 0 {
+                self.inner.consume_byte()?;
+                zeros = zeros.checked_add(1).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "XZ padding overflows")
                 })?;
                 continue;
@@ -1092,11 +1157,7 @@ impl<R: Read> XzReader<R> {
     }
 
     fn read_required(&mut self, buffer: &mut [u8]) -> io::Result<()> {
-        let inner = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| io::Error::other("XZ inner reader is missing"))?;
-        inner
+        self.inner
             .read_exact(buffer)
             .map_err(|error| truncated_io("XZ stream", error))
     }
@@ -1269,19 +1330,21 @@ fn bcj_alignment(filter: FilterType) -> u32 {
 }
 
 enum FilterReader<R: Read> {
-    Counting(CountingRead<R>),
+    Base(SharedReader<R>),
     Lzma2(Box<Lzma2Reader<Box<FilterReader<R>>>>),
+    Lzma2Mt(Box<Lzma2ReaderMt<Box<FilterReader<R>>>>),
     Delta(Box<DeltaReader<Box<FilterReader<R>>>>),
     Bcj(Box<BcjReader<Box<FilterReader<R>>>>),
 }
 
 impl<R: Read> FilterReader<R> {
     fn create(
-        inner: CountingRead<R>,
+        inner: SharedReader<R>,
         filters: &[FilterConfig],
         mem_limit_kb: u32,
+        threads: u32,
     ) -> io::Result<Self> {
-        let mut chain = Self::Counting(inner);
+        let mut chain = Self::Base(inner);
         for config in filters.iter().rev() {
             chain = match config.filter_type {
                 FilterType::Delta => Self::Delta(Box::new(DeltaReader::new(
@@ -1320,6 +1383,29 @@ impl<R: Read> FilterReader<R> {
                     Box::new(chain),
                     config.property as usize,
                 ))),
+                FilterType::Lzma2 if threads > 1 => {
+                    let per_worker = u64::from(lzma2_get_memory_usage(config.property));
+                    let total = per_worker.checked_mul(u64::from(threads)).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "XZ LZMA2 MT memory estimate overflows",
+                        )
+                    })?;
+                    if total > u64::from(mem_limit_kb) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            format!(
+                                "XZ LZMA2 MT memory estimate {total} KiB exceeds limit {mem_limit_kb} KiB"
+                            ),
+                        ));
+                    }
+                    Self::Lzma2Mt(Box::new(Lzma2ReaderMt::new(
+                        Box::new(chain),
+                        config.property,
+                        None,
+                        threads,
+                    )))
+                }
                 FilterType::Lzma2 => Self::Lzma2(Box::new(
                     Lzma2Reader::new_mem_limit(
                         Box::new(chain),
@@ -1335,44 +1421,17 @@ impl<R: Read> FilterReader<R> {
         }
         Ok(chain)
     }
-
-    fn into_counting(self) -> CountingRead<R> {
-        match self {
-            Self::Counting(reader) => reader,
-            Self::Lzma2(reader) => (*reader.into_inner()).into_counting(),
-            Self::Delta(reader) => (*reader.into_inner()).into_counting(),
-            Self::Bcj(reader) => (*reader.into_inner()).into_counting(),
-        }
-    }
 }
 
 impl<R: Read> Read for FilterReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Counting(reader) => reader.read(buffer),
+            Self::Base(reader) => reader.read(buffer),
             Self::Lzma2(reader) => reader.read(buffer),
+            Self::Lzma2Mt(reader) => reader.read(buffer),
             Self::Delta(reader) => reader.read(buffer),
             Self::Bcj(reader) => reader.read(buffer),
         }
-    }
-}
-
-struct CountingRead<R> {
-    inner: R,
-    count: u64,
-}
-
-impl<R> CountingRead<R> {
-    fn new(inner: R) -> Self {
-        Self { inner, count: 0 }
-    }
-}
-
-impl<R: Read> Read for CountingRead<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.inner.read(buffer)?;
-        self.count = self.count.saturating_add(count as u64);
-        Ok(count)
     }
 }
 
@@ -1504,6 +1563,30 @@ mod tests {
         writer.write_data(&data).expect("write");
         let bytes = writer.finish().expect("finish");
         assert_eq!(decode(bytes), data);
+    }
+
+    #[test]
+    /// Multi-chunk LZMA2 streams decode through the parallel reader path with
+    /// all project checks and filters intact.
+    fn multithreaded_reader_round_trips() {
+        let data: Vec<u8> = (0..2 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut options = XzWriteOptions::with_preset(0);
+        options.threads = 2;
+        let mut writer = XzWriter::new(Vec::new(), options).expect("writer");
+        writer.write_data(&data).expect("write");
+        let bytes = writer.finish().expect("finish");
+        let mut reader = XzReader::new(
+            Cursor::new(bytes),
+            &Limits::default(),
+            true,
+            &CancelToken::new(),
+        )
+        .with_threads(2);
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).expect("reader");
+        assert_eq!(decoded, data);
     }
 
     #[test]

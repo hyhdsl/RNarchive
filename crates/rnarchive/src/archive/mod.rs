@@ -57,8 +57,9 @@ pub use tar::{
     extract_tar, extract_tar_bz2, extract_tar_bz2_with_options, extract_tar_file,
     extract_tar_file_with_options, extract_tar_gz, extract_tar_gz_with_options,
     extract_tar_with_options, extract_tar_xz, extract_tar_xz_with_options, list_tar_file,
-    test_tar_bz2_with_options, test_tar_file, test_tar_file_with_options, test_tar_gz_with_options,
-    test_tar_with_options, test_tar_xz_with_options,
+    list_tar_file_with_threads, test_tar_bz2_with_options, test_tar_file,
+    test_tar_file_with_options, test_tar_gz_with_options, test_tar_with_options,
+    test_tar_xz_with_options,
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipDeflateStrategy,
