@@ -64,6 +64,19 @@ pub enum DestinationStatus {
     Other,
 }
 
+/// Target type hint needed when creating symbolic links on Windows.
+///
+/// Unix symlink creation does not need this hint. Windows distinguishes file
+/// and directory links, so callers must supply the type when it can be
+/// determined; callers that cannot determine it must fail rather than guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymlinkKind {
+    /// Link to a regular file.
+    File,
+    /// Link to a directory.
+    Directory,
+}
+
 /// A handle to an existing, user-selected destination directory.
 ///
 /// All entry paths are resolved relative to this handle through the
@@ -303,6 +316,71 @@ impl TargetDir {
         }
     }
 
+    /// Creates a symbolic link inside the destination root.
+    ///
+    /// `target` is the link's stored relative target, already validated by the
+    /// archive layer; this method revalidates it through [`SafePath`] so a
+    /// caller cannot introduce an absolute or parent-traversing target. The
+    /// target is not resolved here and may refer to a path created later.
+    ///
+    /// `kind` is required on Windows to choose a file or directory symbolic
+    /// link. Unix ignores it because the platform has a single symlink type.
+    /// Creation uses capability handles and never follows the destination;
+    /// conflicts follow the same regular-file-only overwrite policy as
+    /// [`Self::create_file`]. The temporary-link + rename path for overwrite
+    /// is only used for an existing regular file.
+    pub fn symlink(
+        &self,
+        target: &Path,
+        link: &SafePath,
+        overwrite: bool,
+        kind: SymlinkKind,
+    ) -> Result<(), IoError> {
+        let target = SafePath::parse(target)?;
+        if target.as_path().is_absolute() {
+            return Err(policy_error("symbolic-link target must be relative"));
+        }
+        let components = link.raw_components();
+        let (link_name, parent_components) = components
+            .split_last()
+            .ok_or_else(|| policy_error("symbolic-link destination must contain a file name"))?;
+        let mut parent = self
+            .root
+            .try_clone()
+            .map_err(|error| io_error("failed to clone destination root handle", error))?;
+        for component in parent_components {
+            parent = open_or_create_child_dir(&parent, component)?;
+        }
+        check_file_destination(&parent, link_name, overwrite)?;
+        if !overwrite {
+            create_symlink(&parent, target.as_path(), link_name, kind)
+                .map_err(|error| io_error("failed to create symbolic link", error))?;
+            return Ok(());
+        }
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp_name =
+                OsString::from(format!(".rnarchive-{}-{serial}.tmp", std::process::id()));
+            match create_symlink(&parent, target.as_path(), &temp_name, kind) {
+                Ok(()) => {
+                    if let Err(error) = parent.rename(&temp_name, &parent, link_name) {
+                        let _ = parent.remove_file(&temp_name);
+                        return Err(io_error("failed to publish symbolic link", error));
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(io_error("failed to create temporary symbolic link", error));
+                }
+            }
+        }
+        Err(IoError::new(
+            IoErrorKind::Io,
+            "failed to allocate a unique symbolic-link temporary name",
+        ))
+    }
+
     /// Creates one host hard link inside the destination root.
     ///
     /// Both paths are normalized confined paths. The source must already exist
@@ -504,6 +582,21 @@ fn open_dir_no_follow(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
         .maybe_dir(true);
     let file = parent.open_with(name, &options)?;
     Dir::reopen_dir(&file)
+}
+
+/// Creates one symbolic link through a capability directory handle.
+#[cfg(not(windows))]
+fn create_symlink(parent: &Dir, target: &Path, name: &OsStr, _kind: SymlinkKind) -> io::Result<()> {
+    parent.symlink(target, name)
+}
+
+/// Creates one file or directory symbolic link on Windows.
+#[cfg(windows)]
+fn create_symlink(parent: &Dir, target: &Path, name: &OsStr, kind: SymlinkKind) -> io::Result<()> {
+    match kind {
+        SymlinkKind::File => parent.symlink_file(target, name),
+        SymlinkKind::Directory => parent.symlink_dir(target, name),
+    }
 }
 
 /// Applies the destination rules for a regular-file leaf before writing.

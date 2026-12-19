@@ -3,10 +3,11 @@
 //! Tar and compressed-tar adapters for the v0.1.0 profile.
 //!
 //! Read support covers ustar, the tested PAX metadata subset, GNU long names,
-//! regular files and directories. Write support uses a finite PAX profile and
-//! falls back to ustar whenever every field fits. Links, special entries,
-//! GNU sparse entries, unknown metadata, non-zero trailing data and truncated
-//! streams are rejected.
+//! regular files, directories, standard hard links and symbolic links (typeflag
+//! `2`, strict relative target). Write support uses a finite PAX profile and
+//! falls back to ustar whenever every field fits; it writes hard links but not
+//! symbolic-link source entries yet. Special entries, GNU sparse entries,
+//! unknown metadata, non-zero trailing data and truncated streams are rejected.
 //!
 //! # Architecture
 //!
@@ -25,8 +26,8 @@
 //! # Trust model
 //!
 //! Every header field, PAX record and name is untrusted. Ownership is erased:
-//! uid/gid are ignored on read and written as zero; only file/directory type,
-//! size, executable bits, mtime and standard hard links survive. Sparse/special typeflags and
+//! uid/gid are ignored on read and written as zero; only file/directory/symlink
+//! type, size, executable bits, mtime and standard hard links survive. Sparse/special typeflags and
 //! unknown PAX keywords are rejected before data is exposed. Entry names are
 //! normalized through `SafePath` before use. The declared size is checked
 //! against limits at header time and enforced again against actual bytes while
@@ -42,7 +43,7 @@
 //! `write_tar_stream` writes ustar headers for all fields that fit. It adds a
 //! PAX `x` record only for a path that cannot be split into ustar name/prefix,
 //! a size beyond octal ustar range, or a negative/out-of-range/sub-second
-//! mtime. It never writes GNU long-name records, links or sparse entries.
+//! mtime. It never writes GNU long-name records, symbolic links or sparse entries.
 //! Every entry is padded to 512 bytes and the archive ends with two zero
 //! blocks. `tar.gz`, `tar.bz2` and `tar.xz` wrap the same stream in their
 //! respective encoders (fixed-header gzip, bzip2 block encoder, XZ with LZMA2
@@ -61,7 +62,7 @@ use bzip2::write::BzEncoder;
 use flate2::bufread::GzDecoder;
 use flate2::{Compression, GzBuilder};
 use lzma_rust2::{XzOptions, XzReader, XzWriter};
-use rnarchive_io::{PendingFile, SafePath, TargetDir};
+use rnarchive_io::{PendingFile, SafePath, SymlinkKind, TargetDir};
 
 use crate::archive::source::{TarSourceEntry, collect_tar_sources, validate_output_path};
 use crate::operation::{CreateControl, ExtractOptions, TestOptions};
@@ -98,6 +99,8 @@ const TYPE_CONTIGUOUS: u8 = b'7';
 const TYPE_DIRECTORY: u8 = b'5';
 /// Typeflag: hard link (`1`), whose linkname names another archive member.
 const TYPE_HARD_LINK: u8 = b'1';
+/// POSIX symbolic-link typeflag; its linkname is relative to the link parent.
+const TYPE_SYMBOLIC_LINK: u8 = b'2';
 /// Typeflag: per-file PAX extended header (`x`), applying to the next entry.
 const TYPE_PAX_EXTENDED: u8 = b'x';
 /// Typeflag: global PAX header (`g`), limited to ignored comment/charset keys.
@@ -404,8 +407,9 @@ pub struct TarEntry {
     name: Vec<u8>,
     /// Normalized destination path validated against the current host policy.
     path: SafePath,
-    /// Regular file or directory; symbolic/special entries never reach here.
-    /// A hard link is represented as a file whose `link_target` is set.
+    /// Regular file, directory or symbolic link. A hard link is represented
+    /// as a file whose `link_target` is set; a symbolic link carries its
+    /// relative target in `link_target` and has no payload.
     kind: EntryKind,
     /// Low permission bits from the header (setuid/setgid/sticky are never
     /// restored by extraction, which uses only execute bits).
@@ -414,8 +418,9 @@ pub struct TarEntry {
     size: u64,
     /// Modification time from PAX `mtime` or the header, if representable.
     modified: Option<TarTime>,
-    /// Normalized safe destination of the hard link's target (hard-link entries
-    /// only). Kept alongside `link_name` so extraction never re-parses raw bytes.
+    /// Normalized safe link target. For hard links this is a root-relative
+    /// archive path; for symbolic links it is relative to the link's parent.
+    /// Kept alongside `link_name` so extraction never re-parses raw bytes.
     link_target: Option<SafePath>,
     /// Raw linkname bytes for display; `None` for regular files and directories.
     link_name: Option<Vec<u8>>,
@@ -455,12 +460,26 @@ impl TarEntry {
 
     /// Returns whether this is a tar hard-link entry.
     pub const fn is_hard_link(&self) -> bool {
-        self.link_target.is_some()
+        matches!(self.kind, EntryKind::File) && self.link_target.is_some()
+    }
+
+    /// Returns whether this is a tar symbolic-link entry.
+    pub const fn is_symlink(&self) -> bool {
+        matches!(self.kind, EntryKind::Symlink)
     }
 
     /// Returns the normalized target path of a hard-link entry.
     pub fn hard_link_target(&self) -> Option<&SafePath> {
-        self.link_target.as_ref()
+        self.is_hard_link()
+            .then_some(self.link_target.as_ref())
+            .flatten()
+    }
+
+    /// Returns the normalized relative target of a symbolic-link entry.
+    pub fn symlink_target(&self) -> Option<&SafePath> {
+        self.is_symlink()
+            .then_some(self.link_target.as_ref())
+            .flatten()
     }
 
     /// Returns the archive name with unsafe bytes escaped for display.
@@ -1109,13 +1128,12 @@ impl<S: ByteSource> TarReader<S> {
             // is equivalent to a regular file; old GNU `N`/volume records and
             // other unknown types are rejected as unsupported features.
             let hard_link = header.typeflag == TYPE_HARD_LINK;
+            let symbolic_link = header.typeflag == TYPE_SYMBOLIC_LINK;
             let mut kind = match header.typeflag {
                 TYPE_REGULAR | 0 | TYPE_CONTIGUOUS => EntryKind::File,
                 TYPE_DIRECTORY => EntryKind::Directory,
                 TYPE_HARD_LINK => EntryKind::File,
-                b'2' => {
-                    return Err(policy_error("symbolic-link tar entries are not supported"));
-                }
+                TYPE_SYMBOLIC_LINK => EntryKind::Symlink,
                 b'3' | b'4' | b'6' => {
                     return Err(policy_error("special-file tar entries are not supported"));
                 }
@@ -1148,14 +1166,14 @@ impl<S: ByteSource> TarReader<S> {
             // A hard link carries no payload; its link name comes from PAX
             // `linkpath`, GNU `K`, or the ustar linkname field in that order.
             // Link metadata on a non-link entry is contradictory and rejected.
-            let link_name = if hard_link {
+            let link_name = if hard_link || symbolic_link {
                 if pending.linkpath.is_some() && gnu_longlink.is_some() {
                     return Err(corrupt(
                         "conflicting PAX linkpath and GNU long-link metadata",
                     ));
                 }
                 if size != 0 {
-                    return Err(corrupt("hard-link tar entry has non-zero data size"));
+                    return Err(corrupt("tar link entry has non-zero data size"));
                 }
                 let link = pending
                     .linkpath
@@ -1163,7 +1181,7 @@ impl<S: ByteSource> TarReader<S> {
                     .or_else(|| gnu_longlink.take())
                     .unwrap_or_else(|| header.linkname.clone());
                 if link.is_empty() {
-                    return Err(corrupt("hard-link tar entry has an empty link name"));
+                    return Err(corrupt("tar link entry has an empty link name"));
                 }
                 Some(link)
             } else {
@@ -1181,8 +1199,8 @@ impl<S: ByteSource> TarReader<S> {
                 }
                 kind = EntryKind::Directory;
             }
-            if hard_link && name.ends_with(b"/") {
-                return Err(corrupt("hard-link tar entry name ends with a slash"));
+            if (hard_link || symbolic_link) && name.ends_with(b"/") {
+                return Err(corrupt("tar link entry name ends with a slash"));
             }
             if kind == EntryKind::Directory && size != 0 {
                 return Err(corrupt("tar directory entry has non-zero data size"));
@@ -1203,12 +1221,12 @@ impl<S: ByteSource> TarReader<S> {
             let link_target = match link_name.as_deref() {
                 Some(link) => {
                     let target = normalize_entry_name(link, EntryKind::File, &self.limits)?
-                        .ok_or_else(|| corrupt("hard-link tar entry has an empty target"))?;
+                        .ok_or_else(|| corrupt("tar link entry has an empty target"))?;
                     self.limits.check_path(
                         target.as_path().to_string_lossy().len() as u64,
                         target.component_count(),
                     )?;
-                    if target == path {
+                    if hard_link && target == path {
                         return Err(corrupt("hard-link tar entry points to itself"));
                     }
                     Some(target)
@@ -2051,6 +2069,9 @@ fn write_tar_stream<W: Write>(
             EntryKind::Directory => 0o755,
             EntryKind::File if source.executable => 0o755,
             EntryKind::File => 0o644,
+            EntryKind::Symlink => {
+                return Err(policy_error("tar creation does not support symbolic links"));
+            }
         };
         // Decide which fields need PAX. Path PAX is the only option when the
         // raw name cannot fit ustar; make_pax_payload enforces UTF-8 for it.
@@ -2883,6 +2904,7 @@ fn validate_hard_link_targets(entries: &[TarEntry]) -> Result<(), RnError> {
         .collect();
     let mut pending: Vec<(SafePath, SafePath)> = entries
         .iter()
+        .filter(|entry| entry.is_hard_link())
         .filter_map(|entry| {
             entry
                 .link_target
@@ -2941,6 +2963,7 @@ fn extract_from_source<S: ByteSource>(
     // chains of hard links still point at the materialized file.
     let mut materialized: HashMap<SafePath, SafePath> = HashMap::new();
     let mut pending_links: Vec<(SafePath, SafePath)> = Vec::new();
+    let mut pending_symlinks: Vec<(SafePath, SafePath)> = Vec::new();
     options.emit_started(None, None);
     loop {
         cancel.check()?;
@@ -3035,6 +3058,13 @@ fn extract_from_source<S: ByteSource>(
                         .ok_or_else(|| limit_error("extracted byte count overflows"))?;
                     options.emit_entry_finished(index, entry.path.as_path(), entry.kind, written);
                 }
+                EntryKind::Symlink => {
+                    let Some(link_target) = entry.link_target.clone() else {
+                        return Err(corrupt("symbolic-link tar entry has no target"));
+                    };
+                    reader.skip_data()?;
+                    pending_symlinks.push((entry.path.clone(), link_target));
+                }
             }
             Ok(())
         })();
@@ -3095,6 +3125,59 @@ fn extract_from_source<S: ByteSource>(
             ));
         }
         pending_links = deferred;
+    }
+    // Symbolic links are deferred too: Windows needs the (already materialized)
+    // target type to choose a file or directory reparse point. On Unix the
+    // target may legitimately be created later; strict type policy is applied
+    // only where the platform requires it.
+    for (link_path, link_target) in pending_symlinks {
+        let Some(destination) =
+            options.resolve_file_destination(target, &link_path, EntryKind::Symlink)?
+        else {
+            let index = processed;
+            options.emit_entry_started(index, link_path.as_path(), EntryKind::Symlink);
+            options.emit_entry_finished(index, link_path.as_path(), EntryKind::Symlink, 0);
+            processed = processed.checked_add(1).ok_or_else(|| {
+                incomplete_extraction(limit_error("tar processed entry count overflows"), files)
+            })?;
+            continue;
+        };
+        #[cfg(windows)]
+        let kind = {
+            let parent = link_path
+                .as_path()
+                .parent()
+                .unwrap_or_else(|| Path::new(""));
+            let resolved = SafePath::parse(parent.join(link_target.as_path()))?;
+            match target.destination_status(&resolved)? {
+                rnarchive_io::DestinationStatus::File => SymlinkKind::File,
+                rnarchive_io::DestinationStatus::Directory => SymlinkKind::Directory,
+                _ => {
+                    return Err(incomplete_extraction(
+                        policy_error(
+                            "Windows symbolic-link target type is unavailable or not a file/directory",
+                        ),
+                        files,
+                    ));
+                }
+            }
+        };
+        #[cfg(not(windows))]
+        let kind = SymlinkKind::File;
+        if let Err(error) = target.symlink(
+            link_target.as_path(),
+            &destination.path,
+            destination.overwrite,
+            kind,
+        ) {
+            return Err(incomplete_extraction(error.into(), files));
+        }
+        let index = processed;
+        options.emit_entry_started(index, link_path.as_path(), EntryKind::Symlink);
+        options.emit_entry_finished(index, link_path.as_path(), EntryKind::Symlink, 0);
+        processed = processed.checked_add(1).ok_or_else(|| {
+            incomplete_extraction(limit_error("tar processed entry count overflows"), files)
+        })?;
     }
     for (path, modified) in directory_times {
         let Some(modified) = modified.to_system_time() else {

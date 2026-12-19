@@ -19,6 +19,8 @@ pub enum EntryKind {
     File,
     /// A directory.
     Directory,
+    /// A symbolic link whose target is stored in the format's link metadata.
+    Symlink,
 }
 
 /// A logical archive entry independent of any specific archive format.

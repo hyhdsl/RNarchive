@@ -1224,6 +1224,9 @@ impl<R: Read + Seek> ZipArchive<R> {
                             entry.uncompressed_size,
                         );
                     }
+                    EntryKind::Symlink => {
+                        return Err(policy_error("symbolic-link ZIP entries are not supported"));
+                    }
                 }
                 Ok(())
             })();
@@ -1560,6 +1563,9 @@ pub fn create_zip_with_password_and_control(
                     source.kind,
                     source.size,
                 );
+            }
+            EntryKind::Symlink => {
+                return Err(policy_error("ZIP creation does not support symbolic links"));
             }
         }
     }
