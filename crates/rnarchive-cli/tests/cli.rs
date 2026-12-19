@@ -1154,6 +1154,86 @@ fn sevenz_commands_round_trip_and_levels() {
         fs::read(filter_out.join("data").join("hello.txt")).unwrap(),
         payload
     );
+
+    // Browser/7-Zip interoperability for the additional creation codecs:
+    // every codec must create, verify, extract and reproduce the source.
+    for codec in ["bzip2", "deflate", "ppmd"] {
+        let codec_created = run_in(
+            &work,
+            &[
+                "create",
+                "--7z-codec",
+                codec,
+                "-o",
+                &format!("../codec-{codec}.7z"),
+                "data",
+            ],
+        );
+        assert!(
+            codec_created.status.success(),
+            "codec {codec} create failed: {}",
+            text(&codec_created.stderr)
+        );
+        let codec_path = temp.path().join(format!("codec-{codec}.7z"));
+        let codec_text = codec_path.to_string_lossy().into_owned();
+        let codec_tested = run(&["test", &codec_text]);
+        assert!(
+            codec_tested.status.success(),
+            "codec {codec} test failed: {}",
+            text(&codec_tested.stderr)
+        );
+        let codec_out = temp.path().join(format!("out-codec-{codec}"));
+        fs::create_dir_all(&codec_out).expect("create codec output dir");
+        let codec_out_text = codec_out.to_string_lossy().into_owned();
+        let codec_extracted = run(&["extract", "-C", &codec_out_text, &codec_text]);
+        assert!(
+            codec_extracted.status.success(),
+            "codec {codec} extract failed: {}",
+            text(&codec_extracted.stderr)
+        );
+        assert_eq!(
+            fs::read(codec_out.join("data").join("hello.txt")).unwrap(),
+            payload
+        );
+    }
+
+    let bad_codec_target = run_in(
+        &work,
+        &[
+            "create",
+            "--7z-codec",
+            "bzip2",
+            "-o",
+            "../bad-codec.zip",
+            "data",
+        ],
+    );
+    assert_eq!(bad_codec_target.status.code(), Some(2));
+    assert!(text(&bad_codec_target.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("bad-codec.zip").exists());
+
+    // PPMd level 9 needs 256 MiB model memory plus wrapper overhead, so the
+    // shared default 256 MiB budget must reject it before output creation.
+    let over_budget_ppmd = run_in(
+        &work,
+        &[
+            "create",
+            "--7z-codec",
+            "ppmd",
+            "-l",
+            "9",
+            "-o",
+            "../over-budget-ppmd.7z",
+            "data",
+        ],
+    );
+    assert_eq!(over_budget_ppmd.status.code(), Some(1));
+    assert!(
+        text(&over_budget_ppmd.stderr).contains("[limit-exceeded]"),
+        "{}",
+        text(&over_budget_ppmd.stderr)
+    );
+    assert!(!temp.path().join("over-budget-ppmd.7z").exists());
 }
 
 #[test]

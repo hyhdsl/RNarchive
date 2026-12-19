@@ -11,8 +11,8 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rnarchive::archive::SevenZFilter;
 use rnarchive::archive::zip::ZipNameEncoding;
+use rnarchive::archive::{SevenZCodec, SevenZFilter};
 
 /// RNarchive command-line interface.
 #[derive(Debug, Parser)]
@@ -75,6 +75,13 @@ pub struct CreateArgs {
     /// compression but make random access and cancellation coarser.
     #[arg(long)]
     pub solid: bool,
+    /// 7z compressor codec (7z format only; default LZMA2).
+    ///
+    /// LZMA2 keeps the existing level-0 COPY fallback. BZip2/Deflate/PPMd use
+    /// their backend level presets; PPMd order/memory are currently fixed
+    /// presets bounded by the shared memory budget.
+    #[arg(long = "7z-codec", value_name = "CODEC", value_enum)]
+    pub sevenz_codec: Option<SevenZCodecArg>,
     /// 7z BCJ/Delta filter applied before compression; repeat to build a chain.
     ///
     /// Filters are applied in the order given. Only 7z creation accepts this
@@ -230,6 +237,24 @@ pub enum SevenZFilterArg {
     BcjRiscv,
 }
 
+/// 7z compressor codecs accepted by `--7z-codec`.
+///
+/// Kept separate from the library enum so clap can render the value list and
+/// reject unknown names before command execution. Conversion is exhaustive;
+/// adding a codec requires a library variant, whitelist and interoperability
+/// tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SevenZCodecArg {
+    /// LZMA2 (default; level 0 falls back to COPY).
+    Lzma2,
+    /// BZip2; level 0 maps to legal level 1.
+    Bzip2,
+    /// Deflate.
+    Deflate,
+    /// PPMd with safe fixed order/memory presets.
+    Ppmd,
+}
+
 impl From<SevenZFilterArg> for SevenZFilter {
     /// Maps the clap-facing value to the library filter enum.
     fn from(value: SevenZFilterArg) -> Self {
@@ -243,6 +268,18 @@ impl From<SevenZFilterArg> for SevenZFilter {
             SevenZFilterArg::BcjSparc => Self::BcjSparc,
             SevenZFilterArg::BcjArm64 => Self::BcjArm64,
             SevenZFilterArg::BcjRiscv => Self::BcjRiscv,
+        }
+    }
+}
+
+impl From<SevenZCodecArg> for SevenZCodec {
+    /// Maps the clap-facing codec value to the library enum.
+    fn from(value: SevenZCodecArg) -> Self {
+        match value {
+            SevenZCodecArg::Lzma2 => Self::Lzma2,
+            SevenZCodecArg::Bzip2 => Self::Bzip2,
+            SevenZCodecArg::Deflate => Self::Deflate,
+            SevenZCodecArg::Ppmd => Self::Ppmd,
         }
     }
 }
