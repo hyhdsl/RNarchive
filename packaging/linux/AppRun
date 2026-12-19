@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+here="$(dirname "$(readlink -f "$0")")"
+exec "$here/usr/bin/rnarchive" "$@"

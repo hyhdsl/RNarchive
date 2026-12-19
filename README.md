@@ -6,7 +6,7 @@
 
 RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 64-bit x86 systems on Windows and Linux, uses NASM for selected x86-64 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
 
-> **Status: early preview.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are now available through the CLI on Windows and Linux x86. RAR is deferred out of the v0.1.0 scope to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
+> **Status: early preview.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are now available through the CLI on Windows and Linux x86-64. RAR is deferred out of the v0.1.0 scope to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
 
 ## Current and planned v0.1.0 scope
 
@@ -17,9 +17,10 @@ RNarchive is an in-progress Rust project for creating, extracting, and inspectin
 - create, extract, list, inspect, and test tar.bz2 and tar.xz archives. bzip2 defaults to block level 9 and supports concatenated streams; XZ defaults to LZMA2 preset 6 with CRC64. See [tar.bz2 usage](help_docs/tar-bz2.md) and [tar.xz usage](help_docs/tar-xz.md) for levels, checks, filters and memory limits.
 - create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2, BCJ/Delta filters and BCJ2 decoding; non-solid LZMA2 creation defaults to level 6 with a 16 MiB dictionary. See [7z usage](help_docs/sevenz.md) for the exact whitelist, memory and security rules.
 
-**Remaining v0.1.0 work:**
+**Release and remaining v0.1.0 work:**
 
-- release hardening, broader interoperability/security regression and packaging/delivery decisions;
+- release packages include Windows static/dynamic CRT MSIs and portable SFX EXEs, Linux glibc/musl tar archives, DEB/RPM packages and an AppImage, with SHA-256 and GitHub build provenance; no stable v0.1.0 Release has been published yet;
+- remaining release hardening includes quality/compliance work (performance/fuzz baselines, SBOM and documentation checks);
 - the reusable core library and thin CLI are already in use, but the public Rust API is not yet stable.
 
 Encryption, split/multi-volume archives, in-place archive modification, and RAR creation are outside the v0.1.0 scope.
@@ -87,6 +88,7 @@ rnarchive extract -C ../extracted-7z ../bundle.7z
 - [Documentation index](help_docs/README.md)
 - [Format and metadata compatibility](help_docs/compatibility.md)
 - [Installing RNarchive](help_docs/installation.md)
+- [Third-party licenses](THIRD_PARTY_LICENSES.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [License](LICENSE)

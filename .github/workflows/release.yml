@@ -36,7 +36,23 @@ jobs:
           rustup default 1.100.1
           rustup target add --toolchain 1.100.1 x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
 
-      - name: Build and package Linux archives
+      - name: Install Linux packaging tools and pinned AppImage tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y rpm file
+          tool="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$tool"
+          echo "e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  $tool" | sha256sum -c -
+          chmod 0755 "$tool"
+          runtime="$RUNNER_TEMP/appimage-runtime-x86_64"
+          curl -fsSL "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64" -o "$runtime"
+          echo "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  $runtime" | sha256sum -c -
+          echo "APPIMAGE_TOOL=$tool" >> "$GITHUB_ENV"
+          echo "APPIMAGE_RUNTIME=$runtime" >> "$GITHUB_ENV"
+
+      - name: Build and package Linux releases
         shell: bash
         run: |
           set -euo pipefail
@@ -48,16 +64,22 @@ jobs:
             stage="dist/stage-${target}/rnarchive-${version}-${target}"
             mkdir -p "$stage"
             install -m 0755 "target/${target}/release/rnarchive" "$stage/rnarchive"
-            cp README.md LICENSE NOTICE "$stage/"
+            cp README.md LICENSE NOTICE THIRD_PARTY_LICENSES.md "$stage/"
             tar -czf "dist/${archive}" -C "$(dirname "$stage")" "$(basename "$stage")"
           done
-          sha256sum dist/rnarchive-*.tar.gz
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
+          cargo cyclonedx --format json --describe binaries --all-features --spec-version 1.5 --no-build-deps --target all
+          mv crates/rnarchive-cli/rnarchive_bin.cdx.json "dist/rnarchive-${version}.cdx.json"
+          ./packaging/linux/build-deb.sh "target/x86_64-unknown-linux-gnu/release/rnarchive" "$version" "dist/rnarchive_${version}_amd64.deb"
+          ./packaging/linux/build-rpm.sh "target/x86_64-unknown-linux-musl/release/rnarchive" "$version" "dist/rnarchive-${version}-1.x86_64.rpm"
+          ./packaging/linux/build-appimage.sh "target/x86_64-unknown-linux-musl/release/rnarchive" "$version" "$APPIMAGE_TOOL" "dist/rnarchive-${version}-x86_64-unknown-linux-musl.AppImage" "$APPIMAGE_RUNTIME"
+          sha256sum dist/rnarchive*
 
-      - name: Upload Linux archives
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-archives
-          path: dist/rnarchive-*.tar.gz
+          name: linux-artifacts
+          path: dist/rnarchive*
           if-no-files-found: error
 
   windows-release:
@@ -87,6 +109,25 @@ jobs:
           $env:WIX_BIN = $wixDir
           "WIX_BIN=$wixDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Install pinned 7-Zip 26.04 SFX tooling
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "7z2604-x64.exe"
+          $sevenZipr = Join-Path $env:RUNNER_TEMP "7zr.exe"
+          $sevenZipDir = Join-Path $env:RUNNER_TEMP "7zip-26.04"
+          Invoke-WebRequest -Uri "https://github.com/ip7z/7zip/releases/download/26.04/7z2604-x64.exe" -OutFile $installer
+          Invoke-WebRequest -Uri "https://github.com/ip7z/7zip/releases/download/26.04/7zr.exe" -OutFile $sevenZipr
+          $expectedInstaller = "d54bf805f9f3704d1e8db2fa3498ae7ef2df0312b40b558e7c71c734430a665d"
+          $expected7zr = "256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282"
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant() -ne $expectedInstaller) { throw "7-Zip installer SHA-256 mismatch" }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $sevenZipr).Hash.ToLowerInvariant() -ne $expected7zr) { throw "7zr SHA-256 mismatch" }
+          & $sevenZipr x $installer "-o$sevenZipDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to unpack 7-Zip installer" }
+          $sfx = Join-Path $sevenZipDir "7zCon.sfx"
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $sfx).Hash.ToLowerInvariant() -ne "cef0997a4d8497869b211ce3471d9664a9413ed58ed261032627f68627fce5e0") { throw "7zCon.sfx SHA-256 mismatch" }
+          "SEVENZIP_EXE=$sevenZipDir\7z.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SFX_MODULE=$sfx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build Windows binaries and MSIs
         shell: pwsh
         run: |
@@ -102,12 +143,16 @@ jobs:
           Copy-Item "target\release-static\x86_64-pc-windows-msvc\release\rnarchive.exe" "dist\rnarchive-static.exe" -Force
           .\packaging\windows\build-msi.ps1 -WixBin $env:WIX_BIN -Variant dynamic -Version $version -BinaryPath "dist\rnarchive-dynamic.exe" -OutputPath "dist\rnarchive-$version-x86_64-pc-windows-msvc-dynamic-crt.msi"
           .\packaging\windows\build-msi.ps1 -WixBin $env:WIX_BIN -Variant static -Version $version -BinaryPath "dist\rnarchive-static.exe" -OutputPath "dist\rnarchive-$version-x86_64-pc-windows-msvc-static-crt.msi"
+          .\packaging\windows\build-sfx.ps1 -SevenZipExe $env:SEVENZIP_EXE -SfxModule $env:SFX_MODULE -Variant dynamic -Version $version -BinaryPath "dist\rnarchive-dynamic.exe" -OutputPath "dist\rnarchive-$version-x86_64-pc-windows-msvc-dynamic-crt-portable.exe"
+          .\packaging\windows\build-sfx.ps1 -SevenZipExe $env:SEVENZIP_EXE -SfxModule $env:SFX_MODULE -Variant static -Version $version -BinaryPath "dist\rnarchive-static.exe" -OutputPath "dist\rnarchive-$version-x86_64-pc-windows-msvc-static-crt-portable.exe"
 
-      - name: Upload Windows MSIs
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-msis
-          path: dist/rnarchive-*.msi
+          name: windows-artifacts
+          path: |
+            dist/rnarchive-*.msi
+            dist/rnarchive-*-portable.exe
           if-no-files-found: error
 
   release-artifacts:
@@ -121,16 +166,16 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download Linux archives
+      - name: Download Linux artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-archives
+          name: linux-artifacts
           path: dist
 
-      - name: Download Windows MSIs
+      - name: Download Windows artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-msis
+          name: windows-artifacts
           path: dist
 
       - name: Generate SHA-256 inventory
@@ -139,7 +184,7 @@ jobs:
           set -euo pipefail
           cd dist
           ls -l
-          sha256sum rnarchive-*.msi rnarchive-*.tar.gz > SHA256SUMS
+          sha256sum rnarchive-*.msi rnarchive-*.tar.gz rnarchive-*.cdx.json rnarchive-*.rpm rnarchive-*.AppImage rnarchive-*-portable.exe rnarchive_*.deb > SHA256SUMS
           cat SHA256SUMS
 
       - name: Attest release artifacts
