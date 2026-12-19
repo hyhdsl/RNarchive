@@ -2016,6 +2016,201 @@ fn standalone_zstd_commands_round_trip() {
 }
 
 #[test]
+/// ZIP modification: add/replace/delete through a temporary output, source
+/// immutability, same-path overwrite, conflict/usage errors and encrypted
+/// archive rejection.
+fn zip_modify_commands_round_trip() {
+    let temp = TempDir::new();
+    let work = temp.path().join("work");
+    let input = work.join("data");
+    fs::create_dir_all(&input).expect("create modify input");
+    fs::write(input.join("a.txt"), b"alpha").expect("write a");
+    fs::write(input.join("b.txt"), b"bravo").expect("write b");
+    fs::write(work.join("new.txt"), b"charlie").expect("write replacement");
+
+    let original = temp.path().join("original.zip");
+    let original_text = original.to_string_lossy().into_owned();
+    let created = run_in(&work, &["create", "-o", &original_text, "data"]);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let original_bytes = fs::read(&original).unwrap();
+
+    let modified = temp.path().join("modified.zip");
+    let modified_text = modified.to_string_lossy().into_owned();
+    let changed = run_in(
+        &work,
+        &[
+            "modify",
+            &original_text,
+            "-o",
+            &modified_text,
+            "--add",
+            "new.txt",
+            "--replace",
+            "data/a.txt=new.txt",
+            "--delete",
+            "data/b.txt",
+            "--json",
+        ],
+    );
+    assert!(
+        changed.status.success(),
+        "modify failed: {}",
+        text(&changed.stderr)
+    );
+    assert!(text(&changed.stdout).contains("\"operation\":\"modify\""));
+    assert!(text(&changed.stdout).contains("\"entries\":3"));
+    assert!(text(&changed.stdout).contains("\"added\":1"));
+    assert!(text(&changed.stdout).contains("\"replaced\":1"));
+    assert!(text(&changed.stdout).contains("\"deleted\":1"));
+    assert_eq!(fs::read(&original).unwrap(), original_bytes);
+
+    let listed = run(&["list", &modified_text]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert!(text(&listed.stdout).contains("data/a.txt"));
+    assert!(text(&listed.stdout).contains("new.txt"));
+    assert!(!text(&listed.stdout).contains("data/b.txt"));
+    let tested = run(&["test", &modified_text]);
+    assert!(tested.status.success(), "{}", text(&tested.stderr));
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create modify output dir");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run(&["extract", "-C", &out_text, &modified_text]);
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    assert_eq!(
+        fs::read(out.join("data").join("a.txt")).unwrap(),
+        b"charlie"
+    );
+    assert_eq!(fs::read(out.join("new.txt")).unwrap(), b"charlie");
+
+    let conflict = run_in(
+        &work,
+        &[
+            "modify",
+            &original_text,
+            "-o",
+            &modified_text,
+            "--add",
+            "new.txt",
+        ],
+    );
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(text(&conflict.stderr).contains("[already-exists]"));
+    let overwritten = run_in(
+        &work,
+        &[
+            "modify",
+            &original_text,
+            "-o",
+            &modified_text,
+            "--delete",
+            "data/b.txt",
+            "--overwrite",
+        ],
+    );
+    assert!(
+        overwritten.status.success(),
+        "{}",
+        text(&overwritten.stderr)
+    );
+
+    let missing = run_in(
+        &work,
+        &[
+            "modify",
+            &original_text,
+            "-o",
+            "../missing.zip",
+            "--delete",
+            "absent",
+        ],
+    );
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(text(&missing.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("missing.zip").exists());
+    let duplicate = run_in(
+        &work,
+        &[
+            "modify",
+            &original_text,
+            "-o",
+            "../duplicate.zip",
+            "--delete",
+            "data/b.txt",
+            "--replace",
+            "data/b.txt=new.txt",
+        ],
+    );
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert!(!temp.path().join("duplicate.zip").exists());
+
+    let existing_add = run_in(
+        &work,
+        &[
+            "modify",
+            &original_text,
+            "-o",
+            "../existing-add.zip",
+            "--add",
+            "data/a.txt",
+        ],
+    );
+    assert_eq!(existing_add.status.code(), Some(2));
+    assert!(text(&existing_add.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("existing-add.zip").exists());
+
+    let inplace = temp.path().join("inplace.zip");
+    fs::copy(&original, &inplace).unwrap();
+    let inplace_text = inplace.to_string_lossy().into_owned();
+    let replaced_in_place = run_in(
+        &work,
+        &[
+            "modify",
+            &inplace_text,
+            "-o",
+            &inplace_text,
+            "--add",
+            "new.txt",
+            "--overwrite",
+        ],
+    );
+    assert!(
+        replaced_in_place.status.success(),
+        "{}",
+        text(&replaced_in_place.stderr)
+    );
+    assert!(run(&["test", &inplace_text]).status.success());
+    assert!(text(&run(&["list", &inplace_text]).stdout).contains("new.txt"));
+
+    fs::write(temp.path().join("pass.txt"), b"modify-secret\n").expect("write password");
+    let encrypted = run_in(
+        &work,
+        &[
+            "create",
+            "--password-file",
+            "../pass.txt",
+            "-o",
+            "../encrypted.zip",
+            "data",
+        ],
+    );
+    assert!(encrypted.status.success(), "{}", text(&encrypted.stderr));
+    let encrypted_modify = run_in(
+        &work,
+        &[
+            "modify",
+            &temp.path().join("encrypted.zip").to_string_lossy(),
+            "-o",
+            "../encrypted-modified.zip",
+            "--delete",
+            "data/a.txt",
+        ],
+    );
+    assert_eq!(encrypted_modify.status.code(), Some(1));
+    assert!(text(&encrypted_modify.stderr).contains("[unsupported-feature]"));
+    assert!(!temp.path().join("encrypted-modified.zip").exists());
+}
+
+#[test]
 /// Full 7z CLI round trip: inferred/explicit creation, COPY and LZMA2 levels,
 /// listing/info/test, extraction, no-overwrite/overwrite, reproducibility and
 /// empty files/directories.

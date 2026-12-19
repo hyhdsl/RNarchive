@@ -10,6 +10,7 @@ RNarchive supports ZIP archives alongside 7z and the tar family. This is an earl
 
 ```sh
 rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--zip-strategy auto|store|deflate] [--reproducible] [--addpassword | --password-file PATH] [--volume-size SIZE] [--overwrite] <inputs...>
+rnarchive modify <archive.zip> -o ../out.zip [--add INPUT]... [--replace NAME=FILE]... [--delete NAME]... [--zip-name-encoding <encoding>]
 rnarchive extract [-C destination] [--overwrite] [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
 rnarchive list [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
 rnarchive info [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
@@ -17,6 +18,9 @@ rnarchive test [--password-file PATH] [--zip-name-encoding <encoding>] <archive.
 ```
 
 The archive format is detected from content, not from the filename. For `create`, the format is taken from `--format`, or inferred from `.zip` when omitted. Input paths must be relative to the current directory and must not contain `..`. The output parent directory must exist, and the output archive must not be inside an input directory or overwrite an input file.
+
+See [ZIP modification](modify.md) for the first-slice add/replace/delete
+semantics, logical deletion, limits and unsupported combinations.
 
 ## Create
 

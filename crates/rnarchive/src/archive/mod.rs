@@ -106,13 +106,14 @@ pub use xz::{
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipDeflateStrategy,
-    ZipEntry, ZipInfo, ZipNameEncoding, ZipReadOptions, ZipTime, create_zip, create_zip_file,
-    create_zip_file_with_control, create_zip_file_with_password, create_zip_volumes_with_control,
+    ZipEntry, ZipInfo, ZipModifyOp, ZipModifyOptions, ZipModifySummary, ZipNameEncoding,
+    ZipReadOptions, ZipTime, create_zip, create_zip_file, create_zip_file_with_control,
+    create_zip_file_with_password, create_zip_volumes_with_control,
     create_zip_volumes_with_password, create_zip_with_password, extract_zip_file,
     extract_zip_file_with_extract_options, extract_zip_file_with_options,
     extract_zip_file_with_options_and_password, extract_zip_volumes_with_extract_options,
     extract_zip_volumes_with_options_and_password, info_zip_volumes_with_options_and_password,
-    list_zip_volumes_with_options_and_password, test_zip_file_with_test_options,
+    list_zip_volumes_with_options_and_password, modify_zip_file, test_zip_file_with_test_options,
     test_zip_volumes_with_options_and_password, test_zip_volumes_with_test_options,
 };
 pub use zstd::{
