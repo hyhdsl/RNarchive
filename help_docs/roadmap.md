@@ -13,7 +13,7 @@ CLI still rejects the features listed there with explicit errors.
   WinZip AES AE-2 creation (AES-256) and AE-1/AE-2 read (AES-128/192/256),
   payload-only encryption with visible names, per-entry salts; raw
   `.zip.001` split volumes.
-- 7z: LZMA2/COPY plus BZip2/Deflate/PPMd creation via `--7z-codec`; AES-256
+ - 7z: LZMA/LZMA2/COPY plus BZip2/Deflate/PPMd creation via `--7z-codec`; AES-256
   payload encryption and optional header encryption via
   `--addpassword`/`--password-file`; documented
   codec/filter whitelist for reading; optional solid blocks and BCJ/Delta

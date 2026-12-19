@@ -17,7 +17,7 @@ the linked guides.
 | Format | create | extract | list | info | test | Creation defaults and boundaries |
 | --- | --- | --- | --- | --- | --- | --- |
 | ZIP | yes | yes | yes | yes | yes | Store/Deflate, default level 6, ZIP64; optional read-only legacy name encoding; WinZip AES AE-2 create (AES-256) and AE-1/AE-2 read (AES-128/192/256), payload-only encryption. See [ZIP usage](zip.md). |
-| 7z | yes | yes | yes | yes | yes | LZMA2 level 6 default, fixed 16 MiB dictionary; level 0 is COPY; `--7z-codec` can select BZip2/Deflate/PPMd; optional solid blocks and repeatable BCJ/Delta filter chains; AES-256 payload encryption with optional header encryption via `--addpassword`/`--password-file`. See [7z usage](sevenz.md). |
+| 7z | yes | yes | yes | yes | yes | LZMA2 level 6 default, fixed 16 MiB dictionary; LZMA2 level 0 is COPY; `--7z-codec` can select LZMA/BZip2/Deflate/PPMd; optional solid blocks and repeatable BCJ/Delta filter chains; AES-256 payload encryption with optional header encryption via `--addpassword`/`--password-file`. See [7z usage](sevenz.md). |
 | tar | yes | yes | yes | yes | yes | No compression level; ustar with a bounded PAX subset and GNU long names. See [tar and gzip usage](tar-gzip.md). |
 | tar.gz | yes | yes | yes | yes | yes | gzip level 6 default, fixed header fields. |
 | gzip | yes | yes | yes | yes | yes | Standalone single-file gzip: one regular file input, default Deflate level 6, fixed gzip header, no stored original filename. See [standalone gzip](gzip.md). |
