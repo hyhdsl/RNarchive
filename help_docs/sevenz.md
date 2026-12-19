@@ -62,6 +62,8 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   corruption.
 - Solid, codec and BCJ/Delta filter options combine with payload encryption;
   the effective coder order is filter -> compressor -> AES-256.
+- `--reproducible` cannot be combined with 7z encryption because the AES
+  salt/IV are random; that combination is a usage error.
 - Regular files and directories are collected with the same sorting, traversal,
   no-follow, output-containment and source-snapshot checks as ZIP. Source files
   are reopened and checked before/after reading.

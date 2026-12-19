@@ -4,9 +4,10 @@
 //!
 //! Supported: Store, raw Deflate, ZIP64, UTF-8 names, CP437 name fallback,
 //! explicit legacy-name encodings on read (ADR-0005), regular files,
-//! directories, and per-entry CRC-32 verification.
-//! Unsupported: encryption, multi-disk archives, prefixed/SFX archives,
-//! Deflate64 and other methods, links and special entries.
+//! directories, per-entry CRC-32 verification, and WinZip AES AE-1/AE-2
+//! encryption (AES-128/192/256 read; AES-256 AE-2 creation).
+//! Unsupported: multi-disk archives, prefixed/SFX archives, Deflate64 and
+//! other methods, links and special entries, and ZipCrypto/strong encryption.
 //!
 //! # Reader trust model
 //!
@@ -27,17 +28,21 @@
 //! decoder and a counting/CRC sink. The sink enforces the declared
 //! uncompressed size; output, size and CRC must all agree before metadata is
 //! applied and `PendingFile::commit` publishes the file. `test` uses the same
-//! path with an `io::sink()`. CRC-32 is an integrity check, not authenticity.
+//! path with an `io::sink()`. CRC-32 is an integrity check, not authenticity;
+//! WinZip AES entries additionally verify a per-entry HMAC-SHA1 authentication
+//! code (and AE-1 also checks its plaintext CRC).
 //!
 //! # Writer model
 //!
 //! The writer is seek-based: it reserves a local header, streams either Store
 //! or raw Deflate, falls back to Store (rewind/truncate) when Deflate did not
-//! shrink the file, patches the local header, and finally writes all central
+//! shrink an unencrypted file, patches the local header, and finally writes all central
 //! records plus the EOCD (with ZIP64 records only when needed). No data
 //! descriptor is emitted. Output is always supplied as an uncommitted
 //! `PendingFile`, so a writer error leaves only a temporary file that Drop
-//! removes. Names are UTF-8 only in this profile.
+//! removes. Names are UTF-8 only in this profile. Encrypted entries wrap the
+//! selected Store/Deflate payload in WinZip AES-256 AE-2 metadata and a fresh
+//! salt; encryption removes the Deflate-shrink fallback for those entries.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -56,6 +61,9 @@ use rnarchive_kernels::Crc32;
 
 use crate::archive::cp437;
 use crate::archive::source::{SourceEntry, collect_sources, validate_output_path};
+use crate::archive::zip_aes::{
+    AES_EXTRA_ID, METHOD_AES, STRENGTH_256, ZipAesDecryptReader, ZipAesEncryptWriter, ZipAesInfo,
+};
 use crate::{CancelToken, EntryKind, ErrorCode, Limits, RnError};
 
 // Record signatures (little-endian four-byte values at the start of each record).
@@ -71,8 +79,6 @@ const ZIP64_EOCD_SIGNATURE: u32 = 0x0606_4b50;
 const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
 /// Extra-field header ID carrying ZIP64 uncompressed/compressed sizes and offsets.
 const ZIP64_EXTRA_ID: u16 = 0x0001;
-/// WinZip AES extra-field header ID; always rejected in this profile.
-const AES_EXTRA_ID: u16 = 0x9901;
 /// PKWARE strong-encryption extra-field header ID; always rejected.
 const STRONG_ENCRYPTION_EXTRA_ID: u16 = 0x0017;
 /// Info-ZIP Unicode Path extra field; accepted only when bit 11 is also set.
@@ -81,10 +87,12 @@ const UNICODE_PATH_EXTRA_ID: u16 = 0x7075;
 const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 /// General-purpose flag bit 11: filename bytes are UTF-8.
 const FLAG_UTF8: u16 = 0x0800;
+/// General-purpose flag bit 0: the entry is encrypted (WinZip AES here).
+const FLAG_ENCRYPTED: u16 = 0x0001;
 /// Flags accepted by this profile: descriptor + UTF-8 + the two Deflate hint
-/// bits. Encryption (bit 0), patched data, strong encryption and unknown bits
-/// are outside the whitelist and rejected as a group.
-const ALLOWED_FLAGS: u16 = FLAG_DATA_DESCRIPTOR | FLAG_UTF8 | 0x0006;
+/// bits, plus bit 0 only for entries that pass the AES method/extra checks.
+/// Patched data, strong encryption and unknown bits are outside the whitelist.
+const ALLOWED_FLAGS: u16 = FLAG_DATA_DESCRIPTOR | FLAG_UTF8 | FLAG_ENCRYPTED | 0x0006;
 /// Compression method 0: stored (uncompressed) bytes.
 const METHOD_STORE: u16 = 0;
 /// Compression method 8: raw Deflate stream.
@@ -489,6 +497,8 @@ pub struct ZipEntry {
     unix_mode: Option<u32>,
     /// Whether any central-directory field required ZIP64 extras/sentinels.
     uses_zip64: bool,
+    /// WinZip AES metadata when the entry uses method 99; `None` otherwise.
+    aes: Option<ZipAesInfo>,
 }
 
 impl ZipEntry {
@@ -505,9 +515,17 @@ impl ZipEntry {
         self.kind
     }
 
-    /// Returns the compression method ID (0 Store or 8 Deflate for accepted entries).
+    /// Returns the actual compression method (0 Store or 8 Deflate).
+    ///
+    /// For AES-encrypted entries this is the value from the 0x9901 extra
+    /// field; the ZIP header's method 99 is the encryption wrapper.
     pub const fn method(&self) -> u16 {
         self.method
+    }
+
+    /// Returns whether the entry is WinZip AES encrypted.
+    pub const fn is_encrypted(&self) -> bool {
+        self.aes.is_some()
     }
 
     /// Returns the declared uncompressed size.
@@ -561,7 +579,6 @@ impl ZipEntry {
 /// metadata is validated in `open`; payload bytes are still untrusted until
 /// `copy_entry` verifies size and CRC. `entries` is kept in central-directory
 /// order and has unique normalized paths.
-#[derive(Debug)]
 pub struct ZipArchive<R> {
     /// Seekable archive input used for random access to headers/payloads.
     reader: R,
@@ -571,6 +588,26 @@ pub struct ZipArchive<R> {
     zip64: bool,
     /// Archive comment length from the validated EOCD.
     comment_length: u16,
+    /// Password supplied when opening; empty when none was provided.
+    ///
+    /// Kept only so `test`/`extract` can decrypt entries. `Debug` is manual
+    /// below and redacts this field so diagnostics never print the secret.
+    password: String,
+    /// Whether `password` was non-empty.
+    password_present: bool,
+}
+
+impl<R> fmt::Debug for ZipArchive<R> {
+    /// Redacts the password while retaining the previous diagnostic fields.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ZipArchive")
+            .field("entries", &self.entries)
+            .field("zip64", &self.zip64)
+            .field("comment_length", &self.comment_length)
+            .field("password_present", &self.password_present)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: Read + Seek> ZipArchive<R> {
@@ -601,8 +638,23 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// names still pass `SafePath`, duplicate detection and all limits.
     /// `options` defaults to CP437 fallback when `name_encoding` is `None`.
     pub fn open_with_options(
+        reader: R,
+        options: &ZipReadOptions,
+        limits: &Limits,
+    ) -> Result<Self, RnError> {
+        Self::open_with_options_and_password(reader, options, "", limits)
+    }
+
+    /// Opens a ZIP archive with an explicit UTF-8 password.
+    ///
+    /// Metadata (including names) remains readable without a password; the
+    /// password is validated lazily when `test`/`extract` reaches an
+    /// encrypted entry. This mirrors WinZip AES, where filenames are visible
+    /// and only file payloads are encrypted.
+    pub fn open_with_options_and_password(
         mut reader: R,
         options: &ZipReadOptions,
+        password: &str,
         limits: &Limits,
     ) -> Result<Self, RnError> {
         let archive_len = reader
@@ -734,6 +786,8 @@ impl<R: Read + Seek> ZipArchive<R> {
                 entries: Vec::new(),
                 zip64,
                 comment_length,
+                password: password.to_owned(),
+                password_present: !password.is_empty(),
             });
         }
 
@@ -808,11 +862,11 @@ impl<R: Read + Seek> ZipArchive<R> {
                 return Err(RnError::new(
                     ErrorCode::UnsupportedFeature,
                     format!(
-                        "unsupported ZIP flags 0x{flags:04x} (encryption or patching is not supported)"
+                        "unsupported ZIP flags 0x{flags:04x} (patching, strong encryption or unknown bits are not supported)"
                     ),
                 ));
             }
-            if method != METHOD_STORE && method != METHOD_DEFLATE {
+            if method != METHOD_STORE && method != METHOD_DEFLATE && method != METHOD_AES {
                 return Err(RnError::new(
                     ErrorCode::UnsupportedMethod,
                     format!("ZIP compression method {method} is not supported"),
@@ -838,6 +892,8 @@ impl<R: Read + Seek> ZipArchive<R> {
                 needs_disk,
                 flags & FLAG_UTF8 != 0,
             )?;
+            let aes = extra.aes;
+            let method = resolve_zip_method(flags, method, aes, crc)?;
             let uncompressed_size = if needs_uncompressed {
                 extra
                     .uncompressed
@@ -924,6 +980,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                 modified,
                 unix_mode,
                 uses_zip64: needs_uncompressed || needs_compressed || needs_offset || needs_disk,
+                aes,
             });
         }
         // A count that finished before EOF leaves unparsed central bytes; a
@@ -945,6 +1002,8 @@ impl<R: Read + Seek> ZipArchive<R> {
             entries,
             zip64,
             comment_length,
+            password: password.to_owned(),
+            password_present: !password.is_empty(),
         })
     }
 
@@ -954,6 +1013,15 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// `test`/`extract`.
     pub fn entries(&self) -> &[ZipEntry] {
         &self.entries
+    }
+
+    /// Returns whether any entry carries WinZip AES encryption.
+    ///
+    /// ZIP AES encrypts payloads only; names stay visible, so metadata
+    /// commands remain usable without a password while `test`/`extract` need
+    /// one for these entries.
+    pub fn requires_password_for_content(&self) -> bool {
+        self.entries.iter().any(|entry| entry.aes.is_some())
     }
 
     /// Returns archive-level summary information.
@@ -989,7 +1057,10 @@ impl<R: Read + Seek> ZipArchive<R> {
     /// to each entry explicitly, so a test can be followed by extraction.
     pub fn test(&mut self, cancel: &CancelToken) -> Result<TestSummary, RnError> {
         let Self {
-            reader, entries, ..
+            reader,
+            entries,
+            password,
+            ..
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
@@ -997,7 +1068,7 @@ impl<R: Read + Seek> ZipArchive<R> {
         for entry in entries.iter() {
             cancel.check()?;
             if entry.kind == EntryKind::File {
-                copy_entry(reader, entry, &mut sink, cancel)?;
+                copy_entry(reader, entry, &mut sink, cancel, password)?;
                 files += 1;
                 bytes = bytes
                     .checked_add(entry.uncompressed_size)
@@ -1024,7 +1095,10 @@ impl<R: Read + Seek> ZipArchive<R> {
         cancel: &CancelToken,
     ) -> Result<ExtractSummary, RnError> {
         let Self {
-            reader, entries, ..
+            reader,
+            entries,
+            password,
+            ..
         } = self;
         let mut files = 0_u64;
         let mut bytes = 0_u64;
@@ -1037,7 +1111,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                     }
                     EntryKind::File => {
                         let mut pending = target.create_file(&entry.path, overwrite)?;
-                        copy_entry(reader, entry, &mut pending, cancel)?;
+                        copy_entry(reader, entry, &mut pending, cancel, password)?;
                         apply_metadata(&pending, entry)?;
                         pending.commit()?;
                         files += 1;
@@ -1110,9 +1184,38 @@ pub fn create_zip(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<CreateSummary, RnError> {
+    create_zip_with_password(output, sources, options, None, cancel, limits)
+}
+
+/// Creates a ZIP archive, optionally encrypting every regular file with
+/// WinZip AES-256 AE-2.
+///
+/// Directories remain unencrypted (the WinZip recommendation), while
+/// zero-length files are encrypted with the normal salt/verifier/auth-code
+/// overhead. AE-2 stores zero in the ZIP CRC field; the HMAC-SHA1
+/// authentication code is the integrity check. A password is never stored in
+/// [`ZipCreateOptions`], which remains safe to debug/log. For encrypted files
+/// the writer uses the selected Store/Deflate method without the unencrypted
+/// "Deflate did not shrink" fallback, because the encrypted payload cannot be
+/// compared meaningfully before committing to the method; salts are freshly
+/// generated for every file.
+pub fn create_zip_with_password(
+    output: &mut PendingFile,
+    sources: &[SourceEntry],
+    options: &ZipCreateOptions,
+    password: Option<&str>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<CreateSummary, RnError> {
     if options.level > 9 {
         return Err(RnError::usage(
             "ZIP compression level must be between 0 and 9",
+        ));
+    }
+    let encryption_password = password.filter(|password| !password.is_empty());
+    if options.reproducible && encryption_password.is_some() {
+        return Err(RnError::usage(
+            "--reproducible cannot be combined with ZIP encryption because each salt is random",
         ));
     }
     // The PendingFile is freshly created, but make the contract explicit:
@@ -1146,7 +1249,10 @@ pub fn create_zip(
                     dos_date,
                     dos_time,
                     name_bytes,
-                    false,
+                    LocalHeaderExtras {
+                        zip64: false,
+                        aes: None,
+                    },
                 )?;
                 records.push(CentralRecord {
                     name,
@@ -1159,6 +1265,7 @@ pub fn create_zip(
                     local_header_offset: local_offset,
                     unix_mode: DEFAULT_DIRECTORY_MODE,
                     zip64: false,
+                    aes: None,
                 });
             }
             EntryKind::File => {
@@ -1167,10 +1274,19 @@ pub fn create_zip(
                 if name_bytes.len() > usize::from(u16::MAX) {
                     return Err(policy_error("ZIP entry name is too long"));
                 }
-                // ZIP64 decision is based on the source's snapshot size; a
-                // file whose final size crossed the limit during the read is
-                // already rejected as changed.
-                let zip64 = source.size >= ZIP64_U32_LIMIT;
+                // ZIP64 decision is based on the source snapshot. Encrypted
+                // entries reserve a conservative bound for AES overhead plus
+                // possible Deflate expansion because encrypted files do not
+                // take the shrink-or-fallback path.
+                let encrypted = encryption_password.is_some();
+                let aes_overhead = ZipAesInfo::new_ae2(STRENGTH_256, METHOD_STORE).overhead();
+                let zip64 = source.size >= ZIP64_U32_LIMIT
+                    || (encrypted
+                        && source
+                            .size
+                            .saturating_add(source.size / 16)
+                            .saturating_add(aes_overhead)
+                            >= ZIP64_U32_LIMIT);
                 // Zero-length files never benefit from Deflate; level 0 is the
                 // explicit Store request. Other files optimistically try Deflate.
                 let initial_method = if options.level == 0 || source.size == 0 {
@@ -1180,21 +1296,57 @@ pub fn create_zip(
                 };
                 write_local_header(
                     output,
-                    if zip64 { 45 } else { 20 },
-                    initial_method,
+                    if encrypted {
+                        51
+                    } else if zip64 {
+                        45
+                    } else {
+                        20
+                    },
+                    if encrypted {
+                        METHOD_AES
+                    } else {
+                        initial_method
+                    },
                     dos_date,
                     dos_time,
                     name_bytes,
-                    zip64,
+                    LocalHeaderExtras {
+                        zip64,
+                        aes: encrypted.then(|| ZipAesInfo::new_ae2(STRENGTH_256, initial_method)),
+                    },
                 )?;
                 // The header is reserved before data so its offset is known for
                 // central records; data_start is also the rewind point for the
                 // Store fallback below.
                 let data_start = output.stream_position()?;
-                let (method, crc32, written, compressed_size) = if initial_method == METHOD_DEFLATE
-                {
+                let aes = encrypted.then(|| ZipAesInfo::new_ae2(STRENGTH_256, initial_method));
+                let (method, crc32, written, compressed_size) = if let Some(aes) = aes {
+                    // `aes` is Copy; the same metadata was written to the
+                    // local header above. The streaming writer emits
+                    // salt/verifier/authentication around compressed bytes.
+                    let password = encryption_password.expect("encrypted mode has a password");
+                    let mut encryptor = ZipAesEncryptWriter::new(&mut *output, password, aes)?;
+                    let (_source_crc32, written, _ciphertext_len) =
+                        if initial_method == METHOD_DEFLATE {
+                            deflate_source(&mut encryptor, source, options.level, cancel)?
+                        } else {
+                            let (crc32, written) = store_source(&mut encryptor, source, cancel)?;
+                            (crc32, written, written)
+                        };
+                    let (_, ciphertext_len) = encryptor.finish()?;
+                    let compressed_size = aes
+                        .overhead()
+                        .checked_add(ciphertext_len)
+                        .ok_or_else(|| limit_error("encrypted ZIP entry size overflows"))?;
+                    // AE-2 deliberately stores zero in the ZIP CRC field; the
+                    // HMAC authentication code covers the ciphertext, and the
+                    // CRC is not stored. Keep the computed CRC only in memory
+                    // for source accounting here.
+                    (initial_method, 0, written, compressed_size)
+                } else if initial_method == METHOD_DEFLATE {
                     let (crc32, written, compressed) =
-                        deflate_source(output, source, options.level, data_start, cancel)?;
+                        deflate_source(output, source, options.level, cancel)?;
                     // Deflate that did not shrink the payload is discarded: rewind
                     // to the reserved data area, truncate the encoded tail, and
                     // rewrite the original bytes as Store so the header's method
@@ -1227,7 +1379,7 @@ pub fn create_zip(
                         header_offset: local_offset,
                         name_len: name_bytes.len(),
                         zip64,
-                        method,
+                        method: if aes.is_some() { METHOD_AES } else { method },
                         crc32,
                         compressed_size,
                         uncompressed_size: written,
@@ -1258,6 +1410,7 @@ pub fn create_zip(
                         DEFAULT_FILE_MODE
                     },
                     zip64,
+                    aes,
                 });
             }
         }
@@ -1369,6 +1522,30 @@ pub fn create_zip_file(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<CreateSummary, RnError> {
+    create_zip_file_with_password(
+        output_path,
+        inputs,
+        overwrite,
+        options,
+        None,
+        cancel,
+        limits,
+    )
+}
+
+/// Creates a ZIP archive file with an optional WinZip AES password.
+///
+/// Composition is identical to [`create_zip_file`]; the password is passed
+/// only to [`create_zip_with_password`] and is never placed in options.
+pub fn create_zip_file_with_password(
+    output_path: &Path,
+    inputs: &[PathBuf],
+    overwrite: bool,
+    options: &ZipCreateOptions,
+    password: Option<&str>,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<CreateSummary, RnError> {
     validate_output_path(output_path, inputs)?;
     let sources = collect_sources(inputs, limits)?;
     let file_name = output_path
@@ -1381,7 +1558,8 @@ pub fn create_zip_file(
     let safe_name = SafePath::parse(Path::new(file_name))?;
     let target = TargetDir::open(parent)?;
     let mut pending = target.create_file(&safe_name, overwrite)?;
-    let summary = create_zip(&mut pending, &sources, options, cancel, limits)?;
+    let summary =
+        create_zip_with_password(&mut pending, &sources, options, password, cancel, limits)?;
     pending.commit()?;
     Ok(summary)
 }
@@ -1425,13 +1603,38 @@ pub fn extract_zip_file_with_options(
     cancel: &CancelToken,
     limits: &Limits,
 ) -> Result<ExtractSummary, RnError> {
+    extract_zip_file_with_options_and_password(
+        archive_path,
+        destination,
+        overwrite,
+        options,
+        "",
+        cancel,
+        limits,
+    )
+}
+
+/// Opens a ZIP archive with explicit read options and an AES password.
+///
+/// Empty passwords are valid for unencrypted archives. For encrypted entries
+/// the password is verified per entry while streaming; wrong or missing
+/// passwords fail before any entry is committed.
+pub fn extract_zip_file_with_options_and_password(
+    archive_path: &Path,
+    destination: &Path,
+    overwrite: bool,
+    options: &ZipReadOptions,
+    password: &str,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<ExtractSummary, RnError> {
     let file = File::open(archive_path).map_err(|error| {
         io_failure(
             &format!("failed to open archive '{}'", archive_path.display()),
             error,
         )
     })?;
-    let mut archive = ZipArchive::open_with_options(file, options, limits)?;
+    let mut archive = ZipArchive::open_with_options_and_password(file, options, password, limits)?;
     let target = TargetDir::open(destination)?;
     archive.extract(&target, overwrite, cancel)
 }
@@ -1453,6 +1656,9 @@ struct CentralRecord {
     local_header_offset: u64,
     unix_mode: u32,
     zip64: bool,
+    /// WinZip AES metadata for encrypted entries; `None` for directories and
+    /// unencrypted files. `method` remains the actual Store/Deflate method.
+    aes: Option<ZipAesInfo>,
 }
 
 /// Values to write back into a reserved local header after payload creation.
@@ -1469,19 +1675,27 @@ struct LocalPatch {
     uncompressed_size: u64,
 }
 
+/// Optional extra records/flags for a reserved local header.
+///
+/// Grouped to keep the header-writing call readable: ZIP64 and WinZip AES can
+/// coexist, and both affect the extra length and version-needed value.
+struct LocalHeaderExtras {
+    zip64: bool,
+    aes: Option<ZipAesInfo>,
+}
+
 /// Streams one source file through raw Deflate while computing CRC-32.
 ///
-/// Returns `(crc32, uncompressed_bytes, compressed_bytes)`. The source is
+/// Returns `(crc32, uncompressed_bytes, compressed_bytes)` for any `Write`
+/// destination (plain `PendingFile` or an AES-encrypting writer). The source is
 /// reopened, its metadata is compared with the collection snapshot before and
 /// after reading, bytes are counted with checked arithmetic, and a file that
 /// grows beyond its snapshot is rejected immediately. Cancellation is polled
-/// before every read/chunk. The output cursor is left immediately after the
-/// Deflate stream at `data_start + compressed_bytes`.
-fn deflate_source(
-    output: &mut PendingFile,
+/// before every read/chunk.
+fn deflate_source<W: Write>(
+    output: &mut W,
     source: &SourceEntry,
     level: u8,
-    data_start: u64,
     cancel: &CancelToken,
 ) -> Result<(u32, u64, u64), RnError> {
     let mut file = File::open(&source.fs_path).map_err(|error| {
@@ -1494,11 +1708,12 @@ fn deflate_source(
     let mut crc = Crc32::new();
     let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
     let mut written = 0_u64;
+    let mut counter = CountingWriter::new(&mut *output);
     {
         // Borrow the PendingFile for the encoder lifetime so `finish()` can
         // flush the Deflate trailer; the payload offset/size is measured after
         // the scope ends and the output cursor is visible again.
-        let mut encoder = DeflateEncoder::new(&mut *output, Compression::new(u32::from(level)));
+        let mut encoder = DeflateEncoder::new(&mut counter, Compression::new(u32::from(level)));
         loop {
             cancel.check()?;
             let count = file.read(&mut buffer).map_err(read_failure)?;
@@ -1516,11 +1731,42 @@ fn deflate_source(
         }
         encoder.finish().map_err(write_failure)?;
     }
+    let output_bytes = counter.bytes;
     // The original open handle is re-inspected after the read; this catches
     // in-place truncation/extension or mtime changes between snapshot and EOF.
     verify_source_after_read(source, &file.metadata().map_err(read_failure)?, written)?;
-    let end = output.stream_position()?;
-    Ok((crc.finalize(), written, end - data_start))
+    Ok((crc.finalize(), written, output_bytes))
+}
+
+/// Minimal counting adapter used to measure compressed payload bytes while
+/// streaming into either a normal file or an AES-encrypting writer.
+struct CountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    bytes: u64,
+}
+
+impl<'a, W: Write> CountingWriter<'a, W> {
+    /// Wraps `inner` with a zeroed byte counter.
+    fn new(inner: &'a mut W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    /// Writes through and counts the bytes accepted by the destination.
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buffer)?;
+        self.bytes = self
+            .bytes
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::other("ZIP compressed size overflow"))?;
+        Ok(count)
+    }
+
+    /// Flushes the wrapped destination.
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Streams one source file as uncompressed bytes while computing CRC-32.
@@ -1529,8 +1775,8 @@ fn deflate_source(
 /// the payload. Like [`deflate_source`], it verifies the reopened file against
 /// the collection snapshot before and after reading and checks cancellation per
 /// chunk. It is used both for level 0 and for Deflate fallback.
-fn store_source(
-    output: &mut PendingFile,
+fn store_source<W: Write>(
+    output: &mut W,
     source: &SourceEntry,
     cancel: &CancelToken,
 ) -> Result<(u32, u64), RnError> {
@@ -1604,12 +1850,15 @@ fn verify_source_after_read(
     Ok(())
 }
 
-/// Writes a local file header placeholder and UTF-8 name (plus optional ZIP64 extra).
+/// Writes a local file header placeholder and UTF-8 name (plus optional ZIP64
+/// and WinZip AES extras).
 ///
 /// CRC-32 and sizes are written as zero (or 0xFFFFFFFF for ZIP64) and later
 /// patched by [`patch_local_header`]. Bit 11 is always set (the writer accepts
 /// only UTF-8 names), and the ZIP64 extra reserves both 64-bit size fields in
-/// uncompressed-then-compressed order. General-purpose flags never include a
+/// uncompressed-then-compressed order. AES entries also set flag bit 0 and
+/// append the 0x9901 extra (vendor AE-2, strength, actual compression method);
+/// the fixed method field remains 99. General-purpose flags never include a
 /// data descriptor because the writer later seeks back to patch.
 fn write_local_header(
     output: &mut PendingFile,
@@ -1618,12 +1867,17 @@ fn write_local_header(
     dos_date: u16,
     dos_time: u16,
     name: &[u8],
-    zip64: bool,
+    extras: LocalHeaderExtras,
 ) -> Result<(), RnError> {
+    let LocalHeaderExtras { zip64, aes } = extras;
     let mut header = [0_u8; 30];
     put_u32(&mut header, 0, LFH_SIGNATURE);
     put_u16(&mut header, 4, version_needed);
-    put_u16(&mut header, 6, FLAG_UTF8);
+    put_u16(
+        &mut header,
+        6,
+        FLAG_UTF8 | if aes.is_some() { FLAG_ENCRYPTED } else { 0 },
+    );
     put_u16(&mut header, 8, method);
     put_u16(&mut header, 10, dos_time);
     put_u16(&mut header, 12, dos_date);
@@ -1631,7 +1885,11 @@ fn write_local_header(
     put_u32(&mut header, 18, if zip64 { u32::MAX } else { 0 });
     put_u32(&mut header, 22, if zip64 { u32::MAX } else { 0 });
     put_u16(&mut header, 26, name.len() as u16);
-    put_u16(&mut header, 28, if zip64 { 20 } else { 0 });
+    put_u16(
+        &mut header,
+        28,
+        if zip64 { 20 } else { 0 } + if aes.is_some() { 11 } else { 0 },
+    );
     output.write_all(&header).map_err(write_failure)?;
     output.write_all(name).map_err(write_failure)?;
     if zip64 {
@@ -1640,6 +1898,13 @@ fn write_local_header(
         put_u16(&mut extra, 2, 16);
         put_u64(&mut extra, 4, 0);
         put_u64(&mut extra, 12, 0);
+        output.write_all(&extra).map_err(write_failure)?;
+    }
+    if let Some(aes) = aes {
+        let mut extra = [0_u8; 11];
+        put_u16(&mut extra, 0, AES_EXTRA_ID);
+        put_u16(&mut extra, 2, 7);
+        extra[4..11].copy_from_slice(&aes.to_payload());
         output.write_all(&extra).map_err(write_failure)?;
     }
     Ok(())
@@ -1709,37 +1974,62 @@ fn write_central_record(output: &mut PendingFile, record: &CentralRecord) -> Res
     let need_u64_uncompressed = record.uncompressed_size >= ZIP64_U32_LIMIT;
     let need_u64_compressed = record.compressed_size >= ZIP64_U32_LIMIT;
     let need_u64_offset = record.local_header_offset >= ZIP64_U32_LIMIT;
-    let mut extra = [0_u8; 28];
-    let mut extra_len = 4_usize;
-    if need_u64_uncompressed {
-        extra[extra_len..extra_len + 8].copy_from_slice(&record.uncompressed_size.to_le_bytes());
-        extra_len += 8;
-    }
-    if need_u64_compressed {
-        extra[extra_len..extra_len + 8].copy_from_slice(&record.compressed_size.to_le_bytes());
-        extra_len += 8;
-    }
-    if need_u64_offset {
-        extra[extra_len..extra_len + 8].copy_from_slice(&record.local_header_offset.to_le_bytes());
-        extra_len += 8;
-    }
-    let has_extra = extra_len > 4;
-    if has_extra {
+    let mut extra = [0_u8; 40];
+    let mut extra_len = 0_usize;
+    let needs_zip64_extra = need_u64_uncompressed || need_u64_compressed || need_u64_offset;
+    if needs_zip64_extra {
+        extra_len = 4;
+        if need_u64_uncompressed {
+            extra[extra_len..extra_len + 8]
+                .copy_from_slice(&record.uncompressed_size.to_le_bytes());
+            extra_len += 8;
+        }
+        if need_u64_compressed {
+            extra[extra_len..extra_len + 8].copy_from_slice(&record.compressed_size.to_le_bytes());
+            extra_len += 8;
+        }
+        if need_u64_offset {
+            extra[extra_len..extra_len + 8]
+                .copy_from_slice(&record.local_header_offset.to_le_bytes());
+            extra_len += 8;
+        }
         put_u16(&mut extra, 0, ZIP64_EXTRA_ID);
         put_u16(&mut extra, 2, (extra_len - 4) as u16);
-    } else {
-        extra_len = 0;
     }
-    let version_needed = if record.zip64 || has_extra { 45 } else { 20 };
+    let encrypted = record.aes.is_some();
+    if let Some(aes) = record.aes {
+        // AES extra follows ZIP64 in the same central extra block; both local
+        // and central copies must be byte-identical semantically.
+        put_u16(&mut extra, extra_len, AES_EXTRA_ID);
+        put_u16(&mut extra, extra_len + 2, 7);
+        extra[extra_len + 4..extra_len + 11].copy_from_slice(&aes.to_payload());
+        extra_len += 11;
+    }
+    let has_extra = extra_len > 0;
+    let version_needed = if encrypted {
+        51
+    } else if record.zip64 || needs_zip64_extra {
+        45
+    } else {
+        20
+    };
     let mut header = [0_u8; 46];
     put_u32(&mut header, 0, CDH_SIGNATURE);
     put_u16(&mut header, 4, VERSION_MADE_BY);
     put_u16(&mut header, 6, version_needed);
-    put_u16(&mut header, 8, FLAG_UTF8);
-    put_u16(&mut header, 10, record.method);
+    put_u16(
+        &mut header,
+        8,
+        FLAG_UTF8 | if encrypted { FLAG_ENCRYPTED } else { 0 },
+    );
+    put_u16(
+        &mut header,
+        10,
+        if encrypted { METHOD_AES } else { record.method },
+    );
     put_u16(&mut header, 12, dos_time);
     put_u16(&mut header, 14, dos_date);
-    put_u32(&mut header, 16, record.crc32);
+    put_u32(&mut header, 16, if encrypted { 0 } else { record.crc32 });
     put_u32(
         &mut header,
         20,
@@ -1911,16 +2201,20 @@ struct Zip64Extra {
     compressed: Option<u64>,
     local_offset: Option<u64>,
     disk_start: Option<u32>,
+    /// Parsed WinZip AES metadata (0x9901), if present.
+    aes: Option<ZipAesInfo>,
 }
 
 /// Parses ZIP extra-field records while enforcing the security whitelist.
 ///
 /// Records are `(id:u16, len:u16, data[len])` with checked bounds. For ID 0x0001
 /// (ZIP64), only fields required by the caller's sentinel flags are read, in
-/// spec order (uncompressed, compressed, local offset, disk start). AES and
-/// strong-encryption records are rejected as unsupported; the Info-ZIP Unicode
-/// Path record is accepted only when the name is already flagged UTF-8 (so its
-/// contents cannot silently change path semantics in the legacy fallback).
+/// spec order (uncompressed, compressed, local offset, disk start). WinZip AES
+/// (0x9901) is parsed into `aes` and later cross-checked with flags/method and
+/// the local header; PKWARE strong encryption is rejected as unsupported. The
+/// Info-ZIP Unicode Path record is accepted only when the name is already
+/// flagged UTF-8 (so its contents cannot silently change path semantics in the
+/// legacy fallback).
 /// Unknown non-encryption extras are ignored, as permitted by the profile.
 fn parse_extra(
     extra: &[u8],
@@ -1966,9 +2260,15 @@ fn parse_extra(
             }
             // Encryption markers could otherwise be accepted by a reader that
             // treats the payload as ordinary compressed bytes.
-            AES_EXTRA_ID | STRONG_ENCRYPTION_EXTRA_ID => {
+            AES_EXTRA_ID => {
+                if result.aes.is_some() {
+                    return Err(corrupt("duplicate WinZip AES extra field"));
+                }
+                result.aes = Some(ZipAesInfo::parse(data)?);
+            }
+            STRONG_ENCRYPTION_EXTRA_ID => {
                 return Err(unsupported_feature(
-                    "encrypted ZIP entries are not supported",
+                    "PKWARE strong encryption is not supported",
                 ));
             }
             UNICODE_PATH_EXTRA_ID if !allow_unicode_path => {
@@ -1990,6 +2290,62 @@ fn read_extra_u64(data: &[u8], cursor: &mut usize) -> Result<u64, RnError> {
     let value = le_u64(data, *cursor);
     *cursor += 8;
     Ok(value)
+}
+
+/// Validates the encryption flag/method/AES-extra combination.
+///
+/// For encrypted entries the header method must be 99, bit 0 must be set, the
+/// 0x9901 extra must be present, and the actual method in that extra must be
+/// Store or Deflate. Conversely, AES metadata without method 99/bit 0 is
+/// rejected rather than interpreted as ordinary compressed data. AE-2 must
+/// store zero in the CRC field; AE-1 stores the plaintext CRC and keeps it for
+/// post-decompression verification.
+fn resolve_zip_method(
+    flags: u16,
+    header_method: u16,
+    aes: Option<ZipAesInfo>,
+    crc: u32,
+) -> Result<u16, RnError> {
+    let encrypted = flags & FLAG_ENCRYPTED != 0;
+    if encrypted {
+        if header_method != METHOD_AES {
+            return Err(unsupported_feature(
+                "non-AES ZIP encryption (ZipCrypto/other) is not supported",
+            ));
+        }
+        let info =
+            aes.ok_or_else(|| corrupt("encrypted ZIP entry is missing its AES extra field"))?;
+        if info.actual_method != METHOD_STORE && info.actual_method != METHOD_DEFLATE {
+            return Err(RnError::new(
+                ErrorCode::UnsupportedMethod,
+                format!(
+                    "ZIP AES actual compression method {} is not supported",
+                    info.actual_method
+                ),
+            ));
+        }
+        if info.vendor_version == crate::archive::zip_aes::VENDOR_VERSION_AE2 && crc != 0 {
+            return Err(corrupt("AE-2 entry has a non-zero ZIP CRC field"));
+        }
+        return Ok(info.actual_method);
+    }
+    if header_method == METHOD_AES {
+        return Err(corrupt(
+            "AES method 99 is present without the encryption flag",
+        ));
+    }
+    if aes.is_some() {
+        return Err(corrupt(
+            "WinZip AES extra field is present without AES encryption",
+        ));
+    }
+    if header_method != METHOD_STORE && header_method != METHOD_DEFLATE {
+        return Err(RnError::new(
+            ErrorCode::UnsupportedMethod,
+            format!("ZIP compression method {header_method} is not supported"),
+        ));
+    }
+    Ok(header_method)
 }
 
 /// Validates the local file header for one central-directory entry.
@@ -2026,7 +2382,12 @@ fn validate_local_header<R: Read + Seek>(
     let name_len = u64::from(le_u16(&fixed, 26));
     let extra_len = u64::from(le_u16(&fixed, 28));
     // Flags and method are security-relevant semantics, not optional hints.
-    if flags != entry.flags || method != entry.method {
+    let expected_method = if entry.aes.is_some() {
+        METHOD_AES
+    } else {
+        entry.method
+    };
+    if flags != entry.flags || method != expected_method {
         return Err(corrupt(
             "local file header flags or method conflict with the central directory",
         ));
@@ -2058,6 +2419,11 @@ fn validate_local_header<R: Read + Seek>(
         false,
         flags & FLAG_UTF8 != 0,
     )?;
+    if extra.aes != entry.aes {
+        return Err(corrupt(
+            "local WinZip AES extra field conflicts with the central directory",
+        ));
+    }
     let local_uncompressed = if needs_uncompressed {
         extra
             .uncompressed
@@ -2092,7 +2458,10 @@ fn validate_local_header<R: Read + Seek>(
             "local file header fields conflict with the central directory",
         ));
     }
-    if entry.method == METHOD_STORE && entry.compressed_size != entry.uncompressed_size {
+    if entry.method == METHOD_STORE
+        && entry.aes.is_none()
+        && entry.compressed_size != entry.uncompressed_size
+    {
         return Err(corrupt(
             "stored entry has different compressed and uncompressed sizes",
         ));
@@ -2164,61 +2533,54 @@ impl<'a, W: Write> EntrySink<'a, W> {
     }
 }
 
-/// Decodes and verifies one ZIP entry payload into `output`.
+/// Streams one WinZip AES-encrypted payload through decryption/decompression
+/// into `sink`.
 ///
-/// The reader is seeked to the validated `data_offset` and wrapped in a
-/// `take(compressed_size)` boundary so a misbehaving decoder can never read
-/// into the next structure. Store copies exactly the bounded range; Deflate
-/// uses raw `DeflateDecoder` and requires the decoder to consume the whole
-/// compressed range (trailing bytes inside the declared payload are rejected).
-/// After decoding, actual uncompressed size must equal the declaration and the
-/// incremental CRC-32 must equal the central value. On failure the caller's
-/// [`PendingFile`] is dropped/aborted by its owner; nothing is published.
-fn copy_entry<R: Read + Seek, W: Write>(
+/// The caller is positioned at the salt. The ciphertext boundary excludes the
+/// salt, verifier and ten-byte authentication code; `ZipAesDecryptReader`
+/// authenticates exactly that ciphertext. The outer [`EntrySink`] keeps the
+/// uncompressed-size and CRC checks (AE-1 only; AE-2 has no plaintext CRC).
+fn copy_encrypted_payload<R: Read + Seek, W: Write>(
     reader: &mut R,
     entry: &ZipEntry,
-    output: &mut W,
+    aes: ZipAesInfo,
+    password: &str,
+    sink: &mut EntrySink<'_, W>,
     cancel: &CancelToken,
 ) -> Result<(), RnError> {
-    cancel.check()?;
-    reader
-        .seek(SeekFrom::Start(entry.data_offset))
-        .map_err(|error| io_failure("failed to seek to entry data", error))?;
-    let mut sink = EntrySink::new(output, entry.uncompressed_size);
-    // `Take` enforces the compressed range even if a future codec tries to
-    // over-read; all reads below go through this bounded view.
-    let mut limited = reader.take(entry.compressed_size);
+    let ciphertext_len = entry
+        .compressed_size
+        .checked_sub(aes.overhead())
+        .ok_or_else(|| corrupt("encrypted entry is shorter than its AES overhead"))?;
+    let mut aes_reader = ZipAesDecryptReader::new(reader, password, aes, ciphertext_len)?;
+    let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
     match entry.method {
         METHOD_STORE => {
-            // Store is exactly the payload bytes; sizes must match before read.
-            if entry.compressed_size != entry.uncompressed_size {
+            if ciphertext_len != entry.uncompressed_size {
                 return Err(corrupt(
-                    "stored entry has different compressed and uncompressed sizes",
+                    "encrypted stored entry has an invalid ciphertext length",
                 ));
             }
-            let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
             let mut read_total = 0_u64;
             loop {
                 cancel.check()?;
-                let count = limited
+                let count = aes_reader
                     .read(&mut buffer)
-                    .map_err(|error| io_failure("failed to read stored entry", error))?;
+                    .map_err(|error| io_failure("failed to read encrypted entry", error))?;
                 if count == 0 {
                     break;
                 }
                 sink.write_data(&buffer[..count])?;
-                read_total += count as u64;
+                read_total = read_total
+                    .checked_add(count as u64)
+                    .ok_or_else(|| corrupt("encrypted entry byte count overflows"))?;
             }
-            if read_total != entry.compressed_size {
-                return Err(corrupt("stored entry data is truncated"));
+            if read_total != ciphertext_len {
+                return Err(corrupt("encrypted stored entry data is truncated"));
             }
         }
         METHOD_DEFLATE => {
-            // Raw Deflate is used (ZIP wraps no zlib/gzip header). A decode error
-            // is archive corruption; an output that ends early/short is caught
-            // by the post-loop size check.
-            let mut decoder = DeflateDecoder::new(&mut limited);
-            let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
+            let mut decoder = DeflateDecoder::new(&mut aes_reader);
             loop {
                 cancel.check()?;
                 match decoder.read(&mut buffer) {
@@ -2227,24 +2589,124 @@ fn copy_entry<R: Read + Seek, W: Write>(
                     Err(error) => {
                         return Err(RnError::new(
                             ErrorCode::CorruptData,
-                            format!("failed to decode deflate data: {error}"),
+                            format!("failed to decode encrypted deflate data: {error}"),
                         ));
                     }
                 }
             }
-            // Ensure the entire declared compressed range participated in the
-            // stream; otherwise trailing payload/appended bytes were ignored.
-            if decoder.total_in() != entry.compressed_size {
+            let consumed = decoder.total_in();
+            drop(decoder);
+            if consumed != ciphertext_len {
                 return Err(corrupt(
-                    "deflate stream did not consume all compressed data",
+                    "encrypted deflate stream did not consume all ciphertext",
                 ));
             }
         }
         _ => {
             return Err(RnError::new(
                 ErrorCode::UnsupportedMethod,
-                format!("ZIP compression method {} is not supported", entry.method),
+                format!("ZIP AES actual method {} is not supported", entry.method),
             ));
+        }
+    }
+    // The authentication code is verified after the complete ciphertext has
+    // been read and before the caller commits any output file. A wrong
+    // password can therefore surface as bad-password slightly later than a
+    // verifier mismatch, but never publishes a file.
+    let _ = aes_reader.finish()?;
+    Ok(())
+}
+
+/// Decodes and verifies one ZIP entry payload into `output`.
+///
+/// The reader is seeked to the validated `data_offset` and wrapped in a
+/// `take(compressed_size)` boundary so a misbehaving decoder can never read
+/// into the next structure. Store copies exactly the bounded range; Deflate
+/// uses raw `DeflateDecoder` and requires the decoder to consume the whole
+/// compressed range (trailing bytes inside the declared payload are rejected).
+/// After decoding, actual uncompressed size must equal the declaration and the
+/// incremental CRC-32 must equal the central value (AE-1 only for encrypted
+/// entries). On failure the caller's [`PendingFile`] is dropped/aborted by its
+/// owner; nothing is published.
+///
+/// For WinZip AES entries the salt/verifier/authentication-code wrapper is
+/// authenticated before this function returns.
+fn copy_entry<R: Read + Seek, W: Write>(
+    reader: &mut R,
+    entry: &ZipEntry,
+    output: &mut W,
+    cancel: &CancelToken,
+    password: &str,
+) -> Result<(), RnError> {
+    cancel.check()?;
+    reader
+        .seek(SeekFrom::Start(entry.data_offset))
+        .map_err(|error| io_failure("failed to seek to entry data", error))?;
+    let mut sink = EntrySink::new(output, entry.uncompressed_size);
+    if let Some(aes) = entry.aes {
+        copy_encrypted_payload(reader, entry, aes, password, &mut sink, cancel)?;
+    } else {
+        // `Take` enforces the compressed range even if a future codec tries to
+        // over-read; all reads below go through this bounded view.
+        let mut limited = reader.take(entry.compressed_size);
+        match entry.method {
+            METHOD_STORE => {
+                // Store is exactly the payload bytes; sizes must match before read.
+                if entry.compressed_size != entry.uncompressed_size {
+                    return Err(corrupt(
+                        "stored entry has different compressed and uncompressed sizes",
+                    ));
+                }
+                let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
+                let mut read_total = 0_u64;
+                loop {
+                    cancel.check()?;
+                    let count = limited
+                        .read(&mut buffer)
+                        .map_err(|error| io_failure("failed to read stored entry", error))?;
+                    if count == 0 {
+                        break;
+                    }
+                    sink.write_data(&buffer[..count])?;
+                    read_total += count as u64;
+                }
+                if read_total != entry.compressed_size {
+                    return Err(corrupt("stored entry data is truncated"));
+                }
+            }
+            METHOD_DEFLATE => {
+                // Raw Deflate is used (ZIP wraps no zlib/gzip header). A decode error
+                // is archive corruption; an output that ends early/short is caught
+                // by the post-loop size check.
+                let mut decoder = DeflateDecoder::new(&mut limited);
+                let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
+                loop {
+                    cancel.check()?;
+                    match decoder.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => sink.write_data(&buffer[..count])?,
+                        Err(error) => {
+                            return Err(RnError::new(
+                                ErrorCode::CorruptData,
+                                format!("failed to decode deflate data: {error}"),
+                            ));
+                        }
+                    }
+                }
+                // Ensure the entire declared compressed range participated in the
+                // stream; otherwise trailing payload/appended bytes were ignored.
+                if decoder.total_in() != entry.compressed_size {
+                    return Err(corrupt(
+                        "deflate stream did not consume all compressed data",
+                    ));
+                }
+            }
+            _ => {
+                return Err(RnError::new(
+                    ErrorCode::UnsupportedMethod,
+                    format!("ZIP compression method {} is not supported", entry.method),
+                ));
+            }
         }
     }
     if sink.written != entry.uncompressed_size {
@@ -2253,7 +2715,10 @@ fn copy_entry<R: Read + Seek, W: Write>(
         ));
     }
     let actual = sink.crc.finalize();
-    if actual != entry.crc32 {
+    let check_crc = entry
+        .aes
+        .is_none_or(|aes| aes.vendor_version == crate::archive::zip_aes::VENDOR_VERSION_AE1);
+    if check_crc && actual != entry.crc32 {
         return Err(RnError::new(
             ErrorCode::ChecksumMismatch,
             format!(

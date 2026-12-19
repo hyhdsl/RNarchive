@@ -12,12 +12,20 @@ publish = false
 workspace = true
 
 [dependencies]
+aes = "0.9.4"
 bzip2 = "0.6.1"
+cipher = "0.5.2"
+ctr = "0.10.1"
+ctutils = "0.4.9"
 encoding_rs = "0.8.44"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+getrandom = "0.4.4"
+hmac = "0.13.0"
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "encoder", "xz"] }
+pbkdf2 = "0.13.0"
 rnarchive-io = { path = "../rnarchive-io", version = "0.1.0" }
 rnarchive-kernels = { path = "../rnarchive-kernels", version = "0.1.0" }
+sha1 = "0.11.0"
 sevenz-rust2 = { version = "0.28.0", default-features = false, features = [
     "compress",
     "bzip2",

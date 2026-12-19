@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rnarchive::archive::zip::{
     ZipArchive, ZipNameEncoding, ZipReadOptions, extract_zip_file, extract_zip_file_with_options,
+    extract_zip_file_with_options_and_password,
 };
 use rnarchive::{CancelToken, EntryKind, ErrorCode, Limits};
 use rnarchive_io::TargetDir;
@@ -638,4 +639,102 @@ fn unix_extraction_restores_executable_bits_and_timestamp() {
         metadata.modified().expect("mtime"),
         UNIX_EPOCH + Duration::from_secs(315_532_800)
     );
+}
+
+/// 7-Zip-generated WinZip AES fixtures: AES-128/192/256 AE-2 plus a patched
+/// AE-1 (vendor version 1 with a plaintext CRC). All contain `plain.bin`
+/// (1700 bytes) encrypted with the password `secret`.
+const AES_128_AE2: &[u8] = include_bytes!("fixtures/zip/aes128-ae2.zip");
+const AES_192_AE2: &[u8] = include_bytes!("fixtures/zip/aes192-ae2.zip");
+const AES_256_AE1: &[u8] = include_bytes!("fixtures/zip/aes256-ae1.zip");
+const AES_256_AE2: &[u8] = include_bytes!("fixtures/zip/aes256-ae2.zip");
+
+#[test]
+/// Reads all supported WinZip AES strengths and AE-1/AE-2, verifies HMAC and
+/// AE-1 CRC, and distinguishes missing from wrong passwords.
+fn winzip_aes_fixtures_verify_and_classify_passwords() {
+    for (label, bytes) in [
+        ("aes128-ae2", AES_128_AE2),
+        ("aes192-ae2", AES_192_AE2),
+        ("aes256-ae1", AES_256_AE1),
+        ("aes256-ae2", AES_256_AE2),
+    ] {
+        let mut archive = ZipArchive::open_with_options_and_password(
+            Cursor::new(bytes.to_vec()),
+            &ZipReadOptions::default(),
+            "secret",
+            &Limits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(archive.requires_password_for_content(), "{label}");
+        assert_eq!(archive.entries().len(), 1, "{label}");
+        assert_eq!(archive.entries()[0].method(), 0, "{label}");
+        assert!(archive.entries()[0].is_encrypted(), "{label}");
+        let summary = archive
+            .test(&CancelToken::new())
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(summary.files, 1, "{label}");
+        assert_eq!(summary.bytes, 1700, "{label}");
+
+        let mut missing = ZipArchive::open_with_options_and_password(
+            Cursor::new(bytes.to_vec()),
+            &ZipReadOptions::default(),
+            "",
+            &Limits::default(),
+        )
+        .expect("encrypted metadata opens without a password");
+        let error = missing.test(&CancelToken::new()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PasswordRequired, "{label}");
+
+        let mut wrong = ZipArchive::open_with_options_and_password(
+            Cursor::new(bytes.to_vec()),
+            &ZipReadOptions::default(),
+            "wrong-password",
+            &Limits::default(),
+        )
+        .expect("metadata opens before verification");
+        let error = wrong.test(&CancelToken::new()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::BadPassword, "{label}");
+    }
+}
+
+#[test]
+/// Extraction with the fixture password reproduces the known plaintext; the
+/// wrong password never commits a file.
+fn winzip_aes_fixture_extraction_round_trip() {
+    let temp = TempDir::new();
+    let archive_path = temp.path().join("aes.zip");
+    fs::write(&archive_path, AES_256_AE2).expect("write fixture");
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create output");
+    let summary = extract_zip_file_with_options_and_password(
+        &archive_path,
+        &out,
+        false,
+        &ZipReadOptions::default(),
+        "secret",
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .expect("extract encrypted fixture");
+    assert_eq!(summary.files, 1);
+    assert_eq!(
+        fs::read(out.join("plain.bin")).expect("read extracted"),
+        "Hello WinZip AES ".repeat(100).as_bytes()
+    );
+
+    let wrong_out = temp.path().join("wrong-out");
+    fs::create_dir_all(&wrong_out).expect("create wrong output");
+    let error = extract_zip_file_with_options_and_password(
+        &archive_path,
+        &wrong_out,
+        false,
+        &ZipReadOptions::default(),
+        "wrong-password",
+        &CancelToken::new(),
+        &Limits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BadPassword);
+    assert!(!wrong_out.join("plain.bin").exists());
 }

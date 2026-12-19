@@ -1,19 +1,20 @@
 # ZIP Usage and Limits
 
-> **Planned, not yet available:** WinZip AES AE-2 encryption and split ZIP
-> volumes (`.zip.001` series) are planned for the delayed v0.1.0 scope. This
-> guide describes current behavior; see the [roadmap](roadmap.md).
+> **Current status:** WinZip AES AE-2 creation (AES-256) and AE-1/AE-2
+> decryption (AES-128/192/256) are available. Split ZIP volumes (`.zip.001`
+> series) remain planned for the delayed v0.1.0 scope; see the
+> [roadmap](roadmap.md).
 
 RNarchive supports ZIP archives alongside 7z and the tar family. This is an early preview slice, not a complete archive manager.
 
 ## Commands
 
 ```sh
-rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--reproducible] [--overwrite] <inputs...>
-rnarchive extract [-C destination] [--overwrite] [--zip-name-encoding <encoding>] <archive.zip>
-rnarchive list [--zip-name-encoding <encoding>] <archive.zip>
-rnarchive info [--zip-name-encoding <encoding>] <archive.zip>
-rnarchive test [--zip-name-encoding <encoding>] <archive.zip>
+rnarchive create [-t zip] -o ../out.zip [-l 0..9] [--reproducible] [--addpassword | --password-file PATH] [--overwrite] <inputs...>
+rnarchive extract [-C destination] [--overwrite] [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
+rnarchive list [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
+rnarchive info [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
+rnarchive test [--password-file PATH] [--zip-name-encoding <encoding>] <archive.zip>
 ```
 
 The archive format is detected from content, not from the filename. For `create`, the format is taken from `--format`, or inferred from `.zip` when omitted. Input paths must be relative to the current directory and must not contain `..`. The output parent directory must exist, and the output archive must not be inside an input directory or overwrite an input file.
@@ -23,9 +24,17 @@ The archive format is detected from content, not from the filename. For `create`
 - Recurses into directories, including hidden files and empty directories. Entries are written in deterministic path order.
 - Regular files and directories are accepted. Symbolic links, devices, FIFOs, sockets, and other special inputs are rejected rather than followed. Hard-linked inputs are rejected on Unix where the link count is available.
 - Default compression is Deflate level 6. `--level 0` stores every file. For levels 1–9, a file falls back to Store when Deflate does not make it smaller.
+- WinZip AES AE-2 encryption is enabled by `--addpassword` (hidden, double
+  confirmation) or `--password-file PATH` (UTF-8, removes one trailing LF/CRLF).
+  Creation uses AES-256; passwords are never accepted in argv and the two
+  sources are mutually exclusive. Encrypted entries use the selected Store or
+  Deflate level without the "Deflate did not shrink" fallback and use a fresh
+  random salt per file. Directories are not encrypted; zero-length files are
+  encrypted with the normal overhead. The archive's central-directory names
+  remain visible, as required by WinZip AES.
 - The archive is written to a temporary file in the output directory and published only after success. Existing output requires `--overwrite`.
 - ZIP64 is used automatically when sizes, offsets, or entry counts need it.
-- `--reproducible` fixes entry timestamps to 1980-01-01 00:00:00 UTC. The default preserves each source file's modification time at ZIP's two-second DOS precision.
+- `--reproducible` fixes entry timestamps to 1980-01-01 00:00:00 UTC. The default preserves each source file's modification time at ZIP's two-second DOS precision. It cannot be combined with encryption because each entry's salt (and therefore bytes) is random; that combination is a usage error.
 - Only executable bits and the regular/directory type are stored in Unix attributes; owner, group, ACL, extended-attribute, setuid, setgid, and sticky metadata are not stored.
 
 ## Extract
@@ -33,8 +42,20 @@ The archive format is detected from content, not from the filename. For `create`
 - The destination directory must already exist. Default behavior never replaces an existing regular file or directory conflict; use `--overwrite` only when you mean it.
 - ZIP entry names are validated before any output is committed. Absolute paths, `..`, backslash-separated names, NUL/control/Windows-reserved names, duplicate entry paths, symbolic-link entries, and special-file entries are rejected.
 - Every regular file is decompressed into an exclusive temporary file, checked against the declared size and CRC-32, then committed atomically. A checksum, size, truncation, cancellation, or write failure removes that temporary file and does not publish the destination.
+- ZIP AES payloads are decrypted after the AES extra field (0x9901) validates
+  the strength and actual compression method. The reader supports AES-128/192/
+  256 and both AE-1 (CRC check after decompression) and AE-2 (zero CRC in the
+  header; HMAC-SHA1 authentication code is verified). `list`/`info` show names
+  without a password; `test`/`extract` prompt with hidden input when encrypted
+  entries are present, or use `--password-file`. A wrong password is
+  `bad-password`; missing/non-interactive input is `password-required`; there
+  is no automatic retry. ZipCrypto and PKWARE strong encryption remain rejected
+  as unsupported.
+- `--password-file` follows the same contract as the 7z guide: UTF-8, exactly
+  one trailing LF/CRLF removed, empty result rejected, and the password is
+  never accepted in argv.
 - Extracted files receive safe permissions (owner read/write plus stored executable bits on Unix) and their stored modification time. Directory modification times are restored after all entries are extracted; directory group/world permission bits are not restored yet.
-- Integrity is not authenticity: CRC-32 detects accidental corruption and some malformed data, not deliberate tampering. ZIP signing and encryption are not supported.
+- Integrity is not authenticity: CRC-32 detects accidental corruption and some malformed data, not deliberate tampering. WinZip AES adds an HMAC-SHA1-80 authentication code over ciphertext; ZipCrypto, signing and header/name encryption are not supported.
 
 ## Legacy filename encodings
 
@@ -80,9 +101,9 @@ windows-1252
 
 ## Accepted and rejected ZIP features
 
-- Accepted methods: Store (0) and Deflate (8), including streamed Deflate written with data descriptors.
-- Accepted features: ZIP64, UTF-8 names, legacy CP437 names without the UTF-8 flag (or an explicit whitelisted legacy encoding), regular files, directories, arbitrary comments.
-- Rejected with an explicit error: encryption/strong-encryption flags and extra fields, multi-disk archives, SFX/prefixed archives (non-zero ZIP start offset), Deflate64 and all other methods, unknown security/patching flags, local/central-header conflicts, overlapping or out-of-range data, link/special entries, and duplicate or unsafe entry paths.
+- Accepted methods: Store (0) and Deflate (8), including streamed Deflate written with data descriptors; AES method 99 with 0x9901 metadata wrapping those methods.
+- Accepted features: ZIP64, UTF-8 names, legacy CP437 names without the UTF-8 flag (or an explicit whitelisted legacy encoding), regular files, directories, arbitrary comments, WinZip AES AE-1/AE-2 payload encryption (AES-128/192/256 read; AES-256 AE-2 create).
+- Rejected with an explicit error: ZipCrypto/non-AES encryption, PKWARE strong-encryption flags/extra fields, multi-disk archives, SFX/prefixed archives (non-zero ZIP start offset), Deflate64 and all other methods, unknown security/patching flags, local/central-header conflicts, overlapping or out-of-range data, link/special entries, and duplicate or unsafe entry paths.
 - Not supported in this slice: splitting archives, modifying existing archives in place, streaming an archive from standard input or to standard output, and formats other than ZIP.
 
 ## Resource behavior
