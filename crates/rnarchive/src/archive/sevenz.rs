@@ -6,7 +6,7 @@
 //! `sevenz-rust2` crate, while enforcing RNarchive's profile before metadata is
 //! exposed or any payload is decoded. Supported read codecs are COPY, LZMA,
 //! LZMA2, Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V and BCJ2;
-//! creation supports COPY or LZMA2, optional solid blocks and optional
+//! creation supports COPY, LZMA or LZMA2, optional solid blocks and optional
 //! BCJ/Delta filter chains. Encryption, header encryption, unsupported
 //! codecs/filters, non-symbolic-link reparse points, special entries and
 //! unsafe names are rejected before extraction. Unix-mode symbolic links and
@@ -28,7 +28,8 @@ use std::time::{Duration, SystemTime};
 use lzma_rust2::{DICT_SIZE_MAX, DICT_SIZE_MIN, LzmaOptions};
 use rnarchive_io::{PendingFile, SafePath, SymlinkKind, TargetDir};
 use sevenz_rust2::encoder_options::{
-    AesEncoderOptions, Bzip2Options, DeflateOptions, DeltaOptions, Lzma2Options, PpmdOptions,
+    AesEncoderOptions, Bzip2Options, DeflateOptions, DeltaOptions, Lzma2Options,
+    LzmaOptions as SevenZLzmaOptions, PpmdOptions,
 };
 use sevenz_rust2::{
     Archive, ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
@@ -87,8 +88,10 @@ const ALLOWED_CODER_IDS: &[&[u8]] = &[
 /// Options controlling 7z creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SevenZCreateOptions {
-    /// Compression level: 0 is COPY; 1..=9 select tested LZMA2 quality presets
-    /// with the profile's default 16 MiB dictionary.
+    /// Compression level: for LZMA2, 0 is COPY and 1..=9 select LZMA2 presets;
+    /// for explicit LZMA, 0..=9 select LZMA presets (LZMA never falls back to
+    /// COPY). Both use the profile's default 16 MiB dictionary unless
+    /// [`Self::lzma_dict_size`] overrides it.
     pub level: u8,
     /// Fixes timestamps to 1980-01-01T00:00:00Z for reproducible output.
     pub reproducible: bool,
@@ -120,7 +123,7 @@ pub struct SevenZCreateOptions {
     /// chain in reverse because 7z coder 0 is innermost and the final coder is
     /// the folder's main output coder.
     pub filters: Vec<SevenZFilter>,
-    /// Optional LZMA2 dictionary size in bytes; `None` uses the profile's
+    /// Optional LZMA/LZMA2 dictionary size in bytes; `None` uses the profile's
     /// 16 MiB default.
     pub lzma_dict_size: Option<u32>,
     /// LZMA2 worker threads (1..=256); other codecs remain single-threaded.
@@ -152,7 +155,8 @@ impl Default for SevenZCreateOptions {
 /// 7z creation compressor selected by `--7z-codec`.
 ///
 /// `Lzma2` is the default and may still fall back to COPY at level 0 for
-/// backward compatibility. BZip2, Deflate and PPMd are additional creation
+/// backward compatibility. `Lzma` is the explicit LZMA1 codec (level 0 is
+/// LZMA preset 0, not COPY). BZip2, Deflate and PPMd are additional creation
 /// codecs; all of them were already readable in the 7z whitelist and are now
 /// accepted on the write side too. Ppmd order/memory are configurable through
 /// [`SevenZCreateOptions::ppmd_order`] and
@@ -161,6 +165,8 @@ impl Default for SevenZCreateOptions {
 pub enum SevenZCodec {
     /// LZMA2 (or COPY at level 0), the v0.1.0 default.
     Lzma2,
+    /// Explicit LZMA1; level 0..=9 maps to LZMA presets.
+    Lzma,
     /// BZip2; level 0 maps to legal level 1.
     Bzip2,
     /// Deflate; level 0 is Deflate's stored/no-compression level.
@@ -1214,9 +1220,11 @@ fn validate_sevenz_create(
             "--threads for 7z applies only to LZMA2 compression with level 1..=9",
         ));
     }
-    if options.lzma_dict_size.is_some() && options.codec != SevenZCodec::Lzma2 {
+    if options.lzma_dict_size.is_some()
+        && !matches!(options.codec, SevenZCodec::Lzma2 | SevenZCodec::Lzma)
+    {
         return Err(RnError::usage(
-            "--7z-dict-size only applies to the LZMA2 codec",
+            "--7z-dict-size only applies to the LZMA/LZMA2 codecs",
         ));
     }
     if (options.ppmd_order.is_some() || options.ppmd_memory.is_some())
@@ -1230,7 +1238,7 @@ fn validate_sevenz_create(
         && !(DICT_SIZE_MIN..=DICT_SIZE_MAX).contains(&dict_size)
     {
         return Err(RnError::usage(
-            "7z LZMA2 dictionary size is outside the supported range",
+            "7z LZMA/LZMA2 dictionary size is outside the supported range",
         ));
     }
     if let Some(order) = options.ppmd_order
@@ -1446,6 +1454,19 @@ fn sevenz_content_methods(
                 lzma2.set_dictionary_size(dict_size);
                 lzma2.into()
             }
+        }
+        SevenZCodec::Lzma => {
+            let dict_size = options.lzma_dict_size.unwrap_or(SEVENZ_DICTIONARY_BYTES);
+            let mut estimate = LzmaOptions::with_preset(u32::from(options.level));
+            estimate.dict_size = dict_size;
+            let memory_bytes = u64::from(estimate.get_memory_usage())
+                .checked_mul(1024)
+                .and_then(|bytes| bytes.checked_add(SEVENZ_WRAPPER_OVERHEAD_BYTES))
+                .ok_or_else(|| limit_error("7z LZMA encoder memory estimate overflows"))?;
+            limits.check_memory(memory_bytes)?;
+            let mut lzma = SevenZLzmaOptions::from_level(u32::from(options.level));
+            lzma.set_dictionary_size(dict_size);
+            lzma.into()
         }
         SevenZCodec::Bzip2 => {
             // BZip2 has legal block levels 1..=9; level 0 is mapped to 1 just
@@ -2438,6 +2459,55 @@ mod tests {
             let options = configuration.options.as_ref().expect("LZMA2 options");
             assert_eq!(options.get_lzma_dict_size(), SEVENZ_DICTIONARY_BYTES);
         }
+    }
+
+    #[test]
+    /// Explicit LZMA never falls back to COPY; all levels select LZMA and use
+    /// the fixed default dictionary unless overridden.
+    fn lzma_creation_uses_lzma_presets_and_dictionary_override() {
+        for level in 0..=9 {
+            let options = SevenZCreateOptions {
+                level,
+                codec: SevenZCodec::Lzma,
+                ..Default::default()
+            };
+            let methods =
+                sevenz_content_methods(&options, &Limits::default()).expect("LZMA configuration");
+            assert_eq!(methods.len(), 1);
+            assert_eq!(methods[0].method, EncoderMethod::LZMA);
+            let configuration = methods[0].options.as_ref().expect("LZMA options");
+            assert_eq!(configuration.get_lzma_dict_size(), SEVENZ_DICTIONARY_BYTES);
+        }
+
+        let options = SevenZCreateOptions {
+            level: 6,
+            codec: SevenZCodec::Lzma,
+            lzma_dict_size: Some(4096),
+            ..Default::default()
+        };
+        let methods =
+            sevenz_content_methods(&options, &Limits::default()).expect("LZMA dictionary");
+        let configuration = methods[0].options.as_ref().expect("LZMA options");
+        assert_eq!(configuration.get_lzma_dict_size(), 4096);
+    }
+
+    #[test]
+    /// LZMA is single-threaded; threads and dictionary options are validated
+    /// per codec at the same preflight as LZMA2.
+    fn lzma_threads_are_rejected_and_dictionary_is_accepted() {
+        let threaded = SevenZCreateOptions {
+            codec: SevenZCodec::Lzma,
+            threads: 2,
+            ..Default::default()
+        };
+        assert!(validate_sevenz_create(&threaded, None, &Limits::default()).is_err());
+
+        let dictionary = SevenZCreateOptions {
+            codec: SevenZCodec::Lzma,
+            lzma_dict_size: Some(4096),
+            ..Default::default()
+        };
+        assert!(validate_sevenz_create(&dictionary, None, &Limits::default()).is_ok());
     }
 
     #[test]

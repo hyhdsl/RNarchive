@@ -88,7 +88,7 @@ pub struct CreateArgs {
     /// multi-volume output.
     #[arg(long = "volume-size", value_name = "SIZE", value_parser = parse_volume_size)]
     pub volume_size: Option<u64>,
-    /// 7z LZMA2 dictionary size in bytes or with a binary suffix (7z only).
+    /// 7z LZMA/LZMA2 dictionary size in bytes or with a binary suffix (7z only).
     #[arg(
         long = "7z-dict-size",
         value_name = "SIZE",
@@ -505,6 +505,8 @@ pub enum SevenZFilterArg {
 pub enum SevenZCodecArg {
     /// LZMA2 (default; level 0 falls back to COPY).
     Lzma2,
+    /// Explicit LZMA1; level 0..=9 maps to LZMA presets.
+    Lzma,
     /// BZip2; level 0 maps to legal level 1.
     Bzip2,
     /// Deflate.
@@ -535,6 +537,7 @@ impl From<SevenZCodecArg> for SevenZCodec {
     fn from(value: SevenZCodecArg) -> Self {
         match value {
             SevenZCodecArg::Lzma2 => Self::Lzma2,
+            SevenZCodecArg::Lzma => Self::Lzma,
             SevenZCodecArg::Bzip2 => Self::Bzip2,
             SevenZCodecArg::Deflate => Self::Deflate,
             SevenZCodecArg::Ppmd => Self::Ppmd,

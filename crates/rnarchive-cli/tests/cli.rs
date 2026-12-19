@@ -1627,7 +1627,7 @@ fn sevenz_commands_round_trip_and_levels() {
 
     // Browser/7-Zip interoperability for the additional creation codecs:
     // every codec must create, verify, extract and reproduce the source.
-    for codec in ["bzip2", "deflate", "ppmd"] {
+    for codec in ["lzma", "bzip2", "deflate", "ppmd"] {
         let codec_created = run_in(
             &work,
             &[
@@ -1666,6 +1666,51 @@ fn sevenz_commands_round_trip_and_levels() {
             payload
         );
     }
+
+    let threaded_lzma = run_in(
+        &work,
+        &[
+            "create",
+            "--7z-codec",
+            "lzma",
+            "--threads",
+            "2",
+            "-o",
+            "../threaded-lzma.7z",
+            "data",
+        ],
+    );
+    assert_eq!(threaded_lzma.status.code(), Some(2));
+    assert!(text(&threaded_lzma.stderr).contains("[usage-error]"));
+    assert!(!temp.path().join("threaded-lzma.7z").exists());
+
+    let lzma_tuned = run_in(
+        &work,
+        &[
+            "create",
+            "--7z-codec",
+            "lzma",
+            "-l",
+            "0",
+            "--7z-dict-size",
+            "4M",
+            "-o",
+            "../lzma-tuned.7z",
+            "data",
+        ],
+    );
+    assert!(
+        lzma_tuned.status.success(),
+        "LZMA level-0/dictionary create failed: {}",
+        text(&lzma_tuned.stderr)
+    );
+    let lzma_tuned_path = temp.path().join("lzma-tuned.7z");
+    let lzma_tuned_test = run(&["test", &lzma_tuned_path.to_string_lossy()]);
+    assert!(
+        lzma_tuned_test.status.success(),
+        "LZMA level-0/dictionary test failed: {}",
+        text(&lzma_tuned_test.stderr)
+    );
 
     let bad_codec_target = run_in(
         &work,

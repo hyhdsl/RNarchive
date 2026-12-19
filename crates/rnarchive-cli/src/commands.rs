@@ -135,7 +135,8 @@ pub fn execute(command: Command, cancel: &CancelToken) -> Result<(), RnError> {
 /// - tar.bz2 defaults to block level 9 and accepts `0..=9` (0 maps to 1);
 /// - tar.xz defaults to LZMA2 preset 6 with CRC64 and accepts preset `0..=9`;
 /// - 7z defaults to non-solid LZMA2 level 6 with a 16 MiB dictionary; level 0
-///   uses COPY and levels 1..=9 select LZMA2 quality presets;
+///   uses COPY and levels 1..=9 select LZMA2 quality presets; `--7z-codec lzma`
+///   selects explicit LZMA presets instead;
 /// - raw tar has no compressor, so any explicit `--level` is a usage error
 ///   rather than a silently ignored option;
 /// - all creation format names in the v0.1.0 vocabulary are implemented.

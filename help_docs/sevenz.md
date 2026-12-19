@@ -1,6 +1,6 @@
 # 7z Usage and Limits
 
-> **Current status:** solid creation, BCJ/Delta creation, BZip2/Deflate/PPMd
+> **Current status:** solid creation, BCJ/Delta creation, LZMA/BZip2/Deflate/PPMd
 > creation and AES-256 encryption (payloads and optional header) are available.
 > ZIP AE-2, split volumes and further 7z work remain planned for the delayed
 > v0.1.0 scope; see the [roadmap](roadmap.md).
@@ -24,10 +24,10 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
 ## Create
 
 - Default creates a **non-solid** archive with **LZMA2 level 6** and a
-  **16 MiB dictionary**. `--level 0` uses COPY (no compression); levels `1..=9`
-  select LZMA2 quality presets. `--7z-dict-size SIZE` overrides the LZMA2
-  dictionary (bytes or K/M/G/T binary suffixes) and is checked against the
-  shared memory budget.
+  **16 MiB dictionary**. For LZMA2, `--level 0` uses COPY (no compression) and
+  levels `1..=9` select LZMA2 quality presets. `--7z-dict-size SIZE` overrides
+  the LZMA/LZMA2 dictionary (bytes or K/M/G/T binary suffixes) and is checked
+  against the shared memory budget.
 - `--threads N` (1..=256, default 1) selects the LZMA2 multi-threaded encoder
   for LZMA2 levels 1..=9; it is rejected for COPY and non-LZMA2 codecs.
   Per-worker memory is included in the budget check. Threads may create
@@ -40,14 +40,17 @@ The reader detects the 7z signature (`37 7a bc af 27 1c`). Creation uses
   or failure while writing a solid block abandons the whole block; already
   committed files in earlier blocks are not rolled back by the 7z adapter.
 - `--7z-filter FILTER` may be repeated to build a chain; filters run in the
-  order given before LZMA2/COPY compression. Accepted values: `delta`,
+  order given before the selected compressor. Accepted values: `delta`,
   `bcj-x86`, `bcj-ppc`, `bcj-ia64`, `bcj-arm`, `bcj-armthumb`, `bcj-sparc`,
   `bcj-arm64`, `bcj-riscv`. BCJ2 remains decode-only. Repeating the same filter
   is a usage error, and `--solid`/`--7z-filter` are rejected for non-7z output.
-- `--7z-codec CODEC` selects the compressor: `lzma2` (default), `bzip2`,
-  `deflate` or `ppmd`. LZMA2 keeps the level-0 COPY fallback; BZip2 maps level
-  0 to legal level 1; Deflate uses its 0..9 levels; PPMd uses level-selected
-  order/memory presets within the shared memory budget. `--7z-ppmd-order`
+- `--7z-codec CODEC` selects the compressor: `lzma2` (default), `lzma`,
+  `bzip2`, `deflate` or `ppmd`. LZMA2 keeps the level-0 COPY fallback; explicit
+  LZMA uses `--level 0..9` directly as LZMA presets (level 0 is **not** COPY),
+  is single-threaded, and uses the shared 16 MiB dictionary default unless
+  `--7z-dict-size` overrides it. BZip2 maps level 0 to legal level 1; Deflate
+  uses its 0..9 levels; PPMd uses level-selected order/memory presets within
+  the shared memory budget. `--7z-ppmd-order`
   (2..=64) and `--7z-ppmd-memory SIZE` override the PPMd order and model
   memory; both are valid only with the PPMd codec and are checked against the
   memory budget.
