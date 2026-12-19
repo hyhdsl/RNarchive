@@ -41,7 +41,8 @@ pub use sevenz::{
     extract_sevenz_volumes_with_extract_options, extract_sevenz_volumes_with_password,
     info_sevenz_volumes_with_password, list_sevenz_file, list_sevenz_file_with_password,
     list_sevenz_volumes_with_password, test_sevenz_file, test_sevenz_file_with_password,
-    test_sevenz_volumes_with_password,
+    test_sevenz_file_with_test_options, test_sevenz_volumes_with_password,
+    test_sevenz_volumes_with_test_options,
 };
 pub use source::{
     SourceEntry, TarSourceEntry, collect_sources, collect_tar_sources, validate_output_path,
@@ -51,7 +52,9 @@ pub use tar::{
     TarStreamFormat, TarTestSummary, TarTime, create_tar_file, extract_tar, extract_tar_bz2,
     extract_tar_bz2_with_options, extract_tar_file, extract_tar_file_with_options, extract_tar_gz,
     extract_tar_gz_with_options, extract_tar_with_options, extract_tar_xz,
-    extract_tar_xz_with_options, list_tar_file, test_tar_file,
+    extract_tar_xz_with_options, list_tar_file, test_tar_bz2_with_options, test_tar_file,
+    test_tar_file_with_options, test_tar_gz_with_options, test_tar_with_options,
+    test_tar_xz_with_options,
 };
 pub use zip::{
     CreateSummary, ExtractSummary, TestSummary, ZipArchive, ZipCreateOptions, ZipEntry, ZipInfo,
@@ -60,5 +63,6 @@ pub use zip::{
     extract_zip_file, extract_zip_file_with_extract_options, extract_zip_file_with_options,
     extract_zip_file_with_options_and_password, extract_zip_volumes_with_extract_options,
     extract_zip_volumes_with_options_and_password, info_zip_volumes_with_options_and_password,
-    list_zip_volumes_with_options_and_password, test_zip_volumes_with_options_and_password,
+    list_zip_volumes_with_options_and_password, test_zip_file_with_test_options,
+    test_zip_volumes_with_options_and_password, test_zip_volumes_with_test_options,
 };

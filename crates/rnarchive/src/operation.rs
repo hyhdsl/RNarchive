@@ -200,6 +200,34 @@ pub trait ConflictResolver {
     fn resolve(&mut self, context: &ConflictContext<'_>) -> ConflictDecision;
 }
 
+/// Why a password is being requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordPurpose {
+    /// A read/extract/test operation needs an archive password.
+    Read,
+    /// A create operation needs a new password.
+    Create,
+}
+
+/// Context passed to a password callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordContext<'a> {
+    /// Archive or output path associated with the operation.
+    pub path: &'a Path,
+    /// Whether the password is for reading or creation.
+    pub purpose: PasswordPurpose,
+}
+
+/// Synchronous callback used by a frontend to obtain a password when needed.
+///
+/// The callback runs on the operation thread and must not call back into the
+/// archive operation that invoked it. It returns a UTF-8 password or a typed
+/// error; an empty return value is treated like a missing password by callers.
+pub trait PasswordProvider {
+    /// Supplies one password for the requested operation/path.
+    fn provide(&mut self, context: &PasswordContext<'_>) -> Result<String, RnError>;
+}
+
 /// Options for an extraction operation.
 ///
 /// The struct is intentionally format-neutral. Callers keep one mutable
@@ -214,6 +242,8 @@ pub struct ExtractOptions<'a> {
     pub conflict_resolver: Option<&'a mut dyn ConflictResolver>,
     /// Optional progress sink receiving per-entry events.
     pub progress: Option<&'a mut dyn ProgressSink>,
+    /// Optional callback used when a read operation first needs a password.
+    pub password_provider: Option<&'a mut dyn PasswordProvider>,
 }
 
 impl<'a> ExtractOptions<'a> {
@@ -224,6 +254,7 @@ impl<'a> ExtractOptions<'a> {
             conflict: ConflictPolicy::Fail,
             conflict_resolver: None,
             progress: None,
+            password_provider: None,
         }
     }
 
@@ -365,6 +396,83 @@ impl<'a> ExtractOptions<'a> {
             ErrorCode::LimitExceeded,
             "could not find a free rename destination after 10000 attempts",
         ))
+    }
+}
+
+/// Options for a read-only integrity test.
+///
+/// Test is structurally like extraction but writes nothing: selection filters
+/// which entries are counted/validated, and progress uses [`Operation::Test`].
+/// Callers keep one mutable instance so progress state spans the operation.
+pub struct TestOptions<'a> {
+    /// Entry selection applied before validation/counting.
+    pub selection: Selection,
+    /// Optional progress sink receiving per-entry events.
+    pub progress: Option<&'a mut dyn ProgressSink>,
+    /// Optional callback used when a read operation first needs a password.
+    pub password_provider: Option<&'a mut dyn PasswordProvider>,
+}
+
+impl<'a> TestOptions<'a> {
+    /// Creates default options: all entries, no progress and no provider.
+    pub fn new() -> Self {
+        Self {
+            selection: Selection::all(),
+            progress: None,
+            password_provider: None,
+        }
+    }
+
+    /// Returns whether an entry path is selected.
+    pub fn selects(&self, path: &Path) -> bool {
+        self.selection.matches(path)
+    }
+
+    /// Reports a started event to the configured sink.
+    pub fn emit_started(&mut self, total_entries: Option<u64>, total_bytes: Option<u64>) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::Started {
+                operation: Operation::Test,
+                total_entries,
+                total_bytes,
+            });
+        }
+    }
+
+    /// Reports that one selected entry started processing.
+    pub fn emit_entry_started(&mut self, index: u64, path: &Path, kind: EntryKind) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::EntryStarted {
+                index,
+                path: path.to_path_buf(),
+                kind,
+            });
+        }
+    }
+
+    /// Reports that one selected entry finished processing.
+    pub fn emit_entry_finished(&mut self, index: u64, path: &Path, kind: EntryKind, bytes: u64) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::EntryFinished {
+                index,
+                path: path.to_path_buf(),
+                kind,
+                bytes,
+            });
+        }
+    }
+
+    /// Reports successful completion.
+    pub fn emit_finished(&mut self, entries: u64) {
+        if let Some(sink) = self.progress.as_deref_mut() {
+            sink.report(&ProgressEvent::Finished { entries });
+        }
+    }
+}
+
+impl Default for TestOptions<'_> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
