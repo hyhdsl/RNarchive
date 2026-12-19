@@ -17,6 +17,11 @@ Windows and Linux.
 > [roadmap](help_docs/roadmap.md) and [compatibility matrix](help_docs/compatibility.md)
 > for the current implementation status and exact limits.
 
+> [!WARNING]
+> **AI-assisted development.** RNarchive is developed with AI coding assistance.
+> The maintainer remains responsible for review, licensing, and security. Read
+> the [AI Disclosure](AI_DISCLOSURE.md) for scope and limitations.
+
 ## ✨ What it provides
 
 - 🗜️ **Archive formats** — ZIP, 7z, and tar-family archives (`tar`, `tar.gz`,
@@ -88,6 +93,8 @@ encryption, volume, and metadata rules.
 - [Documentation index](help_docs/README.md) — entry point for all public guides.
 - [Roadmap and current scope](help_docs/roadmap.md) — implemented, planned, and
   deliberately deferred work.
+- [Repository automation workflows](help_docs/workflows.md) — CI, secret scan,
+  fuzz, performance, and release workflow roles.
 - [Compatibility matrix](help_docs/compatibility.md) — supported formats,
   operations, metadata, and known limitations.
 - [Installing RNarchive](help_docs/installation.md) — release packages and
@@ -99,6 +106,8 @@ encryption, volume, and metadata rules.
 - [Security policy](SECURITY.md) — private vulnerability reporting.
 - [License](LICENSE), [NOTICE](NOTICE), and
   [third-party licenses](THIRD_PARTY_LICENSES.md).
+- [AI disclosure](AI_DISCLOSURE.md) — how AI-assisted development is used and
+  what remains the maintainer's responsibility.
 
 The format guides and compatibility matrix are the source of truth for flags,
 codec whitelists, limits, and behavior; this README intentionally stays at the
