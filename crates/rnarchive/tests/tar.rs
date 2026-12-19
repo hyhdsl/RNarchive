@@ -117,6 +117,13 @@ impl Entry {
         entry.linkname = target.into();
         entry
     }
+
+    /// Creates a standard tar symbolic-link entry with no payload.
+    fn symlink(name: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>) -> Self {
+        let mut entry = Self::special(name, b'2', Vec::new());
+        entry.linkname = target.into();
+        entry
+    }
 }
 
 /// Writes an octal field with a terminating NUL for test headers.
@@ -407,7 +414,7 @@ fn hard_link_targets_from_pax_and_gnu_extension_headers() {
 /// Ensures all link/special types, GNU sparse, unknown PAX keywords, dangerous
 /// global keys and malformed timestamps fail with specific stable codes.
 fn rejects_links_special_sparse_and_unknown_pax_keywords() {
-    for typeflag in *b"2346" {
+    for typeflag in *b"346" {
         assert_code(
             entries(build_tar(&[Entry::special(
                 b"special",
@@ -444,6 +451,75 @@ fn rejects_links_special_sparse_and_unknown_pax_keywords() {
         entries(build_tar(&[bad_mtime, main])),
         ErrorCode::CorruptData,
     );
+}
+
+#[test]
+/// Standard tar typeflag `2` symbolic links parse and list with a relative
+/// target; extraction creates the link without following it.
+fn symlinks_parse_test_and_extract() {
+    let tar = build_tar(&[
+        Entry::new(b"dir/a.txt", b"payload".to_vec()),
+        Entry::symlink(b"dir/link", b"a.txt"),
+    ]);
+    let parsed = entries(tar.clone()).expect("parse symbolic link");
+    assert_eq!(parsed.len(), 2);
+    assert!(!parsed[0].is_symlink());
+    assert!(parsed[1].is_symlink());
+    assert!(!parsed[1].is_hard_link());
+    assert_eq!(
+        parsed[1].symlink_target().map(|path| path.as_path()),
+        Some(Path::new("a.txt"))
+    );
+    assert_eq!(parsed[1].display_name(), "dir/link -> a.txt");
+    let tested = test_tar(Cursor::new(tar.clone()), &Limits::default()).expect("test symlink");
+    assert_eq!(tested.files, 1);
+    assert_eq!(tested.bytes, 7);
+    #[cfg(unix)]
+    {
+        let temp = TempDir::new();
+        let target = TargetDir::open(temp.path()).expect("open destination");
+        let summary = extract_tar(
+            Cursor::new(tar),
+            &target,
+            false,
+            &CancelToken::new(),
+            &Limits::default(),
+        )
+        .expect("extract symlink");
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.bytes, 7);
+        let link = temp.path().join("dir/link");
+        let metadata = fs::symlink_metadata(&link).expect("symlink metadata");
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&link).expect("read symlink"),
+            PathBuf::from("a.txt")
+        );
+        assert_eq!(fs::read(&link).expect("read through symlink"), b"payload");
+    }
+}
+
+#[test]
+/// Symbolic-link targets reject absolute paths, parent traversal and non-zero
+/// payloads; a dangling relative target is structurally valid.
+fn symlinks_reject_unsafe_targets_and_payloads() {
+    assert_code(
+        entries(build_tar(&[Entry::symlink(b"link", b"../escape")])),
+        ErrorCode::PolicyDenied,
+    );
+    assert_code(
+        entries(build_tar(&[Entry::symlink(b"link", b"/absolute")])),
+        ErrorCode::PolicyDenied,
+    );
+    assert_code(
+        entries(build_tar(&[Entry::special(
+            b"link",
+            b'2',
+            b"symbolic links cannot carry data".to_vec(),
+        )])),
+        ErrorCode::CorruptData,
+    );
+    assert!(entries(build_tar(&[Entry::symlink(b"link", b"missing.txt")])).is_ok());
 }
 
 #[test]

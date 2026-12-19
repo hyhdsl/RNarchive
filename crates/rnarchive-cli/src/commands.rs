@@ -533,6 +533,7 @@ fn entry_kind_label(kind: EntryKind) -> &'static str {
     match kind {
         EntryKind::File => "file",
         EntryKind::Directory => "dir",
+        EntryKind::Symlink => "link",
     }
 }
 
@@ -1104,6 +1105,7 @@ fn print_list_row(size: u64, modified: &str, kind: EntryKind, name: &str) {
     let kind = match kind {
         EntryKind::File => "file",
         EntryKind::Directory => "dir",
+        EntryKind::Symlink => "link",
     };
     println!("{size:>10}  {modified:<29}  {kind:<4}  {name}");
 }

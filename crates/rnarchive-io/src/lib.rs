@@ -35,7 +35,7 @@ mod target;
 
 pub use path::SafePath;
 pub use pending::PendingFile;
-pub use target::{DestinationStatus, TargetDir};
+pub use target::{DestinationStatus, SymlinkKind, TargetDir};
 
 use std::fmt;
 use std::io;

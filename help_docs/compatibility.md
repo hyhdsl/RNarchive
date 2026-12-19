@@ -67,7 +67,7 @@ explicit. RAR is deferred out of v0.1.0: RAR content is rejected with
 | --- | --- | --- |
 | ZIP | Store, Deflate; ZIP64; WinZip AES AE-1/AE-2 (AES-128/192/256 read, AES-256 AE-2 create) | ZipCrypto/strong encryption, header/name encryption, unsupported methods, links/special entries, unsafe names, unknown extra fields per profile |
 | 7z | COPY, LZMA, LZMA2, BZip2, Deflate, PPMd; Delta, BCJ x86/PowerPC/IA64/ARM/ARMThumb/SPARC/ARM64/RISC-V; BCJ2 decode-only; AES-256 content/header encryption | Swap/Brotli/LZ4/Zstd and other unlisted methods, links/special attributes, unsafe/duplicate paths, missing/wrong passwords |
-| tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, standard hard links (typeflag 1), bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, symbolic/special entries, sparse tar, unknown methods/filters, unsafe paths |
+| tar / tar.gz / tar.bz2 / tar.xz | regular files and directories, standard hard links (typeflag 1), symbolic links (typeflag 2; read/extract with a strict relative target), bounded PAX/GNU extensions; gzip/bzip2/XZ wrappers as documented | encryption/signatures, special entries, sparse tar, symlink creation from host inputs, unknown methods/filters, unsafe paths |
 
 Non-encrypted solid 7z archives and filter chains are read; `--solid` and
 `--7z-filter` can create solid/filter 7z folders. Raw 7z/ZIP volume sets
@@ -91,6 +91,12 @@ on Unix or Windows are rejected at collection time for ZIP/7z. Tar creation
 instead preserves standard hard links (typeflag `1`; PAX `linkpath`/GNU `K` on
 read) and extraction creates confined host hard links with strict failure
 instead of copying data.
+
+Tar symbolic links (typeflag `2`) are read and extracted with a strict policy:
+the stored link target must be relative and must not contain `..`; extraction
+creates the link without following it. Windows uses the already-materialized
+target type and fails strictly when it is unavailable. Creation from host
+symbolic links and ZIP/7z symbolic-link support remain unsupported.
 
 Whole-archive `fsync`/transactional rollback is not promised. A failure after
 some files committed leaves those files in place and reports an incomplete

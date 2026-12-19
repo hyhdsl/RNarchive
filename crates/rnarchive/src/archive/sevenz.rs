@@ -621,6 +621,9 @@ impl<R: Read + Seek> SevenZArchive<R> {
                             written,
                         );
                     }
+                    EntryKind::Symlink => {
+                        return Err(policy_error("symbolic-link 7z entries are not supported"));
+                    }
                 }
                 processed = processed.saturating_add(1);
                 Ok(())
@@ -897,6 +900,9 @@ fn write_sevenz_archive(
                             .checked_add(source.size)
                             .ok_or_else(|| limit_error("7z total file size overflows"))?;
                     }
+                    EntryKind::Symlink => {
+                        return Err(policy_error("7z creation does not support symbolic links"));
+                    }
                 }
                 entries = entries
                     .checked_add(1)
@@ -950,6 +956,9 @@ fn write_sevenz_archive(
                         file_bytes = file_bytes
                             .checked_add(source.size)
                             .ok_or_else(|| limit_error("7z total file size overflows"))?;
+                    }
+                    EntryKind::Symlink => {
+                        return Err(policy_error("7z creation does not support symbolic links"));
                     }
                 }
                 entries = entries

@@ -55,7 +55,7 @@ layer parses it.
 ## Not supported
 
 - 7z and standalone `.bz2` (non-tar) operation.
-- Encryption, signatures, multi-volume archives, symbolic/special entries, sparse
+- Encryption, signatures, multi-volume archives, symbolic-link creation, special entries, sparse
   tar, xattrs/ACLs and archive modification.
 - Bzip2 levels outside `0..=9`; raw tar accepts no `--level` at all.
 
