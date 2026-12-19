@@ -337,6 +337,12 @@ pub enum Format {
     /// Standalone single-file gzip.
     #[value(name = "gz", alias = "gzip")]
     Gzip,
+    /// Standalone single-file bzip2.
+    #[value(name = "bz2", alias = "bzip2")]
+    Bzip2,
+    /// Standalone single-file XZ.
+    #[value(name = "xz")]
+    Xz,
 }
 
 /// Existing-destination policy accepted by `extract --conflict`.

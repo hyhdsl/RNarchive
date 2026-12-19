@@ -21,13 +21,16 @@ the linked guides.
 | tar | yes | yes | yes | yes | yes | No compression level; ustar with a bounded PAX subset and GNU long names. See [tar and gzip usage](tar-gzip.md). |
 | tar.gz | yes | yes | yes | yes | yes | gzip level 6 default, fixed header fields. |
 | gzip | yes | yes | yes | yes | yes | Standalone single-file gzip: one regular file input, default Deflate level 6, fixed gzip header, no stored original filename. See [standalone gzip](gzip.md). |
+| bzip2 | yes | yes | yes | yes | yes | Standalone single-file bzip2: one regular file input, block level 9 default, no stored filename/timestamp. See [standalone bzip2](bzip2.md). |
+| xz | yes | yes | yes | yes | yes | Standalone single-file XZ: project container, preset 6/CRC64 default, optional `--threads` for LZMA2 chunks. See [standalone XZ](xz.md). |
 | tar.bz2 | yes | yes | yes | yes | yes | bzip2 block level 9 default, 0 maps to 1; concatenated streams read. See [tar.bz2 usage](tar-bz2.md). |
 | tar.xz | yes | yes | yes | yes | yes | LZMA2 preset 6/CRC64 default; read check types and filter chains as documented. See [tar.xz usage](tar-xz.md). |
 
 Formats are detected from content; creation infers the extension unless `-t` is
-explicit. Gzip content is disambiguated as tar.gz or standalone gzip by a
-decompressed tar-header sniff, with `.tar.gz`/`.tgz` as the empty-tar fallback;
-see [standalone gzip](gzip.md). RAR is deferred out of v0.1.0: RAR content is rejected with
+explicit. Gzip/bzip2/XZ content is disambiguated as tar or standalone by a
+decompressed tar-header sniff, with `.tar.*`/short aliases as the empty-tar
+fallback; see [standalone gzip](gzip.md), [bzip2](bzip2.md), and [XZ](xz.md).
+RAR is deferred out of v0.1.0: RAR content is rejected with
 `unsupported-feature` and has no backend.
 
 ## Extraction and machine-readable controls
