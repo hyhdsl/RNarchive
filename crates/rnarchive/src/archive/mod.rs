@@ -43,6 +43,8 @@ pub mod xz_container;
 pub mod zip;
 /// WinZip AES AE-1/AE-2 cryptography used by the ZIP adapter.
 mod zip_aes;
+/// Standalone single-file Zstandard support.
+pub mod zstd;
 
 pub use volumes::is_volume_path;
 
@@ -112,4 +114,10 @@ pub use zip::{
     extract_zip_volumes_with_options_and_password, info_zip_volumes_with_options_and_password,
     list_zip_volumes_with_options_and_password, test_zip_file_with_test_options,
     test_zip_volumes_with_options_and_password, test_zip_volumes_with_test_options,
+};
+pub use zstd::{
+    ZstdCreateOptions, ZstdCreateSummary, ZstdEntry, ZstdExtractSummary, ZstdInfo, ZstdTestSummary,
+    create_zstd_file, create_zstd_file_with_control, extract_zstd_file,
+    extract_zstd_file_with_options, info_zstd_file, list_zstd_file, test_zstd_file,
+    test_zstd_file_with_options,
 };

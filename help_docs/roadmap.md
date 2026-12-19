@@ -8,7 +8,7 @@ CLI still rejects the features listed there with explicit errors.
 
 - Formats: ZIP, 7z, tar, tar.gz, tar.bz2, tar.xz, standalone gzip (`.gz`),
   standalone bzip2 (`.bz2`), standalone XZ (`.xz`) and standalone LZ4
-  (`.lz4`) and Brotli (`.br`).
+  (`.lz4`), Brotli (`.br`) and Zstandard (`.zst`).
 - Commands: `create`, `extract`, `list`, `info`, `test`.
 - ZIP: Store/Deflate, ZIP64, legacy name decoding via `--zip-name-encoding`;
   WinZip AES AE-2 creation (AES-256) and AE-1/AE-2 read (AES-128/192/256),
