@@ -21,7 +21,7 @@ Input paths must be relative to the current directory and must not contain `..`.
 
 - Raw tar has no compression. Passing `--level` with `-t tar` is a usage error.
 - Regular files and directories are accepted, including hidden files and empty directories. Inputs are traversed in deterministic path-byte order.
-- On Unix raw filename bytes are retained; on Windows names must be valid UTF-8. Creation rejects NUL, control characters, separators inside components, symbolic links, special files, and Unix hard-linked files (link count > 1).
+- On Unix raw filename bytes are retained; on Windows names must be valid UTF-8. Creation rejects NUL, control characters, separators inside components, symbolic links and special files. Regular files that share a host hard link are accepted: the first archive-order member stores the payload and later members are written as standard typeflag `1` hard-link entries pointing at that stored path. A hard-linked file included alone is stored as an ordinary regular file.
 - The writer uses ustar whenever possible and a finite PAX profile only when a field needs it: paths that cannot be split into ustar name/prefix fields, sizes beyond the ustar octal range, and negative, out-of-range, or sub-second modification times.
 - Owners are stripped: uid/gid are 0 and user/group names are empty. File/directory type and the executable bit are stored; setuid/setgid/sticky and other permission bits are not retained.
 - `--reproducible` fixes entry mtimes to 1980-01-01 00:00:00 UTC in addition to the fixed ownership and deterministic ordering. The default preserves source modification times, including nanoseconds via PAX when needed.
@@ -29,11 +29,13 @@ Input paths must be relative to the current directory and must not contain `..`.
 
 ## tar reading and extraction
 
-- Accepted containers: ustar, GNU headers with GNU long names (`L` entries), and a tested PAX subset. Accepted per-file PAX keys: `path`, `size`, `mtime` (nanoseconds), and ignored metadata keys `uid`, `gid`, `uname`, `gname`, `atime`, `ctime`, `comment`, `hdrcharset`. Global PAX headers are limited to ignored `comment`, `charset`, and `hdrcharset` keys.
-- Rejected: GNU sparse entries and sparse PAX keywords, hard/symbolic link entries, devices, FIFOs, sockets, unknown typeflags, unknown PAX keywords (including vendor/xattr keys), and conflicting PAX/GNU names.
+- Accepted containers: ustar, GNU headers with GNU long names (`L`/`K` entries), and a tested PAX subset. Accepted per-file PAX keys: `path`, `linkpath`, `size`, `mtime` (nanoseconds), and ignored metadata keys `uid`, `gid`, `uname`, `gname`, `atime`, `ctime`, `comment`, `hdrcharset`. Global PAX headers are limited to ignored `comment`, `charset`, and `hdrcharset` keys.
+- Hard-link entries (typeflag `1`) carry no data; their linkname (ustar field, PAX `linkpath`, or GNU `K`) must resolve to another regular file entry in the same archive. Targets are normalized with the same absolute/`..`/host-name rules; missing targets, directory targets, self-links and cycles fail with `policy-denied` rather than creating a host link. A target may appear later in the archive because extraction defers link creation until all regular files are committed.
+- Rejected: GNU sparse entries and sparse PAX keywords, symbolic-link entries, devices, FIFOs, sockets, unknown typeflags, unknown PAX keywords (including vendor/xattr keys), and conflicting PAX/GNU names.
 - Zero padding between entries and after the two zero end-of-archive blocks is accepted. A missing second zero block, truncated blocks/data, invalid checksums, non-zero trailing data, and trailing zero padding beyond 64 MiB are rejected.
 - Entry names are validated before each entry is written. Absolute paths, `..`, NUL, duplicate normalized paths, and names rejected by the host path policy (including Windows reserved names and backslashes on Windows) are rejected. A leading `./` is normalized; `./` root directory markers are ignored.
 - Regular files are streamed into the same exclusive temporary file/commit layer as ZIP. Declared sizes, actual produced bytes, entry counts, name/path lengths, total bytes, PAX metadata (1 MiB cap), and memory budgets are checked. A later failure leaves previously committed files in place and reports `extraction incomplete after N committed files`.
+- Hard links are created through the confined destination layer only after their target regular file exists; targets outside the root, missing/non-regular targets, cross-device hard-link failures, conflicts and unsupported filesystems fail the extraction strictly. There is no fallback that silently copies the file as an independent regular file. With `--overwrite`, an existing regular destination may be replaced by a temporary link + rename; directories/symlinks/special destinations and an existing link target that is not an archive regular file are rejected.
 - Extracted files receive safe Unix permissions (owner read/write plus stored executable bits) and stored modification times (nanoseconds where the filesystem supports them). Directory modification times are restored after all entries; directory group/world permission bits are not restored yet.
 - `test` checks tar structure and stream readability only. Raw tar has no per-entry content checksum, so it cannot detect an arbitrary bit flip inside file data; tar.gz additionally relies on gzip's whole-stream CRC-32/ISIZE check. There is still no per-file checksum and CRC is not an authenticity mechanism.
 
@@ -46,7 +48,7 @@ Input paths must be relative to the current directory and must not contain `..`.
 
 ## Not yet supported
 
-- encryption/signatures, multi-volume archives, hard/special entries, sparse tar, xattrs/ACLs, and archive modification.
+- encryption/signatures, multi-volume archives, symbolic/special entries, sparse tar, xattrs/ACLs, and archive modification.
 - Directory group/world permission bits and whole-archive rollback are not restored or promised.
 - tar `test` cannot detect arbitrary content corruption; compressed tar wrappers
   check whole-stream CRCs only. Use ZIP when per-entry CRC validation is needed.

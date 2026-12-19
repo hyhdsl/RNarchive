@@ -32,7 +32,9 @@ The detailed compatibility tables and limitations remain in
 These are planned, not implemented:
 
 - **7z hard-link metadata**: deferred because the selected pure-Rust backend
-  exposes no hard-link metadata field.
+  exposes no hard-link metadata field; 7z format support is not available.
+  Standard **tar hard-link preservation** is implemented now (creation and
+  strict, confined extraction); ZIP/7z still reject hard-linked source inputs.
 - **NASM CRC-64/XZ integration**: deferred until `lzma-rust2` exposes a usable
   XZ check hook (or an upstream contribution is accepted); CRC32 is available
   in the current build.

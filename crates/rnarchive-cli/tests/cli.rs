@@ -1699,8 +1699,9 @@ fn encrypted_volumes_round_trip() {
 }
 
 #[test]
-/// Hard-linked source files are rejected on every host before output creation.
-fn hard_linked_inputs_are_rejected() {
+/// Tar preserves hard-linked sources as standard typeflag-1 entries, while
+/// ZIP/7z still reject hard-linked inputs before output creation.
+fn hard_linked_inputs_are_tar_preserved_and_zip7z_rejected() {
     let temp = TempDir::new();
     let work = temp.path().join("work");
     fs::create_dir_all(&work).expect("create work directory");
@@ -1714,6 +1715,40 @@ fn hard_linked_inputs_are_rejected() {
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("[policy-denied]"));
     assert!(!temp.path().join("hard.7z").exists());
+
+    let zip = run_in(
+        &work,
+        &["create", "-t", "zip", "-o", "../hard.zip", "a.txt", "b.txt"],
+    );
+    assert_eq!(zip.status.code(), Some(1));
+    assert!(text(&zip.stderr).contains("[policy-denied]"));
+    assert!(!temp.path().join("hard.zip").exists());
+
+    let tar_created = run_in(
+        &work,
+        &["create", "-t", "tar", "-o", "../hard.tar", "a.txt", "b.txt"],
+    );
+    assert!(
+        tar_created.status.success(),
+        "{}",
+        text(&tar_created.stderr)
+    );
+    let tar_path = temp.path().join("hard.tar");
+    let tar_text = tar_path.to_string_lossy().into_owned();
+    let listed = run(&["list", &tar_text]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert!(text(&listed.stdout).contains("a.txt"));
+    assert!(text(&listed.stdout).contains("b.txt -> a.txt"));
+
+    let out = temp.path().join("out");
+    fs::create_dir_all(&out).expect("create tar output");
+    let out_text = out.to_string_lossy().into_owned();
+    let extracted = run(&["extract", "-C", &out_text, &tar_text]);
+    assert!(extracted.status.success(), "{}", text(&extracted.stderr));
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"hard-link payload");
+    assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"hard-link payload");
+    fs::write(out.join("a.txt"), b"changed").expect("write through tar hard link");
+    assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"changed");
 }
 
 #[test]
