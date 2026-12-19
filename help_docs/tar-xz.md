@@ -22,8 +22,8 @@ when the tar layer parses it.
 ## Creation
 
 - Default **LZMA2 preset 6** with the **CRC64** XZ check. `-l 0..9` selects
-  the corresponding lzma-rust2 LZMA2 preset; the writer uses a single LZMA2
-  filter and no pre-filters.
+  the corresponding lzma-rust2 LZMA2 preset; the project XZ container writer
+  uses a single LZMA2 filter and no pre-filters for tar creation.
 - Preset dictionary sizes are 256 KiB (0), 1 MiB (1), 2 MiB (2), 4 MiB (3, 4),
   8 MiB (5, 6), 16 MiB (7), 32 MiB (8) and 64 MiB (9).
 - The encoder memory estimate must fit the shared memory budget. The default
@@ -42,14 +42,16 @@ when the tar layer parses it.
 - Concatenated XZ streams are accepted. XZ stream padding is accepted when it
   is zero bytes in a multiple of four; other trailing bytes are rejected with
   `corrupt-data`.
-- Accepted XZ check types are **none, CRC32, CRC64 and SHA-256** (the check
-  types supported by the pure-Rust `lzma-rust2` backend). Unknown check IDs and
-  unsupported filter IDs are reported as `unsupported-feature`. A checksum,
-  footer, index, truncation or header failure is `corrupt-data`.
-- Accepted filters are the XZ filters implemented by lzma-rust2: LZMA2 plus
-  Delta and the BCJ x86, PowerPC, IA64, ARM, ARMThumb, SPARC, ARM64 and RISC-V
-  filters, including valid chains with multiple pre-filters. Unsupported filter
-  IDs are rejected rather than silently misdecoded.
+- Accepted XZ check types are **none, CRC32, CRC64 and SHA-256**. The project
+  XZ container layer owns stream/block/index/footer framing and uses project
+  CRC32/CRC64 kernels plus SHA-256; LZMA2 and filter codecs come from
+  `lzma-rust2` public primitives. Unknown check IDs and unsupported filter IDs
+  are reported as `unsupported-feature`. A checksum, footer, index, truncation
+  or header failure is `corrupt-data`.
+- Accepted filters are LZMA2 plus Delta and the BCJ x86, PowerPC, IA64, ARM,
+  ARMThumb, SPARC, ARM64 and RISC-V filters, including valid chains with
+  multiple pre-filters. Unsupported filter IDs are rejected rather than
+  silently misdecoded.
 - Each block's LZMA2 dictionary memory requirement is checked against the
   shared memory budget **before allocation**; an oversized dictionary fails
   with `limit-exceeded`. The default writer budget note above applies to
@@ -67,7 +69,7 @@ when the tar layer parses it.
 
 - 7z and standalone `.xz` (non-tar) operation.
 - XZ encryption, signatures, multi-volume archives, filters outside the
-lzma-rust2-supported set, special entries, sparse tar, xattrs/ACLs and
+supported set, special entries, sparse tar, xattrs/ACLs and
   archive modification.
 - XZ levels outside `0..=9`; raw tar accepts no `--level` at all.
 

@@ -81,6 +81,8 @@ pub struct XzWriteOptions {
     pub filters: Vec<FilterConfig>,
     /// LZMA2 encoder options.
     pub lzma: Lzma2Options,
+    /// Optional uncompressed block size; `None` writes one block per stream.
+    pub block_size: Option<u64>,
 }
 
 impl Default for XzWriteOptions {
@@ -96,6 +98,7 @@ impl XzWriteOptions {
             check: XzCheck::Crc64,
             filters: Vec::new(),
             lzma: Lzma2Options::with_preset(preset),
+            block_size: None,
         }
     }
 }
@@ -103,9 +106,9 @@ impl XzWriteOptions {
 /// Streaming XZ writer backed by project container framing and lzma-rust2
 /// public LZMA2/filter writers.
 ///
-/// The current slice writes one block per stream. The API is intentionally
-/// separate from `lzma_rust2::XzWriter` until the container pair passes
-/// differential and reference-tool validation.
+/// Blocks are split at `XzWriteOptions::block_size` when set. The API is
+/// intentionally separate from `lzma_rust2::XzWriter` until the container pair
+/// passes differential and reference-tool validation.
 pub struct XzWriter<W: Write> {
     inner: Option<W>,
     chain: Option<FilterWriter<W>>,
@@ -151,21 +154,41 @@ impl<W: Write> XzWriter<W> {
         if self.chain.is_none() {
             self.start_block()?;
         }
-        let chain = self
-            .chain
-            .as_mut()
-            .ok_or_else(|| RnError::new(ErrorCode::InternalError, "XZ writer chain is missing"))?;
-        chain.write_all(data).map_err(|error| {
-            RnError::new(
-                ErrorCode::IoError,
-                format!("failed to write XZ block data: {error}"),
-            )
-        })?;
-        self.checksum.update(data);
-        self.block_uncompressed = self
-            .block_uncompressed
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| RnError::new(ErrorCode::LimitExceeded, "XZ input size overflows"))?;
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            if self.chain.is_none() {
+                self.start_block()?;
+            }
+            let limit = match self.options.block_size {
+                Some(size) => usize::try_from(size.saturating_sub(self.block_uncompressed))
+                    .unwrap_or(usize::MAX)
+                    .min(remaining.len()),
+                None => remaining.len(),
+            };
+            let chunk = &remaining[..limit];
+            let chain = self.chain.as_mut().ok_or_else(|| {
+                RnError::new(ErrorCode::InternalError, "XZ writer chain is missing")
+            })?;
+            chain.write_all(chunk).map_err(|error| {
+                RnError::new(
+                    ErrorCode::IoError,
+                    format!("failed to write XZ block data: {error}"),
+                )
+            })?;
+            self.checksum.update(chunk);
+            self.block_uncompressed = self
+                .block_uncompressed
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| RnError::new(ErrorCode::LimitExceeded, "XZ input size overflows"))?;
+            remaining = &remaining[limit..];
+            if self
+                .options
+                .block_size
+                .is_some_and(|size| self.block_uncompressed >= size)
+            {
+                self.finish_block()?;
+            }
+        }
         Ok(())
     }
 
@@ -181,43 +204,50 @@ impl<W: Write> XzWriter<W> {
         self.finished = true;
         self.ensure_header()?;
 
-        let mut output = if let Some(chain) = self.chain.take() {
-            let counting = chain.finish()?;
-            let compressed = counting.count;
-            let mut output = counting.inner;
-            let check = self.checksum.finalize();
-            let content_size = self
-                .block_header_size
-                .checked_add(compressed)
-                .and_then(|value| value.checked_add(check.len() as u64))
-                .ok_or_else(|| RnError::new(ErrorCode::LimitExceeded, "XZ block size overflows"))?;
-            let padding = (4 - (content_size % 4)) % 4;
-            output
-                .write_all(&[0_u8; 3][..padding as usize])
-                .map_err(|error| {
-                    RnError::new(
-                        ErrorCode::IoError,
-                        format!("failed to write XZ block padding: {error}"),
-                    )
-                })?;
-            output.write_all(&check).map_err(|error| {
-                RnError::new(
-                    ErrorCode::IoError,
-                    format!("failed to write XZ block check: {error}"),
-                )
-            })?;
-            self.index_records
-                .push((content_size, self.block_uncompressed));
-            output
-        } else {
-            self.inner.take().ok_or_else(|| {
-                RnError::new(ErrorCode::InternalError, "XZ inner writer is missing")
-            })?
-        };
+        self.finish_block()?;
+        let mut output = self
+            .inner
+            .take()
+            .ok_or_else(|| RnError::new(ErrorCode::InternalError, "XZ inner writer is missing"))?;
 
         write_index(&mut output, &self.index_records, self.options.check)?;
         write_footer(&mut output, &self.index_records, self.options.check)?;
         Ok(output)
+    }
+
+    fn finish_block(&mut self) -> Result<(), RnError> {
+        let Some(chain) = self.chain.take() else {
+            return Ok(());
+        };
+        let counting = chain.finish()?;
+        let compressed = counting.count;
+        let mut output = counting.inner;
+        let check = self.checksum.finalize();
+        let content_size = self
+            .block_header_size
+            .checked_add(compressed)
+            .and_then(|value| value.checked_add(check.len() as u64))
+            .ok_or_else(|| RnError::new(ErrorCode::LimitExceeded, "XZ block size overflows"))?;
+        let padding = (4 - (content_size % 4)) % 4;
+        output
+            .write_all(&[0_u8; 3][..padding as usize])
+            .map_err(|error| {
+                RnError::new(
+                    ErrorCode::IoError,
+                    format!("failed to write XZ block padding: {error}"),
+                )
+            })?;
+        output.write_all(&check).map_err(|error| {
+            RnError::new(
+                ErrorCode::IoError,
+                format!("failed to write XZ block check: {error}"),
+            )
+        })?;
+        self.index_records
+            .push((content_size, self.block_uncompressed));
+        self.inner = Some(output);
+        self.block_uncompressed = 0;
+        Ok(())
     }
 
     fn ensure_header(&mut self) -> Result<(), RnError> {
@@ -454,6 +484,12 @@ impl Checksum {
 }
 
 fn validate_options(options: &XzWriteOptions) -> Result<(), RnError> {
+    if options.block_size == Some(0) {
+        return Err(RnError::new(
+            ErrorCode::UsageError,
+            "XZ block size must be greater than zero",
+        ));
+    }
     if options.filters.len() > 3 {
         return Err(RnError::new(
             ErrorCode::UsageError,
@@ -1402,6 +1438,40 @@ mod tests {
             ..Default::default()
         };
         assert!(XzWriter::new(Vec::new(), options).is_err());
+    }
+
+    #[test]
+    /// A configured block size creates multiple index records and still
+    /// round-trips through the old reader.
+    fn block_splitting_round_trips() {
+        let data: Vec<u8> = (0..5000).map(|index| (index % 251) as u8).collect();
+        let mut options = XzWriteOptions::with_preset(1);
+        options.block_size = Some(1024);
+        let mut writer = XzWriter::new(Vec::new(), options).expect("writer");
+        writer.write_data(&data).expect("write");
+        let bytes = writer.finish().expect("finish");
+        assert_eq!(decode(bytes), data);
+    }
+
+    #[test]
+    /// Reusing the returned writer to append a second stream produces valid
+    /// concatenated XZ streams for the project reader.
+    fn concatenated_writer_streams_round_trip() {
+        let mut first = XzWriter::new(Vec::new(), XzWriteOptions::with_preset(1)).expect("writer");
+        first.write_data(b"first").expect("write first");
+        let bytes = first.finish().expect("finish first");
+        let mut second = XzWriter::new(bytes, XzWriteOptions::with_preset(1)).expect("writer");
+        second.write_data(b"second").expect("write second");
+        let bytes = second.finish().expect("finish second");
+        let mut reader = XzReader::new(
+            Cursor::new(bytes),
+            &Limits::default(),
+            true,
+            &CancelToken::new(),
+        );
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded).expect("reader");
+        assert_eq!(decoded, b"firstsecond");
     }
 
     fn our_stream(data: &[u8], check: XzCheck) -> Vec<u8> {
