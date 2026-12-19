@@ -3,7 +3,7 @@
 //! Build integration for the x86-64 NASM CRC kernels.
 //!
 //! The Rust reference implementation stays in `src/crc32.rs`. On x86-64 we
-//! assemble `src/crc32.asm` with NASM, archive the object with the platform
+//! assemble `src/crc32.asm` and `src/crc64.asm` with NASM, archive the objects with the platform
 //! archiver, and link it into this crate. Non-x86 targets do not set
 //! `rnarchive_nasm`; their `crc32::Crc32` keeps using the Rust reference path.
 //!
@@ -31,6 +31,8 @@ fn run(mut command: Command, what: &str) {
 fn main() {
     println!("cargo:rerun-if-changed=src/crc32.asm");
     println!("cargo:rerun-if-changed=src/crc32_tables.inc");
+    println!("cargo:rerun-if-changed=src/crc64.asm");
+    println!("cargo:rerun-if-changed=src/crc64_tables.inc");
     println!("cargo:rerun-if-env-changed=NASM");
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("target arch");
@@ -54,25 +56,25 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let nasm_source = manifest_dir.join("src").join("crc32.asm");
     let nasm_include = manifest_dir.join("src");
-    let object = out_dir.join(if target_env == "msvc" {
-        "crc32-asm.obj"
-    } else {
-        "crc32-asm.o"
-    });
-
     let nasm = env::var_os("NASM").unwrap_or_else(|| "nasm".into());
-    let mut assemble = Command::new(&nasm);
-    assemble
-        .arg("-f")
-        .arg(format)
-        .arg("-I")
-        .arg(&nasm_include)
-        .arg("-o")
-        .arg(&object)
-        .arg(&nasm_source);
-    run(assemble, "NASM assembly");
+    let extension = if target_env == "msvc" { "obj" } else { "o" };
+    let mut objects = Vec::new();
+    for stem in ["crc32", "crc64"] {
+        let object = out_dir.join(format!("{stem}-asm.{extension}"));
+        let source = manifest_dir.join("src").join(format!("{stem}.asm"));
+        let mut assemble = Command::new(&nasm);
+        assemble
+            .arg("-f")
+            .arg(format)
+            .arg("-I")
+            .arg(&nasm_include)
+            .arg("-o")
+            .arg(&object)
+            .arg(&source);
+        run(assemble, "NASM assembly");
+        objects.push(object);
+    }
 
     // Reuse cc's archiver discovery: ar on Unix, lib.exe on MSVC. This keeps
     // the build independent of a developer's shell PATH and respects the
@@ -88,7 +90,9 @@ fn main() {
     } else {
         archiver.arg("crs").arg(&library);
     }
-    archiver.arg(&object);
+    for object in &objects {
+        archiver.arg(object);
+    }
     run(archiver, "static archive creation");
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
