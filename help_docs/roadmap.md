@@ -9,11 +9,16 @@ CLI still rejects the features listed there with explicit errors.
 - Formats: ZIP, 7z, tar, tar.gz, tar.bz2, tar.xz, standalone gzip (`.gz`),
   standalone bzip2 (`.bz2`), standalone XZ (`.xz`) and standalone LZ4
   (`.lz4`), Brotli (`.br`) and Zstandard (`.zst`).
-- Commands: `create`, `extract`, `list`, `info`, `test`.
+- Commands: `create`, `modify` (ZIP first slice), `extract`, `list`, `info`, `test`.
 - ZIP: Store/Deflate, ZIP64, legacy name decoding via `--zip-name-encoding`;
   WinZip AES AE-2 creation (AES-256) and AE-1/AE-2 read (AES-128/192/256),
   payload-only encryption with visible names, per-entry salts; raw
   `.zip.001` split volumes.
+- ZIP modification: unencrypted single-file Store/Deflate/ZIP64 single-volume
+  archives; add/replace/delete via temporary prefix copy and central-directory
+  rebuild. Delete/replace are logical and leave old local data; encryption,
+  split volumes, rename and compaction are later slices. See
+  [ZIP modification](modify.md).
  - 7z: LZMA/LZMA2/COPY plus BZip2/Deflate/PPMd creation via `--7z-codec`; AES-256
   payload encryption and optional header encryption via
   `--addpassword`/`--password-file`; documented

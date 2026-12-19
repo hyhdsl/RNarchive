@@ -30,8 +30,9 @@ Windows and Linux.
   profile documented per format rather than implied by this overview.
   Standalone Brotli (`.br`) uses suffix-only detection as documented.
   Standalone Zstandard (`.zst`) supports standard frames with content checksum.
-- 🛠️ **Operations** — `create`, `extract`, `list`, `info`, and `test` through a
-  consistent command-line interface and a reusable core library.
+- 🛠️ **Operations** — `create`, ZIP `modify` (first slice: add/replace/delete),
+  `extract`, `list`, `info`, and `test` through a consistent command-line
+  interface and a reusable core library.
 - 🛡️ **Safety-first extraction** — validated archive paths, confined destination
   handling, explicit conflict policies, bounded resource use, and atomically
   committed files where the format allows. Unsupported entries fail with a

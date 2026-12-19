@@ -36,6 +36,18 @@ fallback; see [standalone gzip](gzip.md), [bzip2](bzip2.md), and [XZ](xz.md).
 RAR is deferred out of v0.1.0: RAR content is rejected with
 `unsupported-feature` and has no backend.
 
+## ZIP modification (first slice)
+
+`rnarchive modify` supports single-file, unencrypted Store/Deflate ZIP
+archives (including ZIP64 single-volume archives) with `--add`, `--replace`
+and `--delete`. It copies the data prefix before the central directory,
+appends new local records, rebuilds the central directory/end records and
+preserves untouched raw entries and the archive comment. Delete/replace are
+logical: old local data can remain and the file normally does not shrink.
+Encrypted or multi-volume archives, SFX/prefixed archives, rename, compaction,
+conversion and new/updated symbolic-link entries are not supported. See
+[ZIP modification](modify.md).
+
 ## Extraction and machine-readable controls
 
 - `extract --include GLOB` / `--exclude GLOB` (repeatable) select entries by

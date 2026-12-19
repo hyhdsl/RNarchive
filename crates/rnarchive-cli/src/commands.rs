@@ -50,11 +50,11 @@ use rnarchive::archive::xz::{
     xz_contains_tar,
 };
 use rnarchive::archive::zip::{
-    ZipArchive, ZipCreateOptions, ZipNameEncoding, ZipReadOptions, create_zip_file_with_control,
-    create_zip_volumes_with_control, extract_zip_file_with_extract_options,
-    extract_zip_volumes_with_extract_options, info_zip_volumes_with_options_and_password,
-    list_zip_volumes_with_options_and_password, test_zip_file_with_test_options,
-    test_zip_volumes_with_test_options,
+    ZipArchive, ZipCreateOptions, ZipModifyOp, ZipModifyOptions, ZipNameEncoding, ZipReadOptions,
+    create_zip_file_with_control, create_zip_volumes_with_control,
+    extract_zip_file_with_extract_options, extract_zip_volumes_with_extract_options,
+    info_zip_volumes_with_options_and_password, list_zip_volumes_with_options_and_password,
+    modify_zip_file, test_zip_file_with_test_options, test_zip_volumes_with_test_options,
 };
 use rnarchive::archive::zstd::{
     ZstdCreateOptions, create_zstd_file_with_control, extract_zstd_file_with_options,
@@ -66,7 +66,7 @@ use rnarchive::{
     RnError, Selection, TestOptions,
 };
 
-use crate::cli::{Command, ConflictArg, CreateArgs, ExtractArgs, Format, ReadArgs};
+use crate::cli::{Command, ConflictArg, CreateArgs, ExtractArgs, Format, ModifyArgs, ReadArgs};
 use crate::password::{prompt_existing_password, resolve_create_password, resolve_read_password};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +149,7 @@ impl ReadFormat {
 pub fn execute(command: Command, cancel: &CancelToken) -> Result<(), RnError> {
     match command {
         Command::Create(args) => create(args, cancel),
+        Command::Modify(args) => modify(args, cancel),
         Command::Extract(args) => extract(args, cancel),
         Command::List(args) => list(args, cancel),
         Command::Info(args) => info(args, cancel),
@@ -547,6 +548,63 @@ fn create(args: CreateArgs, cancel: &CancelToken) -> Result<(), RnError> {
             format_label(format),
             report.entries,
             report.bytes
+        );
+    }
+    Ok(())
+}
+
+/// Dispatches `modify` to the ZIP modification API.
+///
+/// The first slice accepts ZIP only and always writes a separate pending
+/// output that is committed after validation. Delete/update are logical
+/// central-directory operations; old local data may remain in the copied
+/// prefix and is not a secure-delete guarantee.
+fn modify(args: ModifyArgs, cancel: &CancelToken) -> Result<(), RnError> {
+    let mut operations = Vec::new();
+    for name in &args.delete {
+        operations.push(ZipModifyOp::Delete(name.clone()));
+    }
+    for replacement in &args.replace {
+        operations.push(ZipModifyOp::Replace {
+            name: replacement.name.clone(),
+            path: replacement.path.clone(),
+        });
+    }
+    for path in &args.add {
+        operations.push(ZipModifyOp::Add(path.clone()));
+    }
+    let options = ZipModifyOptions {
+        create: ZipCreateOptions {
+            level: args.level.unwrap_or(6),
+            reproducible: args.reproducible,
+            strategy: args.zip_strategy.map(Into::into).unwrap_or_default(),
+        },
+        read: ZipReadOptions {
+            name_encoding: args.zip_name_encoding,
+        },
+    };
+    let summary = modify_zip_file(
+        &args.archive,
+        &args.output,
+        args.overwrite,
+        &operations,
+        &options,
+        cancel,
+        &Limits::default(),
+    )?;
+    if args.json {
+        println!(
+            "{{\"operation\":\"modify\",\"format\":\"zip\",\"entries\":{},\"added\":{},\"replaced\":{},\"deleted\":{},\"uncompressed_size\":{}}}",
+            summary.entries,
+            summary.added,
+            summary.replaced,
+            summary.deleted,
+            summary.uncompressed_size
+        );
+    } else {
+        println!(
+            "Modified ZIP: {} entries (+{} added, {} replaced, {} deleted)",
+            summary.entries, summary.added, summary.replaced, summary.deleted
         );
     }
     Ok(())

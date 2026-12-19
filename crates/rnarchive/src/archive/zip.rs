@@ -321,6 +321,46 @@ impl Default for ZipCreateOptions {
     }
 }
 
+/// One operation in a ZIP modification request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZipModifyOp {
+    /// Add one file or directory (the collected path is its archive name).
+    Add(PathBuf),
+    /// Replace an existing regular-file entry with one regular file.
+    Replace {
+        /// Existing decoded archive entry name.
+        name: String,
+        /// Host path of the replacement content.
+        path: PathBuf,
+    },
+    /// Remove one entry from the central directory.
+    Delete(String),
+}
+
+/// Options controlling ZIP modification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ZipModifyOptions {
+    /// Compression/timestamp options for added and replaced entries.
+    pub create: ZipCreateOptions,
+    /// Name-decoding options for the source archive.
+    pub read: ZipReadOptions,
+}
+
+/// Summary of a ZIP modification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipModifySummary {
+    /// Final central-directory entry count.
+    pub entries: u64,
+    /// Number of entries appended by `add`.
+    pub added: u64,
+    /// Number of existing entries replaced.
+    pub replaced: u64,
+    /// Number of entries removed from the central directory.
+    pub deleted: u64,
+    /// Final declared uncompressed bytes of regular files.
+    pub uncompressed_size: u64,
+}
+
 /// Explicit interpretation of ZIP entry names that lack the UTF-8 flag.
 ///
 /// This is a read-only option (ADR-0005): names with general-purpose flag bit
@@ -523,6 +563,8 @@ pub struct ZipEntry {
     uses_zip64: bool,
     /// WinZip AES metadata when the entry uses method 99; `None` otherwise.
     aes: Option<ZipAesInfo>,
+    /// Raw central-directory record bytes (fixed header + name + extra + comment).
+    central_record: Vec<u8>,
 }
 
 impl ZipEntry {
@@ -595,6 +637,12 @@ impl ZipEntry {
     pub fn display_name(&self) -> String {
         escape_display(&self.name)
     }
+
+    /// Returns the decoded archive name exactly as stored, including a
+    /// directory's trailing `/`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 /// An opened ZIP archive with validated central and local headers.
@@ -612,6 +660,10 @@ pub struct ZipArchive<R> {
     zip64: bool,
     /// Archive comment length from the validated EOCD.
     comment_length: u16,
+    /// Offset of the central directory in the archive.
+    central_directory_offset: u64,
+    /// Raw archive comment bytes from the validated EOCD.
+    archive_comment: Vec<u8>,
     /// Password supplied when opening; empty when none was provided.
     ///
     /// Kept only so `test`/`extract` can decrypt entries. `Debug` is manual
@@ -632,6 +684,7 @@ impl<R> fmt::Debug for ZipArchive<R> {
             .field("entries", &self.entries)
             .field("zip64", &self.zip64)
             .field("comment_length", &self.comment_length)
+            .field("central_directory_offset", &self.central_directory_offset)
             .field("password_present", &self.password_present)
             .field("limits", &self.limits)
             .finish_non_exhaustive()
@@ -809,11 +862,19 @@ impl<R: Read + Seek> ZipArchive<R> {
             ));
         }
         if is_empty {
+            let archive_comment = read_vec_at(
+                &mut reader,
+                eocd_offset + 22,
+                u64::from(comment_length),
+                archive_len,
+            )?;
             return Ok(Self {
                 reader,
                 entries: Vec::new(),
                 zip64,
                 comment_length,
+                central_directory_offset: 0,
+                archive_comment,
                 password: password.to_owned(),
                 password_present: !password.is_empty(),
                 limits: *limits,
@@ -892,6 +953,18 @@ impl<R: Read + Seek> ZipArchive<R> {
             let name_bytes = read_vec_at(&mut reader, pos + 46, name_len, archive_len)?;
             let extra_bytes =
                 read_vec_at(&mut reader, pos + 46 + name_len, extra_len, archive_len)?;
+            let entry_comment = read_vec_at(
+                &mut reader,
+                pos + 46 + name_len + extra_len,
+                entry_comment_len,
+                archive_len,
+            )?;
+            let mut central_record =
+                Vec::with_capacity(46 + name_bytes.len() + extra_bytes.len() + entry_comment.len());
+            central_record.extend_from_slice(&fixed);
+            central_record.extend_from_slice(&name_bytes);
+            central_record.extend_from_slice(&extra_bytes);
+            central_record.extend_from_slice(&entry_comment);
             pos = next;
 
             // Reject encryption/patching/unknown flags before interpreting
@@ -1022,6 +1095,7 @@ impl<R: Read + Seek> ZipArchive<R> {
                 unix_mode,
                 uses_zip64: needs_uncompressed || needs_compressed || needs_offset || needs_disk,
                 aes,
+                central_record,
             });
         }
         // A count that finished before EOF leaves unparsed central bytes; a
@@ -1038,11 +1112,19 @@ impl<R: Read + Seek> ZipArchive<R> {
         if entries.is_empty() {
             return Err(corrupt("central directory declares no entries"));
         }
+        let archive_comment = read_vec_at(
+            &mut reader,
+            eocd_offset + 22,
+            u64::from(comment_length),
+            archive_len,
+        )?;
         Ok(Self {
             reader,
             entries,
             zip64,
             comment_length,
+            central_directory_offset: cd_offset,
+            archive_comment,
             password: password.to_owned(),
             password_present: !password.is_empty(),
             limits: *limits,
@@ -1704,73 +1786,7 @@ pub fn create_zip_with_password_and_control(
         || cd_offset >= ZIP64_U32_LIMIT
         || cd_size >= ZIP64_U32_LIMIT
         || records.iter().any(|record| record.zip64);
-    if needs_zip64 {
-        // ZIP64 EOCD record (fixed 56 bytes, with record-size field 44) is
-        // followed by its 20-byte locator; EOCD below then uses sentinel fields.
-        let z64_offset = output.stream_position()?;
-        let mut z64 = [0_u8; 56];
-        put_u32(&mut z64, 0, ZIP64_EOCD_SIGNATURE);
-        put_u64(&mut z64, 4, 44);
-        put_u16(&mut z64, 12, VERSION_MADE_BY);
-        put_u16(&mut z64, 14, 45);
-        put_u32(&mut z64, 16, 0);
-        put_u32(&mut z64, 20, 0);
-        put_u64(&mut z64, 24, entries);
-        put_u64(&mut z64, 32, entries);
-        put_u64(&mut z64, 40, cd_size);
-        put_u64(&mut z64, 48, cd_offset);
-        output.write_all(&z64).map_err(write_failure)?;
-        let mut locator = [0_u8; 20];
-        put_u32(&mut locator, 0, ZIP64_LOCATOR_SIGNATURE);
-        put_u32(&mut locator, 4, 0);
-        put_u64(&mut locator, 8, z64_offset);
-        put_u32(&mut locator, 16, 1);
-        output.write_all(&locator).map_err(write_failure)?;
-    }
-    // Fixed EOCD: disk fields are zero (single disk). In ZIP64 mode this
-    // implementation writes all sentinels and the locator provides full values.
-    let mut eocd = [0_u8; 22];
-    put_u32(&mut eocd, 0, EOCD_SIGNATURE);
-    put_u16(&mut eocd, 4, 0);
-    put_u16(&mut eocd, 6, 0);
-    put_u16(
-        &mut eocd,
-        8,
-        if needs_zip64 {
-            u16::MAX
-        } else {
-            entries as u16
-        },
-    );
-    put_u16(
-        &mut eocd,
-        10,
-        if needs_zip64 {
-            u16::MAX
-        } else {
-            entries as u16
-        },
-    );
-    put_u32(
-        &mut eocd,
-        12,
-        if needs_zip64 {
-            u32::MAX
-        } else {
-            cd_size as u32
-        },
-    );
-    put_u32(
-        &mut eocd,
-        16,
-        if needs_zip64 {
-            u32::MAX
-        } else {
-            cd_offset as u32
-        },
-    );
-    put_u16(&mut eocd, 20, 0);
-    output.write_all(&eocd).map_err(write_failure)?;
+    write_zip_end_records(output, entries, cd_offset, cd_size, needs_zip64, &[])?;
     Ok(CreateSummary {
         entries,
         uncompressed_size: total_uncompressed,
@@ -1874,6 +1890,393 @@ pub fn create_zip_file_with_control(
     )?;
     pending.commit()?;
     Ok(summary)
+}
+
+/// Modifies one ZIP archive into `output_path` without touching the source.
+///
+/// The first slice is intentionally conservative: single-file, unencrypted,
+/// Store/Deflate, ZIP64 single-volume archives; add/update/delete only.
+/// Unchanged entries are copied as raw bytes with their original central
+/// records. Delete/update are logical operations and leave old local data in
+/// the copied prefix; the output does not shrink unless selected as a
+/// synthetic empty archive.
+pub fn modify_zip_file(
+    archive_path: &Path,
+    output_path: &Path,
+    overwrite: bool,
+    operations: &[ZipModifyOp],
+    options: &ZipModifyOptions,
+    cancel: &CancelToken,
+    limits: &Limits,
+) -> Result<ZipModifySummary, RnError> {
+    if options.create.level > 9 {
+        return Err(RnError::usage(
+            "ZIP compression level must be between 0 and 9",
+        ));
+    }
+    if operations.is_empty() {
+        return Err(RnError::usage(
+            "ZIP modification requires at least one add, replace or delete operation",
+        ));
+    }
+
+    let mut add_inputs = Vec::new();
+    let mut replace_inputs = Vec::new();
+    for operation in operations {
+        match operation {
+            ZipModifyOp::Add(path) => add_inputs.push(path.clone()),
+            ZipModifyOp::Replace { path, .. } => replace_inputs.push(path.clone()),
+            ZipModifyOp::Delete(_) => {}
+        }
+    }
+    let mut source_paths = add_inputs.clone();
+    source_paths.extend(replace_inputs.iter().cloned());
+    validate_output_path(output_path, &source_paths)?;
+    if crate::archive::is_volume_path(archive_path) {
+        return Err(unsupported_feature(
+            "ZIP modification does not support multi-volume archives",
+        ));
+    }
+
+    let file = File::open(archive_path).map_err(|error| {
+        io_failure(
+            &format!("failed to open source archive '{}'", archive_path.display()),
+            error,
+        )
+    })?;
+    let mut archive = ZipArchive::open_with_options_and_password(file, &options.read, "", limits)?;
+    if archive
+        .entries
+        .iter()
+        .any(|entry| entry.is_encrypted() || entry.flags & FLAG_ENCRYPTED != 0)
+    {
+        return Err(unsupported_feature(
+            "ZIP modification does not support encrypted archives",
+        ));
+    }
+
+    let old_entries = archive.entries.clone();
+    let old_paths = old_entries
+        .iter()
+        .map(|entry| entry.path.as_path().to_path_buf())
+        .collect::<HashSet<_>>();
+    let mut deleted = HashSet::new();
+    let mut replaced = HashSet::new();
+    let mut replacement_sources = Vec::new();
+
+    for operation in operations {
+        match operation {
+            ZipModifyOp::Delete(name) => {
+                let index = find_zip_entry_index(&old_entries, name)
+                    .ok_or_else(|| RnError::usage(format!("ZIP entry '{name}' does not exist")))?;
+                if replaced.contains(&index) || !deleted.insert(index) {
+                    return Err(RnError::usage(format!(
+                        "ZIP entry '{name}' is modified more than once"
+                    )));
+                }
+            }
+            ZipModifyOp::Replace { name, path } => {
+                let index = find_zip_entry_index(&old_entries, name)
+                    .ok_or_else(|| RnError::usage(format!("ZIP entry '{name}' does not exist")))?;
+                if old_entries[index].kind != EntryKind::File {
+                    return Err(RnError::usage(format!(
+                        "ZIP entry '{name}' is not a regular file"
+                    )));
+                }
+                if deleted.contains(&index) || !replaced.insert(index) {
+                    return Err(RnError::usage(format!(
+                        "ZIP entry '{name}' is modified more than once"
+                    )));
+                }
+                let mut sources = collect_sources(std::slice::from_ref(path), limits)?;
+                if sources.len() != 1 || sources[0].kind != EntryKind::File {
+                    return Err(RnError::usage(format!(
+                        "ZIP replacement for '{name}' requires exactly one regular file"
+                    )));
+                }
+                let mut source = sources.remove(0);
+                source.stored_path = old_entries[index].name().to_owned();
+                replacement_sources.push(source);
+            }
+            ZipModifyOp::Add(_) => {}
+        }
+    }
+
+    let add_sources = collect_sources(&add_inputs, limits)?;
+    let mut new_paths = HashSet::new();
+    for source in &add_sources {
+        let path = SafePath::parse(Path::new(&source.stored_path))?;
+        let key = path.as_path().to_path_buf();
+        if old_paths.contains(&key) || !new_paths.insert(key) {
+            return Err(RnError::usage(format!(
+                "ZIP entry '{}' already exists",
+                source.stored_path
+            )));
+        }
+    }
+
+    let mut new_sources = replacement_sources;
+    new_sources.extend(add_sources.iter().cloned());
+    let retained = (0..old_entries.len())
+        .filter(|index| !deleted.contains(index) && !replaced.contains(index))
+        .collect::<Vec<_>>();
+    let final_entries = (retained.len() + new_sources.len()) as u64;
+    limits.check_entries(final_entries)?;
+    let mut final_uncompressed = 0_u64;
+    for index in &retained {
+        if old_entries[*index].kind == EntryKind::File {
+            final_uncompressed = final_uncompressed
+                .checked_add(old_entries[*index].uncompressed_size)
+                .ok_or_else(|| limit_error("total uncompressed size overflows"))?;
+        }
+    }
+    for source in &new_sources {
+        if source.kind == EntryKind::File {
+            final_uncompressed = final_uncompressed
+                .checked_add(source.size)
+                .ok_or_else(|| limit_error("total uncompressed size overflows"))?;
+        }
+    }
+    limits.check_total_size(final_uncompressed)?;
+
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| RnError::usage("output archive path must include a file name"))?;
+    let parent = output_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let safe_name = SafePath::parse(Path::new(file_name))?;
+    let target = TargetDir::open(parent)?;
+    let mut pending = target.create_file(&safe_name, overwrite)?;
+    pending.truncate(0)?;
+    pending.seek(SeekFrom::Start(0))?;
+
+    if final_entries == 0 {
+        write_zip_end_records(&mut pending, 0, 0, 0, false, &archive.archive_comment)?;
+    } else {
+        let before = archive.reader.metadata().map_err(read_failure)?;
+        archive
+            .reader
+            .seek(SeekFrom::Start(0))
+            .map_err(read_failure)?;
+        let mut remaining = archive.central_directory_offset;
+        let mut buffer = vec![0_u8; COPY_BUFFER_SIZE];
+        while remaining > 0 {
+            cancel.check()?;
+            let chunk = usize::try_from(remaining.min(buffer.len() as u64))
+                .map_err(|_| limit_error("ZIP copy length overflows"))?;
+            let count = archive
+                .reader
+                .read(&mut buffer[..chunk])
+                .map_err(read_failure)?;
+            if count == 0 {
+                return Err(corrupt("ZIP source ended before its data prefix"));
+            }
+            pending.write_all(&buffer[..count]).map_err(write_failure)?;
+            remaining -= count as u64;
+        }
+        let after = archive.reader.metadata().map_err(read_failure)?;
+        if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+            return Err(source_changed(
+                "source ZIP changed while it was being copied",
+            ));
+        }
+
+        let mut new_records = Vec::with_capacity(new_sources.len());
+        for source in &new_sources {
+            cancel.check()?;
+            new_records.push(write_modified_zip_entry(
+                &mut pending,
+                source,
+                &options.create,
+                cancel,
+            )?);
+        }
+        let cd_offset = pending.stream_position()?;
+        for index in &retained {
+            pending
+                .write_all(&old_entries[*index].central_record)
+                .map_err(write_failure)?;
+        }
+        for record in &new_records {
+            write_central_record(&mut pending, record)?;
+        }
+        let cd_end = pending.stream_position()?;
+        let cd_size = cd_end - cd_offset;
+        let needs_zip64 = entries_need_zip64(final_entries, cd_offset, cd_size)
+            || archive.zip64
+            || retained.iter().any(|index| old_entries[*index].uses_zip64)
+            || new_records.iter().any(|record| record.zip64);
+        write_zip_end_records(
+            &mut pending,
+            final_entries,
+            cd_offset,
+            cd_size,
+            needs_zip64,
+            &archive.archive_comment,
+        )?;
+    }
+    pending.commit()?;
+    Ok(ZipModifySummary {
+        entries: final_entries,
+        added: add_sources.len() as u64,
+        replaced: replacement_count(operations),
+        deleted: deleted.len() as u64,
+        uncompressed_size: final_uncompressed,
+    })
+}
+
+/// Counts replacement operations for the public summary.
+fn replacement_count(operations: &[ZipModifyOp]) -> u64 {
+    operations
+        .iter()
+        .filter(|operation| matches!(operation, ZipModifyOp::Replace { .. }))
+        .count() as u64
+}
+
+fn find_zip_entry_index(entries: &[ZipEntry], name: &str) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| entry.name == name)
+        .or_else(|| {
+            if name.ends_with('/') {
+                None
+            } else {
+                let directory_name = format!("{name}/");
+                entries
+                    .iter()
+                    .position(|entry| entry.name == directory_name)
+            }
+        })
+}
+
+fn write_modified_zip_entry(
+    output: &mut PendingFile,
+    source: &SourceEntry,
+    options: &ZipCreateOptions,
+    cancel: &CancelToken,
+) -> Result<CentralRecord, RnError> {
+    let time = ZipTime::from_system_time(source.modified, options.reproducible);
+    let (dos_date, dos_time) = time.to_dos();
+    let local_offset = output.stream_position()?;
+    match source.kind {
+        EntryKind::Directory => {
+            let name = format!("{}/", source.stored_path);
+            let name_bytes = name.as_bytes();
+            if name_bytes.len() > usize::from(u16::MAX) {
+                return Err(policy_error("ZIP entry name is too long"));
+            }
+            write_local_header(
+                output,
+                20,
+                METHOD_STORE,
+                dos_date,
+                dos_time,
+                name_bytes,
+                LocalHeaderExtras {
+                    zip64: false,
+                    aes: None,
+                },
+            )?;
+            Ok(CentralRecord {
+                name,
+                kind: EntryKind::Directory,
+                method: METHOD_STORE,
+                time,
+                crc32: 0,
+                compressed_size: 0,
+                uncompressed_size: 0,
+                local_header_offset: local_offset,
+                unix_mode: DEFAULT_DIRECTORY_MODE,
+                zip64: false,
+                aes: None,
+            })
+        }
+        EntryKind::File => {
+            let name = source.stored_path.clone();
+            let name_bytes = name.as_bytes();
+            if name_bytes.len() > usize::from(u16::MAX) {
+                return Err(policy_error("ZIP entry name is too long"));
+            }
+            let zip64 = source.size >= ZIP64_U32_LIMIT;
+            let initial_method = match options.strategy {
+                ZipDeflateStrategy::Store => METHOD_STORE,
+                ZipDeflateStrategy::Deflate => METHOD_DEFLATE,
+                ZipDeflateStrategy::Auto if options.level == 0 || source.size == 0 => METHOD_STORE,
+                ZipDeflateStrategy::Auto => METHOD_DEFLATE,
+            };
+            write_local_header(
+                output,
+                if zip64 { 45 } else { 20 },
+                initial_method,
+                dos_date,
+                dos_time,
+                name_bytes,
+                LocalHeaderExtras { zip64, aes: None },
+            )?;
+            let data_start = output.stream_position()?;
+            let (method, crc32, written, compressed_size) = if initial_method == METHOD_DEFLATE {
+                let (crc32, written, compressed) =
+                    deflate_source(output, source, options.level, cancel)?;
+                if options.strategy == ZipDeflateStrategy::Auto && compressed >= written {
+                    output.seek(SeekFrom::Start(data_start))?;
+                    output.truncate(data_start)?;
+                    output.seek(SeekFrom::Start(data_start))?;
+                    let (crc32, written) = store_source(output, source, cancel)?;
+                    (METHOD_STORE, crc32, written, written)
+                } else {
+                    (METHOD_DEFLATE, crc32, written, compressed)
+                }
+            } else {
+                let (crc32, written) = store_source(output, source, cancel)?;
+                (METHOD_STORE, crc32, written, written)
+            };
+            if written != source.size {
+                return Err(source_changed(
+                    "source file size changed while modifying ZIP",
+                ));
+            }
+            patch_local_header(
+                output,
+                &LocalPatch {
+                    header_offset: local_offset,
+                    name_len: name_bytes.len(),
+                    zip64,
+                    method,
+                    crc32,
+                    compressed_size,
+                    uncompressed_size: written,
+                },
+            )?;
+            output.seek(SeekFrom::End(0))?;
+            Ok(CentralRecord {
+                name,
+                kind: EntryKind::File,
+                method,
+                time,
+                crc32,
+                compressed_size,
+                uncompressed_size: written,
+                local_header_offset: local_offset,
+                unix_mode: if source.executable {
+                    EXECUTABLE_FILE_MODE
+                } else {
+                    DEFAULT_FILE_MODE
+                },
+                zip64,
+                aes: None,
+            })
+        }
+        EntryKind::Symlink => Err(policy_error(
+            "ZIP modification cannot create symbolic-link entries",
+        )),
+    }
+}
+
+/// Whether end-of-central-directory records need ZIP64 fields for the shape.
+fn entries_need_zip64(entries: u64, cd_offset: u64, cd_size: u64) -> bool {
+    entries >= u64::from(u16::MAX) || cd_offset >= ZIP64_U32_LIMIT || cd_size >= ZIP64_U32_LIMIT
 }
 
 /// Creates a raw 7-Zip-style multi-volume ZIP archive.
@@ -2664,6 +3067,57 @@ fn write_central_record(output: &mut PendingFile, record: &CentralRecord) -> Res
             .write_all(&extra[..extra_len])
             .map_err(write_failure)?;
     }
+    Ok(())
+}
+
+/// Writes the ZIP64 end records (when needed), locator, EOCD and archive comment.
+fn write_zip_end_records(
+    output: &mut PendingFile,
+    entries: u64,
+    cd_offset: u64,
+    cd_size: u64,
+    zip64: bool,
+    comment: &[u8],
+) -> Result<(), RnError> {
+    if comment.len() > usize::from(u16::MAX) {
+        return Err(limit_error("ZIP archive comment is too long"));
+    }
+    if zip64 {
+        let z64_offset = output.stream_position()?;
+        let mut z64 = [0_u8; 56];
+        put_u32(&mut z64, 0, ZIP64_EOCD_SIGNATURE);
+        put_u64(&mut z64, 4, 44);
+        put_u16(&mut z64, 12, VERSION_MADE_BY);
+        put_u16(&mut z64, 14, 45);
+        put_u32(&mut z64, 16, 0);
+        put_u32(&mut z64, 20, 0);
+        put_u64(&mut z64, 24, entries);
+        put_u64(&mut z64, 32, entries);
+        put_u64(&mut z64, 40, cd_size);
+        put_u64(&mut z64, 48, cd_offset);
+        output.write_all(&z64).map_err(write_failure)?;
+        let mut locator = [0_u8; 20];
+        put_u32(&mut locator, 0, ZIP64_LOCATOR_SIGNATURE);
+        put_u32(&mut locator, 4, 0);
+        put_u64(&mut locator, 8, z64_offset);
+        put_u32(&mut locator, 16, 1);
+        output.write_all(&locator).map_err(write_failure)?;
+    }
+    let mut eocd = [0_u8; 22];
+    put_u32(&mut eocd, 0, EOCD_SIGNATURE);
+    put_u16(&mut eocd, 4, 0);
+    put_u16(&mut eocd, 6, 0);
+    put_u16(&mut eocd, 8, if zip64 { u16::MAX } else { entries as u16 });
+    put_u16(&mut eocd, 10, if zip64 { u16::MAX } else { entries as u16 });
+    put_u32(&mut eocd, 12, if zip64 { u32::MAX } else { cd_size as u32 });
+    put_u32(
+        &mut eocd,
+        16,
+        if zip64 { u32::MAX } else { cd_offset as u32 },
+    );
+    put_u16(&mut eocd, 20, comment.len() as u16);
+    output.write_all(&eocd).map_err(write_failure)?;
+    output.write_all(comment).map_err(write_failure)?;
     Ok(())
 }
 

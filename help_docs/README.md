@@ -14,6 +14,7 @@ RNarchive is in early bootstrap. This directory will hold the public user and co
 - [standalone LZ4 usage and limits](lz4.md) — fixed LZ4 Frame profile, checksum/block-size, concatenated frames and rejection rules.
 - [standalone Brotli usage and limits](brotli.md) — suffix-only detection, quality/window, raw-stream integrity and limits.
 - [standalone Zstd usage and limits](zstd.md) — standard frame detection, level/checksum/window rules, concatenation and limits.
+- [ZIP modification](modify.md) — first-slice add/replace/delete semantics, logical deletion and limits.
 - [7z usage and limits](sevenz.md) — whitelist codecs/filters, COPY/LZMA2 creation, solid reading, limits and security rules.
 - [Format and metadata compatibility matrix](compatibility.md) — command matrix, read methods, rejected features and metadata restoration.
 - [Installing RNarchive](installation.md) — Windows MSI variants, Linux glibc/musl archives, checksum and build provenance guidance.

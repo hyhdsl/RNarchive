@@ -33,6 +33,8 @@ pub struct Cli {
 pub enum Command {
     /// Create an archive from files or directories.
     Create(CreateArgs),
+    /// Modify an existing ZIP archive into a new output archive.
+    Modify(ModifyArgs),
     /// Extract an archive.
     Extract(ExtractArgs),
     /// List archive entries without writing extracted files.
@@ -41,6 +43,82 @@ pub enum Command {
     Info(ReadArgs),
     /// Verify archive integrity without extracting.
     Test(ReadArgs),
+}
+
+/// One `--replace NAME=FILE` argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipReplaceArg {
+    /// Existing decoded archive entry name.
+    pub name: String,
+    /// Host path of the replacement content.
+    pub path: PathBuf,
+}
+
+/// Parses a `--replace NAME=FILE` argument.
+fn parse_zip_replace(value: &str) -> Result<ZipReplaceArg, String> {
+    let (name, path) = value
+        .split_once('=')
+        .ok_or_else(|| "--replace expects NAME=FILE".to_owned())?;
+    if name.is_empty() || path.is_empty() {
+        return Err("--replace expects a non-empty NAME and FILE".to_owned());
+    }
+    Ok(ZipReplaceArg {
+        name: name.to_owned(),
+        path: PathBuf::from(path),
+    })
+}
+
+/// Arguments accepted by `rnarchive modify`.
+///
+/// The first slice modifies one ZIP archive into a new output path. The source
+/// is never opened for writing; all changes go through a temporary file and
+/// commit. Delete/update are logical central-directory operations; old local
+/// data can remain in the copied prefix.
+#[derive(Debug, Args)]
+pub struct ModifyArgs {
+    /// Source ZIP archive to read.
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: PathBuf,
+    /// Destination ZIP archive path.
+    #[arg(short = 'o', long = "output", value_name = "ARCHIVE")]
+    pub output: PathBuf,
+    /// Add one file or directory (the collected path becomes its archive name).
+    #[arg(long = "add", value_name = "INPUT", action = clap::ArgAction::Append)]
+    pub add: Vec<PathBuf>,
+    /// Replace one existing regular-file entry: NAME=FILE.
+    #[arg(
+        long = "replace",
+        value_name = "NAME=FILE",
+        value_parser = parse_zip_replace,
+        action = clap::ArgAction::Append
+    )]
+    pub replace: Vec<ZipReplaceArg>,
+    /// Delete one existing entry by decoded archive name.
+    #[arg(long = "delete", value_name = "NAME", action = clap::ArgAction::Append)]
+    pub delete: Vec<String>,
+    /// Compression level 0..=9 for added/replaced entries.
+    #[arg(
+        short = 'l',
+        long = "level",
+        value_name = "LEVEL",
+        value_parser = clap::value_parser!(u8).range(0..=9)
+    )]
+    pub level: Option<u8>,
+    /// Method policy for added/replaced regular files.
+    #[arg(long = "zip-strategy", value_name = "POLICY", value_enum)]
+    pub zip_strategy: Option<ZipStrategyArg>,
+    /// Fixed timestamps/normalised metadata for added/replaced entries.
+    #[arg(long)]
+    pub reproducible: bool,
+    /// Replace an existing output archive.
+    #[arg(long)]
+    pub overwrite: bool,
+    /// Emit one JSON result object on standard output instead of human text.
+    #[arg(long)]
+    pub json: bool,
+    /// Explicit encoding for source ZIP names without the UTF-8 flag.
+    #[arg(long = "zip-name-encoding", value_name = "ENCODING")]
+    pub zip_name_encoding: Option<ZipNameEncoding>,
 }
 
 /// Arguments accepted by `rnarchive create`.
