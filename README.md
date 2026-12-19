@@ -3,7 +3,7 @@
 [![CI](https://github.com/hyhdsl/RNarchive/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hyhdsl/RNarchive/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-📦 **A security-minded archive core and command-line tool, written in Rust.**
+📦 **A security-minded archive core and command-line tool, written in Rust with NASM x86-64 kernels.**
 
 RNarchive creates, extracts, lists, inspects, and tests archive files. It is
 built as a reusable library with a thin CLI: format adapters, confined platform
@@ -28,6 +28,7 @@ Windows and Linux.
   `tar.bz2`, `tar.xz`), and standalone single-file gzip (`.gz`), bzip2
   (`.bz2`), XZ (`.xz`), and LZ4 Frame (`.lz4`), with the exact codec, metadata, and interoperability
   profile documented per format rather than implied by this overview.
+  Standalone Brotli (`.br`) uses suffix-only detection as documented.
 - 🛠️ **Operations** — `create`, `extract`, `list`, `info`, and `test` through a
   consistent command-line interface and a reusable core library.
 - 🛡️ **Safety-first extraction** — validated archive paths, confined destination
@@ -104,7 +105,7 @@ encryption, volume, and metadata rules.
   [tar and gzip](help_docs/tar-gzip.md), [tar.bz2](help_docs/tar-bz2.md),
   [tar.xz](help_docs/tar-xz.md), [standalone gzip](help_docs/gzip.md),
   [standalone bzip2](help_docs/bzip2.md), [standalone XZ](help_docs/xz.md),
-  [standalone LZ4](help_docs/lz4.md).
+  [standalone LZ4](help_docs/lz4.md), [standalone Brotli](help_docs/brotli.md).
 - [Contributing](CONTRIBUTING.md) — workflow, DCO, tests, and documentation rules.
 - [Security policy](SECURITY.md) — private vulnerability reporting.
 - [License](LICENSE), [NOTICE](NOTICE), and

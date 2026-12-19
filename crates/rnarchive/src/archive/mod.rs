@@ -16,6 +16,8 @@
 //! are added as sibling modules with their own feature gate rather than by
 //! expanding the CLI match arms alone.
 
+/// Standalone single-file Brotli support.
+pub mod brotli;
 /// Standalone single-file bzip2 support.
 pub mod bzip2;
 /// Legacy code page 437 filename decoding used by ZIP.
@@ -44,6 +46,12 @@ mod zip_aes;
 
 pub use volumes::is_volume_path;
 
+pub use brotli::{
+    BrotliCreateOptions, BrotliCreateSummary, BrotliEntry, BrotliExtractSummary, BrotliInfo,
+    BrotliTestSummary, create_brotli_file, create_brotli_file_with_control, extract_brotli_file,
+    extract_brotli_file_with_options, info_brotli_file, list_brotli_file, test_brotli_file,
+    test_brotli_file_with_options,
+};
 pub use bzip2::{
     Bzip2CreateOptions, Bzip2CreateSummary, Bzip2Entry, Bzip2ExtractSummary, Bzip2Info,
     Bzip2TestSummary, bzip2_contains_tar, create_bzip2_file, create_bzip2_file_with_control,
