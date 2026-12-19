@@ -66,6 +66,10 @@ def main() -> None:
     parser.add_argument("--7z-dict-size", dest="sevenz_dict_size", default=None)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--baseline", default=None)
+    parser.add_argument("--write-baseline", default=None)
+    parser.add_argument("--min-throughput-ratio", type=float, default=0.5)
+    parser.add_argument("--max-size-growth", type=float, default=1.05)
     args = parser.parse_args()
 
     binary = pathlib.Path(args.bin).resolve()
@@ -77,6 +81,10 @@ def main() -> None:
     ]
     if args.size_mib <= 0 or args.rounds <= 0:
         raise SystemExit("--size-mib and --rounds must be positive")
+    if args.min_throughput_ratio <= 0:
+        raise SystemExit("--min-throughput-ratio must be positive")
+    if args.max_size_growth < 1:
+        raise SystemExit("--max-size-growth must be at least 1")
     payload = make_payload(args.size_mib * 1024 * 1024)
     total_bytes = sum(len(content) for content in payload.values())
 
@@ -154,6 +162,91 @@ def main() -> None:
                             ),
                         }
                     )
+
+    baseline_rows = None
+    if args.baseline:
+        baseline = json.loads(pathlib.Path(args.baseline).read_text())
+        expected = {
+            "size_mib": args.size_mib,
+            "level": args.level,
+            "formats": formats,
+            "threads": thread_counts,
+            "7z_dict_size": args.sevenz_dict_size,
+        }
+        for key, value in expected.items():
+            if baseline.get(key) != value:
+                raise SystemExit(
+                    f"baseline {key} mismatch: {baseline.get(key)!r} != {value!r}"
+                )
+        baseline_rows = baseline.get("rows", [])
+        current_keys = {
+            (row["format"], row["threads"], row["round"])
+            for row in rows
+            if "error" not in row
+        }
+        expected_keys = {
+            (row["format"], row["threads"], row["round"])
+            for row in baseline_rows
+        }
+        if current_keys != expected_keys:
+            raise SystemExit(
+                f"baseline row keys mismatch: {sorted(current_keys)} != "
+                f"{sorted(expected_keys)}"
+            )
+        failed = False
+        current_by_key = {
+            (row["format"], row["threads"], row["round"]): row for row in rows
+        }
+        for baseline_row in baseline_rows:
+            key = (
+                baseline_row["format"],
+                baseline_row["threads"],
+                baseline_row["round"],
+            )
+            current = current_by_key[key]
+            size_ratio = current["bytes"] / baseline_row["bytes"]
+            speed_ratio = (
+                current["mib_per_second"] / baseline_row["mib_per_second"]
+            )
+            ok = (
+                size_ratio <= args.max_size_growth
+                and speed_ratio >= args.min_throughput_ratio
+            )
+            failed |= not ok
+            print(
+                f"{'PASS' if ok else 'FAIL'} {key[0]} threads={key[1]} "
+                f"round={key[2]} size_ratio={size_ratio:.3f} "
+                f"speed_ratio={speed_ratio:.3f}"
+            )
+        if failed:
+            raise SystemExit("performance regression gate failed")
+
+    if args.write_baseline:
+        data = {
+            "version": 1,
+            "size_mib": args.size_mib,
+            "level": args.level,
+            "formats": formats,
+            "threads": thread_counts,
+            "7z_dict_size": args.sevenz_dict_size,
+            "rows": [
+                {
+                    "format": row["format"],
+                    "threads": row["threads"],
+                    "round": row["round"],
+                    "level": row["level"],
+                    "bytes": row["bytes"],
+                    "mib_per_second": row["mib_per_second"],
+                }
+                for row in rows
+                if "error" not in row
+            ],
+        }
+        pathlib.Path(args.write_baseline).write_text(
+            json.dumps(data, indent=2) + "\n"
+        )
+        if not args.json:
+            print(f"baseline written: {args.write_baseline}")
 
     if args.json:
         print(json.dumps(rows, indent=2))
