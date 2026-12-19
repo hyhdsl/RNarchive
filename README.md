@@ -1,54 +1,77 @@
 # RNarchive
 
 [![CI](https://github.com/hyhdsl/RNarchive/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hyhdsl/RNarchive/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-📦 **A small, security-minded archive tool core with a command-line interface.**
+📦 **A security-minded archive core and command-line tool, written in Rust.**
 
-RNarchive is an in-progress Rust project for creating, extracting, and inspecting archive files. It targets 64-bit x86 systems on Windows and Linux, uses NASM for selected x86-64 hot paths, and keeps format handling separate from platform I/O and optimization kernels. The project is licensed under the GNU GPL, version 3 or later.
+RNarchive creates, extracts, lists, inspects, and tests archive files. It is
+built as a reusable library with a thin CLI: format adapters, confined platform
+I/O, and optimization kernels are kept separate so new formats and performance
+work do not leak into the command-line surface. RNarchive targets 64-bit x86
+Windows and Linux.
 
-> **Status: early preview; v0.1.0 release delayed.** ZIP (Store/Deflate), 7z and tar/tar.gz/tar.bz2/tar.xz support are available through the CLI on Windows and Linux x86-64. Expanded-scope work is in progress: NASM CRC-32, 7z solid/BCJ/Delta/BZip2/Deflate/PPMd/AES-256 creation, ZIP WinZip AES AE-2 and 7z/ZIP split volumes are available now, while further 7z work and final hardening remain and CRC64/XZ is deferred (see [roadmap](help_docs/roadmap.md)). RAR is deferred to a future candidate. This is pre-release software; do not rely on it as a backup tool yet.
+> 🚧 **Pre-release status.** RNarchive is under active development and has no
+> stable release yet. It is not intended as a backup tool while the remaining
+> format, safety, and packaging work is in progress. See the
+> [roadmap](help_docs/roadmap.md) and [compatibility matrix](help_docs/compatibility.md)
+> for the current implementation status and exact limits.
 
-## Current and planned v0.1.0 scope
+## ✨ What it provides
 
-**Available now (early ZIP, 7z and tar-family slices):**
+- 🗜️ **Archive formats** — ZIP, 7z, and tar-family archives (`tar`, `tar.gz`,
+  `tar.bz2`, `tar.xz`), with the exact codec, metadata, and interoperability
+  profile documented per format rather than implied by this overview.
+- 🛠️ **Operations** — `create`, `extract`, `list`, `info`, and `test` through a
+  consistent command-line interface and a reusable core library.
+- 🛡️ **Safety-first extraction** — validated archive paths, confined destination
+  handling, explicit conflict policies, bounded resource use, and atomically
+  committed files where the format allows. Unsupported entries fail with a
+  stable error code instead of falling back to unsafe behavior.
+- 🔗 **Link and metadata policies** — standard hard links and symbolic links are
+  handled where the format profile supports them; targets and conflicts are
+  validated before anything is written.
+- 🧰 **Automation** — selection filters, progress reporting, and JSON result /
+  progress output for scripted workflows. See the [CLI guides](help_docs/README.md)
+  for the supported options in each release.
+- 🧩 **Extensible core** — format adapters, platform I/O, and x86-64 kernels are
+  independent layers. The public Rust API is still evolving.
 
-- create, extract, list, inspect, and test ZIP archives using Store and Deflate, with ZIP64, UTF-8/CP437 names (and an explicit legacy-name encoding option for unmarked ZIPs), CRC-32 verification, safe file commits, and WinZip AES AE-2 encryption (`--addpassword`/`--password-file`; AE-1/AE-2 and AES-128/192/256 read). See [ZIP usage](help_docs/zip.md) for the exact limits.
-- create, extract, list, inspect, and test raw tar and tar.gz archives using ustar, a bounded PAX subset, and GNU long names; gzip defaults to level 6 with fixed headers. See [tar and gzip usage](help_docs/tar-gzip.md) for the exact limits.
-- create, extract, list, inspect, and test tar.bz2 and tar.xz archives. bzip2 defaults to block level 9 and supports concatenated streams; XZ defaults to LZMA2 preset 6 with CRC64. See [tar.bz2 usage](help_docs/tar-bz2.md) and [tar.xz usage](help_docs/tar-xz.md) for levels, checks, filters and memory limits.
-- create, extract, list, inspect, and test 7z archives with a documented codec/filter whitelist: COPY/LZMA/LZMA2/BZip2/Deflate/PPMd, BCJ/Delta filters and BCJ2 decoding; LZMA2 creation defaults to level 6 with a 16 MiB dictionary, `--7z-codec` selects other codecs, `--solid` plus repeatable BCJ/Delta `--7z-filter` chains are optional, and AES-256 encryption uses `--addpassword` or `--password-file` with optional `--encrypt-headers`. `--volume-size` creates `.7z.001`/`.zip.001` raw volume sets, and read commands accept the `.001` first volume with contiguous discovery. See [7z usage](help_docs/sevenz.md) for the exact whitelist, password, memory and security rules. Tar-family creation preserves standard hard links; ZIP/7z creation still rejects hard-linked inputs.
+## 🗂️ Repository layout
 
-**Release and remaining v0.1.0 work:**
+| Path | Purpose |
+| --- | --- |
+| `crates/rnarchive` | Reusable archive core: format adapters, selection, conflict handling, progress, and orchestration |
+| `crates/rnarchive-io` | Confined path validation, temporary files, atomic publication, and platform I/O boundary |
+| `crates/rnarchive-kernels` | Rust reference kernels and x86-64 NASM backends |
+| `crates/rnarchive-cli` | Thin `rnarchive` command-line binary |
+| `help_docs/` | Public user documentation, format guides, and compatibility notes |
+| `packaging/` | Windows and Linux MSI, SFX, DEB, RPM, and AppImage packaging |
+| `docker/` | Reproducible Linux build environment |
+| `fuzz/` | Fuzz targets for parser and archive-entry robustness |
+| `scripts/` | Release and documentation generation helpers |
 
-- release packages include Windows static/dynamic CRT MSIs and portable SFX EXEs, Linux glibc/musl tar archives, DEB/RPM packages and an AppImage, with SHA-256 and GitHub build provenance; no stable v0.1.0 Release has been published yet;
-- v0.1.0 is intentionally delayed while the remaining expanded scope is implemented: further 7z support, NASM kernels and final release hardening; CRC64/XZ is deferred; see [roadmap](help_docs/roadmap.md) for current status;
-- the reusable core library and thin CLI are already in use, but the public Rust API is not yet stable.
+Private planning records are not part of this repository.
 
-7z AES-256, ZIP WinZip AES encryption and 7z/ZIP split volumes are available now. In-place archive modification and RAR creation remain outside v0.1.0.
+## 🚀 Build and quick start
 
-RAR is deferred out of the v0.1.0 scope and listed only as a future candidate. No RAR backend is included; RAR input currently returns `unsupported-feature` and does not enter the v0.1.0 release gate.
+Prerequisites:
 
-## Repository layout
-
-- `crates/rnarchive` — reusable core library with ZIP, 7z and tar-family handling and archive orchestration;
-- `crates/rnarchive-io` — confined platform boundary for path validation and safe destination writes;
-- `crates/rnarchive-kernels` — Rust reference kernels and future x86 NASM backends;
-- `crates/rnarchive-cli` — thin CLI producing the `rnarchive` binary;
-- `help_docs/` — public documentation index and guides;
-- `docker/` — reproducible Linux development environment.
-
-## Build from source
-
-Prerequisites: Rust 1.100.1 (installed with rustup and pinned by `rust-toolchain.toml`) and NASM 3.02. The x86-64 kernels are assembled from `crates/rnarchive-kernels/src/crc32.asm`; the Debian development image includes the pinned NASM build.
+- Rust, using the toolchain pinned in `rust-toolchain.toml` (install with
+  [rustup](https://rustup.rs/));
+- NASM for the x86-64 kernels (the reproducibility notes in
+  `docker/debian-12.10.Dockerfile` show a pinned Linux setup);
+- a shell compatible with the examples below.
 
 ```sh
 cargo test --workspace --locked
 cargo run -p rnarchive-cli --locked -- --version
+cargo run -p rnarchive-cli --locked -- --help
 ```
 
-Example ZIP session (the destination directory must already exist):
+Example session:
 
 ```sh
-cd path/to/work
 rnarchive create -o ../bundle.zip ./directory
 rnarchive list ../bundle.zip
 rnarchive test ../bundle.zip
@@ -56,60 +79,85 @@ mkdir ../extracted
 rnarchive extract -C ../extracted ../bundle.zip
 ```
 
-Example tar/tar.gz session:
+The destination directory must already exist. The same commands work with 7z
+and tar-family archive paths; each format guide documents its own compression,
+encryption, volume, and metadata rules.
 
-```sh
-cd path/to/work
-rnarchive create -o ../bundle.tar.gz ./directory
-rnarchive list ../bundle.tar.gz
-rnarchive test ../bundle.tar.gz
-mkdir ../extracted-tar
-rnarchive extract -C ../extracted-tar ../bundle.tar.gz
-```
+## 📚 Documentation
 
-The version command prints `rnarchive 0.1.0`. The dependency policy is in `deny.toml`. A Debian 12.10 development image is defined in `docker/debian-12.10.Dockerfile`.
+- [Documentation index](help_docs/README.md) — entry point for all public guides.
+- [Roadmap and current scope](help_docs/roadmap.md) — implemented, planned, and
+  deliberately deferred work.
+- [Compatibility matrix](help_docs/compatibility.md) — supported formats,
+  operations, metadata, and known limitations.
+- [Installing RNarchive](help_docs/installation.md) — release packages and
+  platform notes.
+- Format guides: [ZIP](help_docs/zip.md), [7z](help_docs/sevenz.md),
+  [tar and gzip](help_docs/tar-gzip.md), [tar.bz2](help_docs/tar-bz2.md),
+  [tar.xz](help_docs/tar-xz.md).
+- [Contributing](CONTRIBUTING.md) — workflow, DCO, tests, and documentation rules.
+- [Security policy](SECURITY.md) — private vulnerability reporting.
+- [License](LICENSE), [NOTICE](NOTICE), and
+  [third-party licenses](THIRD_PARTY_LICENSES.md).
 
-The same commands work with `../bundle.tar.bz2` and `../bundle.tar.xz`; see the
-format guides for their level and stream rules.
+The format guides and compatibility matrix are the source of truth for flags,
+codec whitelists, limits, and behavior; this README intentionally stays at the
+project-overview level.
 
-Example 7z session:
+## 🛠️ Development
 
-```sh
-cd path/to/work
-rnarchive create -o ../bundle.7z ./directory
-rnarchive list ../bundle.7z
-rnarchive test ../bundle.7z
-mkdir ../extracted-7z
-rnarchive extract -C ../extracted-7z ../bundle.7z
-```
+- Contribution changes normally start from `main` and use a short-lived branch.
+- Use English for commits, branches, pull requests, reviews, code comments, and
+  test names.
+- Add tests and update the relevant public documentation in the same pull
+  request.
+- Run the local checks before opening a pull request:
 
-## Documentation
+  ```sh
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  cargo test --workspace --locked
+  ```
 
-- [Documentation index](help_docs/README.md)
-- [Roadmap and current scope status](help_docs/roadmap.md)
-- [Format and metadata compatibility](help_docs/compatibility.md)
-- [Installing RNarchive](help_docs/installation.md)
-- [Third-party licenses](THIRD_PARTY_LICENSES.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [License](LICENSE)
+- Sign commits with the [Developer Certificate of Origin](https://developercertificate.org/):
+  `git commit -s`.
+- CI runs formatting, linting, tests, dependency-policy checks, secret scanning,
+  and Windows/Linux builds. Path traversal, overwrite, link, limit, and archive
+  integrity changes are expected to include adversarial regression tests.
+- Report vulnerabilities privately; do not open a public issue for a suspected
+  security problem.
 
-## Contributors
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow and
+[SECURITY.md](SECURITY.md) for reporting.
+
+## 🤝 Contributors
 
 - Maintainer: [@hyhdsl](https://github.com/hyhdsl)
-- Contributions from the community are welcome once the public contribution workflow is established. See [CONTRIBUTING.md](CONTRIBUTING.md).
+- Community contributions are welcome. For substantial behavior, format,
+  dependency, or security changes, open an issue or discussion first.
 
-## Upstream projects and acknowledgments
+## ⚖️ License and acknowledgments
 
-RNarchive is built with and learns from the following open-source projects. They are not affiliated with RNarchive and do not endorse it:
+RNarchive is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (**GPL-3.0-or-later**). See [LICENSE](LICENSE),
+[NOTICE](NOTICE), and [CONTRIBUTING.md](CONTRIBUTING.md#license-of-contributions).
 
-- [Rust](https://www.rust-lang.org/) — implementation language and toolchain;
-- [NASM](https://www.nasm.us/) — x86/x86-64 assembler for optimized kernels;
-- current Rust dependencies: `cap-std`, `cap-fs-ext`, `flate2` (with `zlib-rs`), `bzip2` (with `libbz2-rs-sys`), `lzma-rust2` (with `sha2`), `encoding_rs`, `sevenz-rust2` (with `crc32fast`), `ctrlc` (CLI signal handling), `winx` (Windows file metadata), and `clap`; future codec candidates are recorded in the project design notes;
-- the developers of the ZIP, 7z, tar, gzip, bzip2, xz, and RAR ecosystems whose formats and reference tools make interoperability testing possible.
+- Third-party Rust crates remain under their own licenses. Their notices and
+  license texts are collected in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md);
+  new dependencies require a reviewed, compatible license.
+- The project is built with and learns from open-source ecosystems including
+  [Rust](https://www.rust-lang.org/) and [NASM](https://www.nasm.us/), the
+  Rust crates listed in `Cargo.lock` (including `cap-std`, `flate2`, `bzip2`,
+  `lzma-rust2`, `sevenz-rust2`, `encoding_rs`, `ctrlc`, `winx`, and `clap`),
+  and the maintainers of the ZIP, 7z, tar, gzip, bzip2, XZ, and RAR formats
+  whose tools and specifications make interoperability work possible.
+- Release packaging includes the notices for bundled components such as the
+  7-Zip SFX module and the AppImage runtime; see the [installation guide](help_docs/installation.md)
+  and the packaging directory for the exact components and license texts.
+- These projects are independent and do not endorse RNarchive.
 
-RAR support is deferred out of v0.1.0. If RAR is reconsidered in a future version, any official UnRAR would remain a separate program installed and licensed independently; it is not part of this repository or its releases.
-
-## License
-
-RNarchive is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+When RAR support is available, it uses an external, separately installed
+official UnRAR process for read-only access; no UnRAR code is part of this
+repository or its releases.
